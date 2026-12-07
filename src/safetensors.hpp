@@ -542,7 +542,8 @@ public:
     /**
      * Reads every slice with pread on up to max_threads threads (the caller is one of them),
      * bypassing the mapping so a cold read is one large I/O instead of a chain of page faults.
-     * All requests are bounds checked before any read; if a helper thread cannot be started the
+     * Zero-length requests are skipped without looking up their tensor, so unused subtensors may
+     * carry an empty name. All other requests are bounds checked before any read; if a helper thread cannot be started the
      * remaining threads do its share; the first read error is rethrown after all threads finish.
      */
     void pread_batch(const std::vector<SliceRequest>& reqs, int max_threads) const {
@@ -550,11 +551,11 @@ public:
         std::vector<Job> jobs;
         jobs.reserve(reqs.size());
         for (const auto& r : reqs) {
+            if (r.nbytes == 0) continue;
             const auto& m = info(r.name);
             if (r.byte_offset > m.nbytes || r.nbytes > m.nbytes - r.byte_offset) {
                 throw std::runtime_error("Slice out of bounds for " + r.name);
             }
-            if (r.nbytes == 0) continue;
             const auto& sh = shards_.at(m.shard_idx);
             jobs.push_back({sh.fd, static_cast<off_t>(sh.data_base + m.offset + r.byte_offset), r.dst, r.nbytes, &r.name});
         }

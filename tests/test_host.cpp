@@ -2792,6 +2792,15 @@ static void test_safetensors_pread_batch_matches_read_slice() {
 
     st.pread_batch({}, 4);
 
+    for (int threads : {1, 4}) {
+        std::vector<uint8_t> head(32, 0), tail(16, 0), untouched(8, 0xCD);
+        st.pread_batch({{"a", 0, head.data(), head.size()}, {"", 0, untouched.data(), 0},
+                        {"c", n2 - tail.size(), tail.data(), tail.size()}}, threads);
+        EXPECT_TRUE(std::equal(head.begin(), head.end(), payload.begin()));
+        EXPECT_TRUE(std::equal(tail.begin(), tail.end(), payload.end() - (std::ptrdiff_t)tail.size()));
+        EXPECT_TRUE(std::all_of(untouched.begin(), untouched.end(), [](uint8_t b) { return b == 0xCD; }));
+    }
+
     bool threw = false;
     std::vector<uint8_t> sink(16);
     try {
