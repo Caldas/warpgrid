@@ -1,6 +1,7 @@
 #include "bf16x.hpp"
 #include "models/inkling/cuda/model.hpp"
 #include "runtime_profile.hpp"
+#include "memory_budget.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "models/inkling/cuda/quant_q3_q2.cuh"
 #include <cmath>
@@ -103,6 +104,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaDeviceGetAttribute(&gpu_cc_minor, cudaDevAttrComputeCapabilityMinor, cuda_dev));
     has_blackwell_tc = (gpu_cc_major >= 10);
     has_fp8_tc = (gpu_cc_major > 8) || (gpu_cc_major == 8 && gpu_cc_minor >= 9);
+    int integrated_attr = 0;
+    CHECK_CUDA(cudaDeviceGetAttribute(&integrated_attr, cudaDevAttrIntegrated, cuda_dev));
+    integrated_gpu = (integrated_attr != 0);
     {
         size_t init_free = 0, init_total = 0;
         if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0) {
@@ -130,10 +134,16 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                                        + st.info(ep + "w2_weight").nbytes + st.info(ep + "w2_weight_scale").nbytes;
                     }
                 }
-                if (est_moe_bytes > static_cast<size_t>((double)init_free * 0.72)) {
-                    fprintf(stderr, "[warpgrid] Model MoE weights (%.2f GiB) exceed 72%% of free VRAM (%.2f GiB); auto-enabling --hybrid 3-tier mode\n",
+                ink::ExpertPoolInputs mem_in;
+                mem_in.integrated = integrated_gpu;
+                mem_in.total_bytes = init_total;
+                mem_in.free_bytes = init_free;
+                mem_in.mem_available_bytes = integrated_gpu ? ink::read_mem_available_bytes() : 0;
+                if (ink::should_enable_hybrid(est_moe_bytes, mem_in)) {
+                    fprintf(stderr, "[warpgrid] Model MoE weights (%.2f GiB) exceed 72%% of %s (%.2f GiB); auto-enabling --hybrid 3-tier mode\n",
                             (double)est_moe_bytes / (1024.0 * 1024.0 * 1024.0),
-                            (double)init_free / (1024.0 * 1024.0 * 1024.0));
+                            integrated_gpu ? "available unified memory" : "free VRAM",
+                            (double)ink::device_headroom_bytes(mem_in) / (1024.0 * 1024.0 * 1024.0));
                     hybrid_moe = true;
                 }
             }
@@ -1318,6 +1328,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             cfg.num_experts_per_tok, max_batch_tokens, cfg.mlp_gate_softcap, cfg.mlp_up_softcap,
             cfg.loop_core_start, cfg.loop_core_end, cfg.loop_num_passes);
         tier_mgr.set_act_f32_cap_rows(moe_act_t_alloc * cfg.num_experts_per_tok);
+        if (integrated_gpu) {
+            tier_mgr.set_integrated_memory(true);
+            tier_mgr.set_host_mem_available_bytes(ink::read_mem_available_bytes());
+        }
         tier_mgr.finalize_allocations(vram_budget_gb, ram_budget_gb, cpu_threads, cpu_moe_max_m, stream);
     }
 
@@ -1365,6 +1379,7 @@ void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
     }
     p.low_mem = low_mem;
     p.hybrid_moe = hybrid_moe;
+    p.unified_memory = integrated_gpu;
     if (tier_mgr.active()) {
         p.vram_expert_slots = tier_mgr.vram_pool_slots();
         p.total_experts = tier_mgr.total_experts();
