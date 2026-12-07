@@ -11,12 +11,17 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -524,6 +529,67 @@ public:
         const auto& sh = shards_.at(m.shard_idx);
         int use_fd = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
         pread_exact(use_fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+    }
+
+    /** One slice to read: nbytes of tensor `name` starting at byte_offset, written to dst. */
+    struct SliceRequest {
+        std::string name;
+        size_t byte_offset = 0;
+        void* dst = nullptr;
+        size_t nbytes = 0;
+    };
+
+    /**
+     * Reads every slice with pread on up to max_threads threads (the caller is one of them),
+     * bypassing the mapping so a cold read is one large I/O instead of a chain of page faults.
+     * All requests are bounds checked before any read; if a helper thread cannot be started the
+     * remaining threads do its share; the first read error is rethrown after all threads finish.
+     */
+    void pread_batch(const std::vector<SliceRequest>& reqs, int max_threads) const {
+        struct Job { int fd; off_t off; void* dst; size_t n; const std::string* name; };
+        std::vector<Job> jobs;
+        jobs.reserve(reqs.size());
+        for (const auto& r : reqs) {
+            const auto& m = info(r.name);
+            if (r.byte_offset > m.nbytes || r.nbytes > m.nbytes - r.byte_offset) {
+                throw std::runtime_error("Slice out of bounds for " + r.name);
+            }
+            if (r.nbytes == 0) continue;
+            const auto& sh = shards_.at(m.shard_idx);
+            jobs.push_back({sh.fd, static_cast<off_t>(sh.data_base + m.offset + r.byte_offset), r.dst, r.nbytes, &r.name});
+        }
+        if (jobs.empty()) return;
+        const int nthreads = std::max(1, std::min(max_threads, static_cast<int>(jobs.size())));
+        if (nthreads == 1) {
+            for (const auto& j : jobs) pread_exact(j.fd, j.dst, j.n, j.off, *j.name);
+            return;
+        }
+        std::atomic<size_t> next{0};
+        std::vector<std::exception_ptr> errors(static_cast<size_t>(nthreads));
+        auto drain = [&](size_t worker) {
+            try {
+                for (size_t i = next.fetch_add(1); i < jobs.size(); i = next.fetch_add(1)) {
+                    pread_exact(jobs[i].fd, jobs[i].dst, jobs[i].n, jobs[i].off, *jobs[i].name);
+                }
+            } catch (...) {
+                errors[worker] = std::current_exception();
+                next.store(jobs.size());
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nthreads - 1));
+        for (int t = 1; t < nthreads; ++t) {
+            try {
+                pool.emplace_back(drain, static_cast<size_t>(t));
+            } catch (const std::system_error&) {
+                break;
+            }
+        }
+        drain(0);
+        for (auto& th : pool) th.join();
+        for (const auto& e : errors) {
+            if (e) std::rethrow_exception(e);
+        }
     }
 
     void advise_dontneed() const noexcept {
