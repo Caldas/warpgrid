@@ -2737,7 +2737,7 @@ private:
                 if (touches_slot0 && vk_gpu_kv_len_ > vk_gpu_kv_synced_len_) {
                     const int sync_start = vk_gpu_kv_synced_len_;
                     const int cnt = vk_gpu_kv_len_ - sync_start;
-                    ensure_kv(0, vk_gpu_kv_len_ - 1);
+                    ensure_pages(0, vk_gpu_kv_len_ - 1);
                     std::vector<float> hk((size_t)cnt * kvd), hv((size_t)cnt * kvd);
                     for (int l = 0; l < n_res; ++l) {
                         vk_->download_kv_range(l, sync_start, cnt, hk.data(), hv.data());
