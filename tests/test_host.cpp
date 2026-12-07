@@ -120,6 +120,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/ssd_prefix_cache.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/telemetry.hpp"
+#include "../src/memory_budget.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
 #include "../src/vision_preprocess.hpp"
@@ -2760,6 +2761,68 @@ static void write_synthetic_safetensors(const std::string& path, const std::stri
     }
 }
 
+static void test_safetensors_pread_batch_matches_read_slice() {
+    std::string path = "/tmp/warpgrid_pread_batch_" + std::to_string((int)getpid()) + ".safetensors";
+    std::mt19937 rng(4242);
+    const size_t n0 = 4096 + 13, n1 = 65536 + 7, n2 = 333;
+    std::vector<uint8_t> payload(n0 + n1 + n2);
+    for (auto& b : payload) b = (uint8_t)(rng() & 0xFF);
+    std::string hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n0) + "],\"data_offsets\":[0," + std::to_string(n0) + "]},"
+                      "\"b\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n1) + "],\"data_offsets\":[" + std::to_string(n0) + "," + std::to_string(n0 + n1) + "]},"
+                      "\"c\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(n2) + "],\"data_offsets\":[" + std::to_string(n0 + n1) + "," + std::to_string(n0 + n1 + n2) + "]}}";
+    write_synthetic_safetensors(path, hdr, payload);
+
+    SafetensorsFile st;
+    st.open(path);
+
+    struct Want { std::string name; size_t off, n; };
+    std::vector<Want> wants = {{"a", 0, n0}, {"b", 1000, 50000}, {"c", 17, 300}, {"b", n1 - 1, 1}, {"a", 5, 0}};
+    for (int threads : {1, 4}) {
+        std::vector<std::vector<uint8_t>> got(wants.size()), ref(wants.size());
+        std::vector<SafetensorsFile::SliceRequest> reqs;
+        for (size_t i = 0; i < wants.size(); ++i) {
+            got[i].assign(wants[i].n + 1, 0xAB);
+            ref[i].assign(wants[i].n + 1, 0xAB);
+            st.read_slice(wants[i].name, wants[i].off, ref[i].data(), wants[i].n);
+            reqs.push_back({wants[i].name, wants[i].off, got[i].data(), wants[i].n});
+        }
+        st.pread_batch(reqs, threads);
+        for (size_t i = 0; i < wants.size(); ++i) EXPECT_TRUE(got[i] == ref[i]);
+    }
+
+    st.pread_batch({}, 4);
+
+    bool threw = false;
+    std::vector<uint8_t> sink(16);
+    try {
+        st.pread_batch({{"c", n2 - 4, sink.data(), 8}}, 2);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+
+    threw = false;
+    try {
+        st.pread_batch({{"missing", 0, sink.data(), 1}}, 2);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+
+    for (const char* bad : {"c", "missing"}) {
+        std::vector<uint8_t> valid(64, 0xAB);
+        threw = false;
+        try {
+            st.pread_batch({{"a", 0, valid.data(), valid.size()}, {bad, std::string(bad) == "c" ? n2 - 4 : 0, sink.data(), 8}}, 4);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+        EXPECT_TRUE(std::all_of(valid.begin(), valid.end(), [](uint8_t b) { return b == 0xAB; }));
+    }
+    ::unlink(path.c_str());
+}
+
 static void test_safetensors_multishard_and_hardening() {
     namespace fs = std::filesystem;
     std::string base = "/tmp/warpgrid_multishard_test_" + std::to_string((int)getpid());
@@ -3934,6 +3997,7 @@ static ink::RuntimeProfile make_test_runtime_profile() {
     p.vram_total_mib = 98304.0;
     p.low_mem = true;
     p.hybrid_moe = true;
+    p.unified_memory = true;
     p.vram_expert_slots = 96;
     p.total_experts = 3072;
     p.cal_h2d_ms = 0.412;
@@ -3978,6 +4042,7 @@ static void test_runtime_profile_json_and_escaping() {
     EXPECT_TRUE(rp["low_mem"].as_bool());
     EXPECT_TRUE(rp["hybrid_moe"].as_bool());
     EXPECT_EQ(rp["vram_expert_slots"].as_int(), 96);
+    EXPECT_TRUE(rp["unified_memory"].as_bool());
     EXPECT_EQ(rp["total_experts"].as_int(), 3072);
     EXPECT_TRUE(std::abs(rp["cal_h2d_ms"].as_double() - 0.412) < 1e-9);
     EXPECT_TRUE(std::abs(rp["cal_cpu_m1_ms"].as_double() - 0.75) < 1e-9);
@@ -4017,6 +4082,7 @@ static void test_runtime_profile_prometheus_metrics() {
     EXPECT_TRUE(prom.find("\nwarpgrid_calibration_cpu_m1_ms 0.7500\n") != std::string::npos);
     EXPECT_TRUE(prom.find("\nwarpgrid_calibration_cpu_m4_ms 1.9000\n") != std::string::npos);
     EXPECT_TRUE(prom.find("\nwarpgrid_vram_expert_slots 96.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_unified_memory 1.0000\n") != std::string::npos);
     EXPECT_TRUE(prom.find("# TYPE warpgrid_host_mem_available_bytes gauge\n") != std::string::npos);
     EXPECT_TRUE(prom.find("# TYPE warpgrid_ttft_ms_p95 gauge\n") != std::string::npos);
     const std::string info = "warpgrid_runtime_info{kv_format=\"K=Q8_0/V=Q4_1+Sink16 \\\"x\\\"\\\\\","
@@ -4087,6 +4153,70 @@ static void test_ttft_percentiles_poll_only() {
     std::string prom2 = m.format_prometheus();
     EXPECT_TRUE(prom2.find("\nwarpgrid_ttft_ms_p95 100.0000\n") != std::string::npos);
     EXPECT_TRUE(prom2.find(" inf\n") == std::string::npos && prom2.find("nan\n") == std::string::npos);
+}
+
+static void test_expert_pool_budget_discrete_keeps_free_minus_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    ink::ExpertPoolInputs in;
+    in.integrated = false;
+    in.total_bytes = 8 * GiB;
+    in.free_bytes = 6 * GiB;
+    in.mem_available_bytes = 30 * GiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 6 * GiB - 420 * MiB);
+    in.requested_gb = 5.0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 3 * GiB);
+    in.requested_gb = 1.0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+    in.requested_gb = 0.0;
+    in.free_bytes = 100 * MiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+}
+
+static void test_expert_pool_budget_integrated_uses_mem_available_and_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    ink::ExpertPoolInputs in;
+    in.integrated = true;
+    in.total_bytes = 7485 * MiB;
+    in.free_bytes = 6 * GiB;
+    in.mem_available_bytes = 5 * GiB;
+    EXPECT_EQ(ink::integrated_host_reserve_bytes(in.total_bytes), 1 * GiB);
+    EXPECT_EQ(ink::integrated_host_reserve_bytes(64 * GiB), 8 * GiB);
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 4 * GiB);
+    in.mem_available_bytes = 0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 5 * GiB);
+    in.mem_available_bytes = 768 * MiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+}
+
+static void test_expert_pool_budget_integrated_request_is_pool_size() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    ink::ExpertPoolInputs in;
+    in.integrated = true;
+    in.total_bytes = 7485 * MiB;
+    in.free_bytes = 2 * GiB;
+    in.mem_available_bytes = 4 * GiB;
+    in.requested_gb = 1.5;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 3 * GiB / 2);
+    in.requested_gb = 10.0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 4 * GiB - 512 * MiB);
+}
+
+static void test_hybrid_decision_integrated_counts_host_reserve() {
+    constexpr size_t GiB = 1ULL << 30;
+    ink::ExpertPoolInputs dgpu;
+    dgpu.integrated = false;
+    dgpu.total_bytes = 8 * GiB;
+    dgpu.free_bytes = 6 * GiB;
+    EXPECT_EQ(ink::device_headroom_bytes(dgpu), 6 * GiB);
+    EXPECT_TRUE(!ink::should_enable_hybrid(7 * GiB / 2, dgpu));
+    EXPECT_TRUE(ink::should_enable_hybrid(5 * GiB, dgpu));
+
+    ink::ExpertPoolInputs igpu = dgpu;
+    igpu.integrated = true;
+    igpu.mem_available_bytes = 4 * GiB;
+    EXPECT_EQ(ink::device_headroom_bytes(igpu), 3 * GiB);
+    EXPECT_TRUE(ink::should_enable_hybrid(7 * GiB / 2, igpu));
+    EXPECT_TRUE(!ink::should_enable_hybrid(2 * GiB, igpu));
 }
 
 static void test_host_meminfo_reader() {
@@ -8833,6 +8963,88 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
         std::remove(path.c_str());
     }
 }
+
+static void test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv() {
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.vk_all_quants = true;
+    s.seed = 9540;
+    const std::string path = e7::tmp_path("vk_nonres_sync.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    ink::GenericTransformerModel cpu, vk;
+    cpu.quiet = vk.quiet = true;
+    cpu.n_threads = vk.n_threads = 2;
+    cpu.q8_activations = false;
+    vk.use_vulkan = true;
+    vk.vulkan_device = "auto";
+    cpu.load(path, 64, 64, 2);
+    try {
+        vk.load(path, 64, 64, 2);
+    } catch (const std::exception& e) {
+        printf("  [vk-nonres] skipping (%s)\n", e.what());
+        std::remove(path.c_str());
+        return;
+    }
+
+    auto parity = [&](const float* a, const float* b, const char* tag) {
+        double maxd = 0.0, scale = 0.0;
+        int ac = 0, av = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            maxd = std::max(maxd, (double)std::fabs(a[v] - b[v]));
+            scale = std::max(scale, (double)std::fabs(a[v]));
+            if (a[v] > a[ac]) ac = v;
+            if (b[v] > b[av]) av = v;
+        }
+        const double cos = e7::cosine(b, a, R.nV);
+        if (!(maxd <= 5e-3 * scale + 1e-4 && cos > 0.9999 && ac == av)) {
+            fprintf(stderr, "  [vk-nonres] %s mismatch: maxd=%.3e scale=%.3f cos=%.6f argmax=%d vs %d\n",
+                    tag, maxd, scale, cos, av, ac);
+            EXPECT_TRUE(false);
+        }
+    };
+
+    auto t0 = e7::test_tokens(12, R.nV, 9541);
+    auto t1 = e7::test_tokens(4, R.nV, 9542);
+    std::vector<float> lc, lv;
+
+    cpu.forward_logits(t0.data(), 7, 0, lc, 0);
+    vk.forward_logits(t0.data(), 7, 0, lv, 0);
+    parity(lc.data(), lv.data(), "slot0-prefill");
+    for (int p = 7; p < 9; ++p) {
+        cpu.forward_logits(&t0[(size_t)p], 1, p, lc, 0);
+        vk.forward_logits(&t0[(size_t)p], 1, p, lv, 0);
+        parity(lc.data(), lv.data(), "slot0-resident-decode");
+    }
+    EXPECT_TRUE(vk.vulkan_resident_submits() >= (uint64_t)3);
+
+    cpu.forward_logits(t1.data(), 2, 0, lc, 1);
+    vk.forward_logits(t1.data(), 2, 0, lv, 1);
+    parity(lc.data(), lv.data(), "slot1-prefill");
+
+    const uint64_t before_batch = vk.vulkan_resident_submits();
+    const int32_t bt[2] = {t0[9], t1[2]};
+    const int32_t bs[2] = {0, 1};
+    const int32_t bp[2] = {9, 2};
+    std::vector<float> bc, bv;
+    cpu.forward_batch_decode_logits(bt, bs, bp, 2, bc);
+    vk.forward_batch_decode_logits(bt, bs, bp, 2, bv);
+    EXPECT_EQ(vk.vulkan_resident_submits(), before_batch);
+    EXPECT_EQ(bv.size(), (size_t)2 * (size_t)R.V);
+    if (bv.size() == (size_t)2 * (size_t)R.V && bc.size() == bv.size()) {
+        parity(bc.data(), bv.data(), "batch-slot0-after-sync");
+        parity(bc.data() + R.V, bv.data() + R.V, "batch-slot1");
+    }
+
+    for (int p = 10; p < 12; ++p) {
+        cpu.forward_logits(&t0[(size_t)p], 1, p, lc, 0);
+        vk.forward_logits(&t0[(size_t)p], 1, p, lv, 0);
+        parity(lc.data(), lv.data(), "slot0-resident-after-batch");
+    }
+
+    printf("  [vk-nonres] resident slot-0 KV (9 tokens, unmirrored) synced before non-resident batch PASS\n");
+    std::remove(path.c_str());
+}
 #endif
 
 // ---- Trio High #2: DeepSeek-V3 group-limited / noaux_tc MoE routing vs independent FP64 reference ----
@@ -9720,6 +9932,7 @@ int main() {
     run_test("test_adaptive_batch_verify_k_full_width_and_stochastic_policy", test_adaptive_batch_verify_k_full_width_and_stochastic_policy);
     run_test("test_pack_sparse_dry_block_and_overflow", test_pack_sparse_dry_block_and_overflow);
     run_test("test_safetensors_multishard_and_hardening", test_safetensors_multishard_and_hardening);
+    run_test("test_safetensors_pread_batch_matches_read_slice", test_safetensors_pread_batch_matches_read_slice);
     run_test("test_ssd_prefix_cache_store_roundtrip_and_integrity", test_ssd_prefix_cache_store_roundtrip_and_integrity);
     run_test("test_ssd_cache_dir_list_parsing_and_single_dir_compat", test_ssd_cache_dir_list_parsing_and_single_dir_compat);
     run_test("test_ssd_striped_4dir_roundtrip_and_distribution", test_ssd_striped_4dir_roundtrip_and_distribution);
@@ -9751,6 +9964,10 @@ int main() {
     run_test("test_runtime_profile_prometheus_metrics", test_runtime_profile_prometheus_metrics);
     run_test("test_ttft_percentiles_poll_only", test_ttft_percentiles_poll_only);
     run_test("test_host_meminfo_reader", test_host_meminfo_reader);
+    run_test("test_expert_pool_budget_discrete_keeps_free_minus_reserve", test_expert_pool_budget_discrete_keeps_free_minus_reserve);
+    run_test("test_expert_pool_budget_integrated_uses_mem_available_and_reserve", test_expert_pool_budget_integrated_uses_mem_available_and_reserve);
+    run_test("test_expert_pool_budget_integrated_request_is_pool_size", test_expert_pool_budget_integrated_request_is_pool_size);
+    run_test("test_hybrid_decision_integrated_counts_host_reserve", test_hybrid_decision_integrated_counts_host_reserve);
     run_test("test_collect_runtime_profile_requires_fallback", test_collect_runtime_profile_requires_fallback);
     run_test("test_dashboard_runtime_profile_cards_safe_dom", test_dashboard_runtime_profile_cards_safe_dom);
     run_test("test_lifecycle_paths_and_state_roundtrip", test_lifecycle_paths_and_state_roundtrip);
@@ -9818,6 +10035,7 @@ int main() {
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+    run_test("test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv", test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);

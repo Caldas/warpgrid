@@ -5818,7 +5818,7 @@ static void test_tier_lfu_aged_lru_phase_change() {
     EXPECT_TRUE(select(4u, 6u * 256u) == 0);
 }
 
-static void test_moe_tier_manager_3tier_parity() {
+static void run_moe_tier_manager_3tier_case(bool integrated_mode) {
     // Build a synthetic 2-layer Q3_G64 safetensors checkpoint on disk and run MoeTierManager
     // exercising ALL 3 tiers: VRAM slot hits + overlapped CPU AVX2 misses + async PCIe streaming + bounded RAM LRU!
     const int num_layers = 2, E = 4, D = 256, inter = 128, K = 2, T = 4;
@@ -5896,6 +5896,7 @@ static void test_moe_tier_manager_3tier_parity() {
     // Allow ~2 experts in VRAM pool (each synthetic expert is ~44 KB)
     ink::MoeTierManager tm;
     tm.set_uva_zerocopy(true);
+    tm.set_integrated_memory(integrated_mode);
     tm.register_layers(&st, num_layers, E, D, inter, K, T, gate_cap, up_cap, 1, 2, 3);
     tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 0, stream);
     EXPECT_TRUE(tm.active());
@@ -5978,9 +5979,23 @@ static void test_moe_tier_manager_3tier_parity() {
     // Verify resident VRAM (when budget leaves >=1 slot after staging on unified-memory GPUs),
     // direct pinned DMA, and cold mapped-host zero-copy all ran.
     EXPECT_TRUE(tm.stats().total_expert_calls == 8);
-    if (tm.num_vram_slots() > 0) EXPECT_TRUE(tm.stats().vram_hits >= 1);
-    EXPECT_TRUE(tm.stats().ram_pinned_dmas >= 1);
-    EXPECT_TRUE(tm.stats().ram_uva_zerocopy >= 1);
+    if (integrated_mode) {
+        EXPECT_TRUE(tm.integrated_memory());
+        EXPECT_TRUE(tm.num_vram_slots() == 0);
+        EXPECT_TRUE(tm.cpu_pcie_threshold() == 1);
+        EXPECT_TRUE(!tm.auto_cpu_pcie_split());
+        EXPECT_TRUE(tm.stats().ram_pinned_dmas == 0);
+        EXPECT_TRUE(tm.stats().cpu_executions == 0);
+        EXPECT_TRUE(tm.stats().ram_uva_zerocopy == 8);
+    } else {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        CHECK_CUDA_TEST(cudaGetDevice(&dev));
+        CHECK_CUDA_TEST(cudaGetDeviceProperties(&prop, dev));
+        if (tm.num_vram_slots() > 0) EXPECT_TRUE(tm.stats().vram_hits >= 1);
+        if (!prop.integrated) EXPECT_TRUE(tm.stats().ram_pinned_dmas >= 1);
+        EXPECT_TRUE(tm.stats().ram_uva_zerocopy >= 1);
+    }
 
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_ids); cudaFree(d_wts);
     cudaFree(d_etok); cudaFree(d_egam); cudaFree(d_act); cudaFree(d_of32);
@@ -5988,6 +6003,10 @@ static void test_moe_tier_manager_3tier_parity() {
     cublasDestroy(cublas);
     cudaStreamDestroy(stream);
 }
+
+static void test_moe_tier_manager_3tier_parity() { run_moe_tier_manager_3tier_case(false); }
+
+static void test_moe_tier_manager_integrated_single_pool_zero_copy() { run_moe_tier_manager_3tier_case(true); }
 
 static void test_moe_tier_manager_depth_first_mega_parity() {
     // End-to-end parity & transfer-reduction test for 3-Tier Depth-First Mega-Batch Prefill:
@@ -6973,6 +6992,7 @@ int main() {
     run_test("test_tier_lfu_aged_lru_phase_change", test_tier_lfu_aged_lru_phase_change);
     run_test("test_q3_q2_huge_finite_bf16_zero_code_no_overflow", test_q3_q2_huge_finite_bf16_zero_code_no_overflow);
     run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
+    run_test("test_moe_tier_manager_integrated_single_pool_zero_copy", test_moe_tier_manager_integrated_single_pool_zero_copy);
     run_test("test_moe_tier_manager_depth_first_mega_parity", test_moe_tier_manager_depth_first_mega_parity);
     run_test("test_shared_prefix_cascade_attention_parity", test_shared_prefix_cascade_attention_parity);
     run_test("test_sealkv_int4_bms_parity", test_sealkv_int4_bms_parity);
