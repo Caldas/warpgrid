@@ -5837,7 +5837,7 @@ static void test_aarch64_cuda_build_host_code_has_neon_dot() {
 #endif
 }
 
-static void run_moe_tier_manager_3tier_case(bool integrated_mode, int passes = 1) {
+static void run_moe_tier_manager_3tier_case(bool integrated_mode, int passes = 1, bool opt_in_features = true) {
     // Build a synthetic 2-layer Q3_G64 safetensors checkpoint on disk and run MoeTierManager
     // exercising ALL 3 tiers: VRAM slot hits + overlapped CPU AVX2 misses + async PCIe streaming + bounded RAM LRU!
     const int num_layers = 2, E = 4, D = 256, inter = 128, K = 2, T = 4;
@@ -5916,6 +5916,14 @@ static void run_moe_tier_manager_3tier_case(bool integrated_mode, int passes = 1
     ink::MoeTierManager tm;
     tm.set_uva_zerocopy(true);
     tm.set_integrated_memory(integrated_mode);
+    EXPECT_TRUE(!tm.expert_reads_direct());
+    EXPECT_TRUE(!tm.expert_prefetch());
+    EXPECT_TRUE(tm.lru_eviction());
+    if (integrated_mode && opt_in_features) {
+        tm.set_expert_direct_io(true);
+        tm.set_expert_prefetch(true);
+        tm.set_expert_loop_eviction(true);
+    }
     tm.register_layers(&st, num_layers, E, D, inter, K, T, gate_cap, up_cap, 1, 2, 3);
     tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 0, stream);
     EXPECT_TRUE(tm.active());
@@ -6007,9 +6015,11 @@ static void run_moe_tier_manager_3tier_case(bool integrated_mode, int passes = 1
         EXPECT_TRUE(tm.stats().ram_pinned_dmas == 0);
         EXPECT_TRUE(tm.stats().cpu_executions == 0);
         EXPECT_TRUE(tm.stats().ram_uva_zerocopy == (uint64_t)(8 * passes));
-        EXPECT_TRUE(tm.expert_reads_direct());
-        EXPECT_TRUE(tm.expert_prefetch());
-        if (passes >= 3) {
+        EXPECT_TRUE(tm.expert_reads_direct() == opt_in_features);
+        EXPECT_TRUE(tm.expert_prefetch() == opt_in_features);
+        EXPECT_TRUE(tm.lru_eviction() == !opt_in_features);
+        if (st.direct_io_available()) EXPECT_TRUE((st.direct_bytes_read() > 0) == opt_in_features);
+        if (passes >= 3 && opt_in_features) {
             EXPECT_TRUE(tm.stats().prefetch_issued >= 1);
             EXPECT_TRUE(tm.stats().prefetch_hits >= 1);
             EXPECT_TRUE(tm.stats().prefetch_hits <= tm.stats().prefetch_issued);
@@ -6041,6 +6051,10 @@ static void test_moe_tier_manager_3tier_parity() { run_moe_tier_manager_3tier_ca
 static void test_moe_tier_manager_integrated_single_pool_zero_copy() { run_moe_tier_manager_3tier_case(true); }
 
 static void test_moe_tier_manager_integrated_prefetch_next_layer_parity() { run_moe_tier_manager_3tier_case(true, 4); }
+
+static void test_moe_tier_manager_integrated_defaults_buffered_lru_without_prefetch() {
+    run_moe_tier_manager_3tier_case(true, 4, false);
+}
 
 static void test_qwen4_ple_staged_rows_match_resident_lookup() {
     const int T = 5;
@@ -7208,6 +7222,7 @@ int main() {
     run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
     run_test("test_moe_tier_manager_integrated_single_pool_zero_copy", test_moe_tier_manager_integrated_single_pool_zero_copy);
     run_test("test_moe_tier_manager_integrated_prefetch_next_layer_parity", test_moe_tier_manager_integrated_prefetch_next_layer_parity);
+    run_test("test_moe_tier_manager_integrated_defaults_buffered_lru_without_prefetch", test_moe_tier_manager_integrated_defaults_buffered_lru_without_prefetch);
     run_test("test_qwen4_ple_staged_rows_match_resident_lookup", test_qwen4_ple_staged_rows_match_resident_lookup);
     run_test("test_qwen4_moe_slot_pool_remap_matches_resident_experts", test_qwen4_moe_slot_pool_remap_matches_resident_experts);
     run_test("test_moe_tier_manager_depth_first_mega_parity", test_moe_tier_manager_depth_first_mega_parity);

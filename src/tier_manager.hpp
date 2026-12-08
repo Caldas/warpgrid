@@ -265,6 +265,9 @@ class MoeTierManager {
         cudaEvent_t wait_ev = nullptr;
     };
     int prefetch_mode_ = -1;
+    int direct_mode_ = -1;
+    int loop_eviction_mode_ = -1;
+    uint64_t ram_loads_since_aging_ = 0;
     bool prefetch_enabled_ = false;
     std::unique_ptr<std::atomic<uint8_t>[]> ram_slot_state_;
     std::vector<uint8_t> ram_slot_prefetched_;
@@ -371,7 +374,8 @@ class MoeTierManager {
         ++stats_.ram_lru_misses;
         auto layer_at = [&](int i) { return ram_slot_layer_[i]; };
         auto touch_at = [&](int i) { return ram_slot_touch_[i]; };
-        auto rehits_at = [&](int i) { return lru_eviction() ? 0u : ram_slot_rehits_[i]; };
+        const bool lru = lru_eviction();
+        auto rehits_at = [&](int i) { return lru ? 0u : ram_slot_rehits_[i]; };
         auto unpinned = [&](int i) {
             return (ram_slot_cpu_pin_.empty() || !ram_slot_cpu_pin_[i]) && slot_state(i) != kSlotLoading;
         };
@@ -418,6 +422,7 @@ class MoeTierManager {
         ram_slot_layer_[slot] = layer;
         ram_slot_expert_[slot] = expert;
         ram_slot_touch_[slot] = ++ram_touch_clock_;
+        age_rehits_after_load(ram_slot_rehits_, ram_loads_since_aging_);
         ram_slot_rehits_[slot] = 0;
         ram_slot_prefetched_[slot] = 0;
         ram_slot_of_[key_idx(layer, expert)] = slot;
@@ -513,7 +518,8 @@ class MoeTierManager {
         };
         auto layer_at = [&](int i) { return ram_slot_layer_[i]; };
         auto touch_at = [&](int i) { return ram_slot_touch_[i]; };
-        auto rehits_at = [&](int i) { return lru_eviction() ? 0u : ram_slot_rehits_[i]; };
+        const bool lru = lru_eviction();
+        auto rehits_at = [&](int i) { return lru ? 0u : ram_slot_rehits_[i]; };
         std::vector<PrefetchJob> jobs;
         for (int e : want) {
             if (jobs.size() >= cap) break;
@@ -834,28 +840,41 @@ public:
         static const LayerScheduleTracker kNone;
         return lru_eviction() ? kNone : layer_schedule_;
     }
-    /** Expert loads bypass the page cache (O_DIRECT) on unified memory, where a cached copy competes with the pool for the same RAM. */
-    bool expert_reads_direct() const { return integrated_memory_ && env_switch("WARPGRID_EXPERT_DIRECT_IO", 1) != 0; }
-    /** Forces the next-layer expert prefetch on or off; by default it runs on integrated memory. */
+    /** Forces O_DIRECT expert loads on or off; they apply only on integrated memory. */
+    void set_expert_direct_io(bool enabled) { direct_mode_ = enabled ? 1 : 0; }
+    /**
+     * Whether expert loads bypass the page cache (O_DIRECT): only on integrated memory, and only when
+     * WARPGRID_EXPERT_DIRECT_IO=1 or set_expert_direct_io(true) asks for it. Off by default.
+     */
+    bool expert_reads_direct() const {
+        if (!integrated_memory_) return false;
+        const int env = env_switch("WARPGRID_EXPERT_DIRECT_IO", -1);
+        return env >= 0 ? env > 0 : direct_mode_ > 0;
+    }
+    /** Forces the next-layer expert prefetch on or off. */
     void set_expert_prefetch(bool enabled) { prefetch_mode_ = enabled ? 1 : 0; }
-    /** Whether expert prefetch is configured: the override, else integrated memory. */
+    /** Whether expert prefetch runs: WARPGRID_EXPERT_PREFETCH, else set_expert_prefetch. Off by default. */
     bool expert_prefetch() const {
         const int env = env_switch("WARPGRID_EXPERT_PREFETCH", -1);
         if (env >= 0) return env > 0;
-        return prefetch_mode_ < 0 ? integrated_memory_ : prefetch_mode_ > 0;
+        return prefetch_mode_ > 0;
     }
     /** Reads an integer switch from the environment, returning fallback when it is unset or empty. */
     static int env_switch(const char* name, int fallback) {
         const char* v = std::getenv(name);
         return (v != nullptr && *v != '\0') ? std::atoi(v) : fallback;
     }
-    /** True when WARPGRID_EXPERT_EVICT=lru asks for plain least-recently-used eviction of RAM expert slots. */
-    static bool lru_eviction() {
-        static const bool lru = [] {
-            const char* v = std::getenv("WARPGRID_EXPERT_EVICT");
-            return v != nullptr && std::string(v) == "lru";
-        }();
-        return lru;
+    /** Forces the loop-aware eviction schedule for RAM expert slots on or off. */
+    void set_expert_loop_eviction(bool enabled) { loop_eviction_mode_ = enabled ? 1 : 0; }
+    /**
+     * Whether RAM expert slots use plain least-recently-used eviction instead of the loop-aware schedule:
+     * WARPGRID_EXPERT_EVICT=lru or =loop, else set_expert_loop_eviction. LRU by default.
+     */
+    bool lru_eviction() const {
+        const char* v = std::getenv("WARPGRID_EXPERT_EVICT");
+        if (v != nullptr && std::strcmp(v, "lru") == 0) return true;
+        if (v != nullptr && std::strcmp(v, "loop") == 0) return false;
+        return loop_eviction_mode_ <= 0;
     }
     void set_host_mem_available_bytes(size_t bytes) { host_mem_available_bytes_ = bytes; }
     void set_max_vram_slots(int cap) { max_vram_slots_cap_ = cap; }
