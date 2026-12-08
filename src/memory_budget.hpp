@@ -83,6 +83,17 @@ inline size_t integrated_host_reserve_bytes(size_t total_bytes) {
     return std::max(GiB, total_bytes / 8);
 }
 
+/**
+ * Bytes of host RAM the automatic expert pool leaves free on an integrated GPU: max(512 MiB, total / 16).
+ * Smaller than the host reserve because the pool is the main consumer of RAM there: on an 8 GB
+ * Jetson Orin Nano a 2.9 GiB pool decoded about twice as fast as the 2.4 GiB one the host reserve
+ * allowed, with swap staying under 160 MiB.
+ */
+inline size_t integrated_pool_reserve_bytes(size_t total_bytes) {
+    constexpr size_t MiB = 1ULL << 20;
+    return std::max(512 * MiB, total_bytes / 16);
+}
+
 namespace detail {
 inline size_t sub_floor0(size_t a, size_t b) { return a > b ? a - b : 0; }
 inline size_t gb_to_bytes(double gb) { return gb > 0.0 ? static_cast<size_t>(gb * 1024.0 * 1024.0 * 1024.0) : 0; }
@@ -104,7 +115,7 @@ inline size_t device_headroom_bytes(const ExpertPoolInputs& in) {
  * Size of the expert pool.
  * Discrete: free - 420 MiB, capped by requested_gb as a total device budget.
  * Integrated: requested_gb is the pool size itself (capped to available - 512 MiB);
- * without a request the pool takes the headroom left after the host reserve.
+ * without a request the pool takes what is available minus integrated_pool_reserve_bytes.
  */
 inline size_t plan_expert_pool_bytes(const ExpertPoolInputs& in) {
     constexpr size_t MiB = 1ULL << 20;
@@ -120,7 +131,7 @@ inline size_t plan_expert_pool_bytes(const ExpertPoolInputs& in) {
     if (requested > 0) {
         return std::min(requested, detail::sub_floor0(detail::integrated_available_bytes(in), 512 * MiB));
     }
-    return device_headroom_bytes(in);
+    return detail::sub_floor0(detail::integrated_available_bytes(in), integrated_pool_reserve_bytes(in.total_bytes));
 }
 
 /**

@@ -4561,7 +4561,7 @@ static void test_expert_pool_budget_discrete_keeps_free_minus_reserve() {
     EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
 }
 
-static void test_expert_pool_budget_integrated_uses_mem_available_and_reserve() {
+static void test_device_headroom_integrated_uses_mem_available_and_host_reserve() {
     constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
     ink::ExpertPoolInputs in;
     in.integrated = true;
@@ -4570,11 +4570,30 @@ static void test_expert_pool_budget_integrated_uses_mem_available_and_reserve() 
     in.mem_available_bytes = 5 * GiB;
     EXPECT_EQ(ink::integrated_host_reserve_bytes(in.total_bytes), 1 * GiB);
     EXPECT_EQ(ink::integrated_host_reserve_bytes(64 * GiB), 8 * GiB);
-    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 4 * GiB);
+    EXPECT_EQ(ink::device_headroom_bytes(in), 4 * GiB);
     in.mem_available_bytes = 0;
-    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 5 * GiB);
+    EXPECT_EQ(ink::device_headroom_bytes(in), 5 * GiB);
     in.mem_available_bytes = 768 * MiB;
+    EXPECT_EQ(ink::device_headroom_bytes(in), (size_t)0);
+}
+
+static void test_expert_pool_auto_on_integrated_keeps_small_reserve() {
+    constexpr size_t GiB = 1ULL << 30, MiB = 1ULL << 20;
+    EXPECT_EQ(ink::integrated_pool_reserve_bytes(7485 * MiB), 512 * MiB);
+    EXPECT_EQ(ink::integrated_pool_reserve_bytes(64 * GiB), 4 * GiB);
+    ink::ExpertPoolInputs in;
+    in.integrated = true;
+    in.total_bytes = 7485 * MiB;
+    in.free_bytes = 6 * GiB;
+    in.mem_available_bytes = 5 * GiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 5 * GiB - 512 * MiB);
+    in.mem_available_bytes = 0;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 6 * GiB - 512 * MiB);
+    in.mem_available_bytes = 400 * MiB;
     EXPECT_EQ(ink::plan_expert_pool_bytes(in), (size_t)0);
+    in.total_bytes = 64 * GiB;
+    in.mem_available_bytes = 40 * GiB;
+    EXPECT_EQ(ink::plan_expert_pool_bytes(in), 36 * GiB);
 }
 
 static void test_expert_pool_budget_integrated_request_is_pool_size() {
@@ -11072,7 +11091,8 @@ int main() {
     run_test("test_ttft_percentiles_poll_only", test_ttft_percentiles_poll_only);
     run_test("test_host_meminfo_reader", test_host_meminfo_reader);
     run_test("test_expert_pool_budget_discrete_keeps_free_minus_reserve", test_expert_pool_budget_discrete_keeps_free_minus_reserve);
-    run_test("test_expert_pool_budget_integrated_uses_mem_available_and_reserve", test_expert_pool_budget_integrated_uses_mem_available_and_reserve);
+    run_test("test_device_headroom_integrated_uses_mem_available_and_host_reserve", test_device_headroom_integrated_uses_mem_available_and_host_reserve);
+    run_test("test_expert_pool_auto_on_integrated_keeps_small_reserve", test_expert_pool_auto_on_integrated_keeps_small_reserve);
     run_test("test_expert_pool_budget_integrated_request_is_pool_size", test_expert_pool_budget_integrated_request_is_pool_size);
     run_test("test_hybrid_decision_integrated_counts_host_reserve", test_hybrid_decision_integrated_counts_host_reserve);
     run_test("test_should_prewarm_file_only_when_it_fits_with_reserve", test_should_prewarm_file_only_when_it_fits_with_reserve);
