@@ -155,6 +155,24 @@ Legacy figures `v0.7.5-30-g54ae5fd` (commit `54ae5fd`, hand-measured 2026-12-07;
 > - Baseline profile: 80.6% of incremental chunk time (T=256, 4,719 ms/chunk) sat in moe_gpu (1,667 ms, 35.3%, ungrouped Q3 MoE), kv_pr (1,321 ms, 28.0%, ~174K uncoalesced 4 KiB pread()s per chunk after breadth-first Cold-MoE evicted the 10-layer KV files from page cache) and moe_io (817 ms, 17.3%, synchronous Cold-MoE LRU misses).
 > - Prefill speedup 3.87× / 3.59× / 2.76× (turns 1–3), bit-exact, zero swap growth, peak RSS 8.70–8.73 GiB.
 
+Legacy figures `v0.7.6` (commit `5966544`, hand-measured 2026-12-07; source: Solo v0.7.6 realistic 9-turn coding session on 16 GB M4 Mac mini (2026-12-07)):
+
+| Mode | Workload | Method | c | Shape | Decode (tok/s) | Prefill (tok/s) | TTFT (s) | Peak RSS (GiB) | Context (tokens) |
+|---|---|---|---:|---|---:|---:|---:|---:|---:|
+| fast-fp8 | coding-turn-1 | sse | 1 | cached_tokens=0, new_tokens=23762, output_tokens=128, swap_used_mb=1030.9 | 11.8 | 66.0 | 360.28 | 8.67 | 23,762 |
+| fast-fp8 | coding-turn-2 | sse | 1 | cached_tokens=23889, new_tokens=3295, output_tokens=128, swap_used_mb=1085.3 | 11.7 | 64.6 | 51.04 | 8.68 | 27,184 |
+| fast-fp8 | coding-turn-3 | sse | 1 | cached_tokens=27311, new_tokens=4165, output_tokens=128, swap_used_mb=1096.4 | 13.2 | 61.6 | 67.64 | 8.64 | 31,476 |
+| fast-fp8 | coding-turn-4 | sse | 1 | cached_tokens=31603, new_tokens=4564, output_tokens=128, swap_used_mb=1094.6 | 13.2 | 57.0 | 80.05 | 8.65 | 36,167 |
+| fast-fp8 | coding-turn-5 | sse | 1 | cached_tokens=36294, new_tokens=3572, output_tokens=128, swap_used_mb=1094.9 | 11.5 | 64.5 | 55.42 | 8.65 | 39,866 |
+| fast-fp8 | coding-turn-6 | sse | 1 | cached_tokens=39993, new_tokens=4531, output_tokens=128, swap_used_mb=1087.1 | 13.6 | 57.3 | 79.09 | 8.65 | 44,524 |
+| fast-fp8 | coding-turn-7 | sse | 1 | cached_tokens=44651, new_tokens=6596, output_tokens=128, swap_used_mb=1086.2 | 11.1 | 63.7 | 103.59 | 8.64 | 51,247 |
+| fast-fp8 | coding-turn-8 | sse | 1 | cached_tokens=51374, new_tokens=3871, output_tokens=128, swap_used_mb=1046.2 | 10.5 | 62.3 | 62.11 | 8.66 | 55,245 |
+| fast-fp8 | coding-turn-9-recall | sse | 1 | cached_tokens=55372, new_tokens=47, output_tokens=64, swap_used_mb=1046.2 | 11.8 | 11.6 | 4.06 | 3.97 | 55,419 |
+
+> - 9-turn realistic coding session (23.8K → 55.4K tokens) on released v0.7.6 (commit 5966544, post-54ae5fd), --fast-fp8 --max-seq-len 262144 --max-slots 1 with QSA sparse KV NVMe offload auto-enabled (idx_comp_k=0.16 GiB, 7,202 hot Cold-MoE experts / 8.57 GiB, MTLIOCommandQueue 11 shards), temp=0, thinking=off, gen=128 per turn (T9 recall probe gen=64).
+> - 100% in-place slot-0 prefix cache hits on turns 2–9. Realistic 128-token replies amortize Cold-MoE LRU warm-up (10.5–13.6 tok/s decode across 23.8K–55.4K context).
+> - Peak RSS 8.68 GiB, system swap flat (1,060.6 MB baseline → 1,046.2 MB final, max delta +35.8 MB). Turn-9 needle recall at 55,419 tokens (RETRY_BACKOFF_SEED = 0x7A4F in src/retry_policy.cpp): PASS.
+
 #### Qwen4-35B-A3B Q2_G32_SYM_FP8 (`qwen4-35b-a3b-q2`)
 
 Fits: one server at 4,096 tokens for `prose`, `code`, up to 29 concurrent (ladder c=1, 8).
