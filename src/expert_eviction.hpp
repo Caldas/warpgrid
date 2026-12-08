@@ -112,6 +112,18 @@ private:
 };
 
 /**
+ * Counts one more slot load and, once per rehits.size() loads, halves every slot's rehit count, so the
+ * protection a slot earned long ago fades instead of pinning it for the whole run. Returns true when it aged.
+ */
+inline bool age_rehits_after_load(std::vector<uint32_t>& rehits, uint64_t& loads_since_aging) {
+    if (rehits.empty()) return false;
+    if (++loads_since_aging < rehits.size()) return false;
+    loads_since_aging = 0;
+    for (uint32_t& r : rehits) r >>= 1;
+    return true;
+}
+
+/**
  * Picks the expert slot to overwrite among the num_slots for which allowed(i) holds. An empty slot
  * (layer_at(i) < 0) goes first. Then slots never hit again since they were loaded (rehits_at(i) == 0), the
  * one whose layer runs again furthest in the learned schedule first (Belady's choice at layer granularity),

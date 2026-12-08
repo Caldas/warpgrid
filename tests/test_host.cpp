@@ -4273,6 +4273,26 @@ static void test_layer_schedule_tracker_learns_period_and_next_use() {
     EXPECT_TRUE(!t.learned());
 }
 
+static void test_rehit_protection_halves_once_per_pool_turn() {
+    std::vector<uint32_t> rehits = {4, 1, 0, 7};
+    uint64_t loads = 0;
+    EXPECT_TRUE(!ink::age_rehits_after_load(rehits, loads));
+    EXPECT_TRUE(!ink::age_rehits_after_load(rehits, loads));
+    EXPECT_TRUE(!ink::age_rehits_after_load(rehits, loads));
+    EXPECT_EQ(rehits[0], 4u);
+    EXPECT_TRUE(ink::age_rehits_after_load(rehits, loads));
+    EXPECT_EQ(rehits[0], 2u);
+    EXPECT_EQ(rehits[1], 0u);
+    EXPECT_EQ(rehits[2], 0u);
+    EXPECT_EQ(rehits[3], 3u);
+    EXPECT_EQ(loads, (uint64_t)0);
+    for (int i = 0; i < 8; ++i) ink::age_rehits_after_load(rehits, loads);
+    EXPECT_EQ(rehits[0], 0u);
+    EXPECT_EQ(rehits[3], 0u);
+    std::vector<uint32_t> none;
+    EXPECT_TRUE(!ink::age_rehits_after_load(none, loads));
+}
+
 static void test_select_expert_victim_prefers_empty_then_furthest_layer_then_lru() {
     ink::LayerScheduleTracker cold;
     std::vector<int> layer = {3, 5, -1, 4};
@@ -11097,6 +11117,7 @@ int main() {
     run_test("test_hybrid_decision_integrated_counts_host_reserve", test_hybrid_decision_integrated_counts_host_reserve);
     run_test("test_should_prewarm_file_only_when_it_fits_with_reserve", test_should_prewarm_file_only_when_it_fits_with_reserve);
     run_test("test_layer_schedule_tracker_learns_period_and_next_use", test_layer_schedule_tracker_learns_period_and_next_use);
+    run_test("test_rehit_protection_halves_once_per_pool_turn", test_rehit_protection_halves_once_per_pool_turn);
     run_test("test_select_expert_victim_prefers_empty_then_furthest_layer_then_lru", test_select_expert_victim_prefers_empty_then_furthest_layer_then_lru);
     run_test("test_schedule_aware_eviction_rereads_less_than_lru_on_inkling_loop", test_schedule_aware_eviction_rereads_less_than_lru_on_inkling_loop);
     run_test("test_layer_schedule_next_layer_and_expert_usage_history", test_layer_schedule_next_layer_and_expert_usage_history);
