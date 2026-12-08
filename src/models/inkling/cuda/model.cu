@@ -2338,10 +2338,11 @@ void Inkling2Model::print_profile() const {
     if (tier_mgr.active()) {
         const auto& s = tier_mgr.stats();
         double hit_pct = s.total_expert_calls ? (100.0 * (double)s.vram_hits / (double)s.total_expert_calls) : 0.0;
-        fprintf(stderr, "  Hybrid MoE TierMgr    : calls=%llu vram_hits=%llu (%.1f%%) cpu=%llu pcie=%llu promo=%llu ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+        fprintf(stderr, "  Hybrid MoE TierMgr    : calls=%llu vram_hits=%llu (%.1f%%) cpu=%llu pcie=%llu promo=%llu ram_miss=%llu prefetch=%llu/%llu (slots=%d, cpu_max_m=%d)\n",
                 (unsigned long long)s.total_expert_calls, (unsigned long long)s.vram_hits, hit_pct,
                 (unsigned long long)s.cpu_executions, (unsigned long long)s.pcie_streams,
                 (unsigned long long)s.vram_promotions, (unsigned long long)s.ram_lru_misses,
+                (unsigned long long)s.prefetch_hits, (unsigned long long)s.prefetch_issued,
                 tier_mgr.num_vram_slots(), tier_mgr.cpu_pcie_threshold());
     }
 }

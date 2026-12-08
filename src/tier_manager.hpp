@@ -1,5 +1,6 @@
 #pragma once
 #include "cpu_moe.hpp"
+#include "expert_eviction.hpp"
 #include "memory_budget.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "models/inkling/cuda/quant_q3_q2.cuh"
@@ -9,14 +10,19 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <cstdlib>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -119,6 +125,8 @@ struct TierManagerStats {
     uint64_t lfu_decays = 0;
     uint64_t ram_pinned_dmas = 0;
     uint64_t ram_uva_zerocopy = 0;
+    uint64_t prefetch_issued = 0;
+    uint64_t prefetch_hits = 0;
 };
 
 // Shared, allocation-free LFU-aged LRU policy. The frequency term protects hot
@@ -243,6 +251,30 @@ class MoeTierManager {
     std::vector<int> ram_slot_layer_;
     std::vector<int> ram_slot_expert_;
     std::vector<uint64_t> ram_slot_touch_;
+    std::vector<uint32_t> ram_slot_rehits_;
+    LayerScheduleTracker layer_schedule_;
+    ExpertUsageHistory expert_usage_;
+
+    static constexpr uint8_t kSlotReady = 1;
+    static constexpr uint8_t kSlotLoading = 0;
+    static constexpr uint8_t kSlotFailed = 2;
+    struct PrefetchJob {
+        int slot = -1;
+        int layer = -1;
+        int expert = -1;
+        cudaEvent_t wait_ev = nullptr;
+    };
+    int prefetch_mode_ = -1;
+    bool prefetch_enabled_ = false;
+    std::unique_ptr<std::atomic<uint8_t>[]> ram_slot_state_;
+    std::vector<uint8_t> ram_slot_prefetched_;
+    std::mutex prefetch_mu_;
+    std::condition_variable prefetch_cv_;
+    std::vector<PrefetchJob> prefetch_queue_;
+    size_t prefetch_inflight_ = 0;
+    bool prefetch_stop_ = false;
+    int prefetch_device_ = 0;
+    std::thread prefetch_thread_;
     std::vector<int32_t> ram_slot_of_; // [num_layers * E] -> ram slot or -1
     std::vector<cudaEvent_t> ram_slot_done_ev_;
     std::vector<uint8_t> ram_slot_busy_;
@@ -318,45 +350,52 @@ class MoeTierManager {
     }
 
     int ensure_ram_expert(int layer, int expert) {
-        const auto& lb = layers_[layer];
-        const auto& lo = lb.layout;
         const int key = key_idx(layer, expert);
+        expert_usage_.record(layer, expert);
         int slot = ram_slot_of_[key];
-        if (slot >= 0) {
+        if (slot >= 0 && wait_slot_loaded(slot)) {
             ram_slot_touch_[slot] = ++ram_touch_clock_;
+            if (ram_slot_prefetched_[slot]) {
+                ram_slot_prefetched_[slot] = 0;
+                ++stats_.prefetch_hits;
+            } else {
+                ++ram_slot_rehits_[slot];
+            }
+            return slot;
+        }
+        if (slot >= 0) {
+            load_expert_into_slot(slot, layer, expert);
             return slot;
         }
 
         ++stats_.ram_lru_misses;
-        int victim = -1;
-        uint64_t best_touch = std::numeric_limits<uint64_t>::max();
-        for (int i = 0; i < num_ram_slots_; ++i) {
-            if (!ram_slot_cpu_pin_.empty() && ram_slot_cpu_pin_[i]) continue;
-            if (ram_slot_layer_[i] < 0) {
-                victim = i;
-                break;
-            }
-            if (ram_slot_is_idle(i) && ram_slot_touch_[i] < best_touch) {
-                best_touch = ram_slot_touch_[i];
-                victim = i;
-            }
-        }
+        auto layer_at = [&](int i) { return ram_slot_layer_[i]; };
+        auto touch_at = [&](int i) { return ram_slot_touch_[i]; };
+        auto rehits_at = [&](int i) { return lru_eviction() ? 0u : ram_slot_rehits_[i]; };
+        auto unpinned = [&](int i) {
+            return (ram_slot_cpu_pin_.empty() || !ram_slot_cpu_pin_[i]) && slot_state(i) != kSlotLoading;
+        };
+        int victim = select_expert_victim(num_ram_slots_, eviction_schedule(), layer_at, touch_at, rehits_at, [&](int i) {
+            return unpinned(i) && (ram_slot_layer_[i] < 0 || ram_slot_is_idle(i));
+        });
         if (victim < 0) {
-            for (int i = 0; i < num_ram_slots_; ++i) {
-                if (!ram_slot_cpu_pin_.empty() && ram_slot_cpu_pin_[i]) continue;
-                if (ram_slot_touch_[i] < best_touch) {
-                    best_touch = ram_slot_touch_[i];
-                    victim = i;
-                }
+            victim = select_expert_victim(num_ram_slots_, eviction_schedule(), layer_at, touch_at, rehits_at, unpinned);
+            if (victim < 0) {
+                drain_prefetch();
+                victim = select_expert_victim(num_ram_slots_, eviction_schedule(), layer_at, touch_at, rehits_at, unpinned);
             }
             wait_ram_slot_idle(victim);
         }
 
-        if (ram_slot_layer_[victim] >= 0) {
-            ram_slot_of_[key_idx(ram_slot_layer_[victim], ram_slot_expert_[victim])] = -1;
-        }
-        uint8_t* dst = ram_pool_data() + static_cast<size_t>(victim) * slot_stride_;
-        const std::vector<SafetensorsFile::SliceRequest> reqs = {
+        assign_slot(victim, layer, expert);
+        load_expert_into_slot(victim, layer, expert);
+        return victim;
+    }
+
+    std::vector<SafetensorsFile::SliceRequest> expert_slice_requests(int layer, int expert, uint8_t* dst) const {
+        const auto& lb = layers_[layer];
+        const auto& lo = lb.layout;
+        return {
             {lb.t_w13_a,  (size_t)expert * lo.len_w13_a,  dst + lo.off_w13_a,  lo.len_w13_a},
             {lb.t_w13_b,  (size_t)expert * lo.len_w13_b,  dst + lo.off_w13_b,  lo.len_w13_b},
             {lb.t_w13_sc, (size_t)expert * lo.len_w13_sc, dst + lo.off_w13_sc, lo.len_w13_sc},
@@ -366,12 +405,138 @@ class MoeTierManager {
             {lb.t_w2_sc,  (size_t)expert * lo.len_w2_sc,  dst + lo.off_w2_sc,  lo.len_w2_sc},
             {lb.t_w2_mn,  (size_t)expert * lo.len_w2_mn,  dst + lo.off_w2_mn,  lo.len_w2_mn},
         };
-        st_->pread_batch(reqs, kExpertReadThreads);
-        ram_slot_layer_[victim] = layer;
-        ram_slot_expert_[victim] = expert;
-        ram_slot_touch_[victim] = ++ram_touch_clock_;
-        ram_slot_of_[key] = victim;
-        return victim;
+    }
+
+    uint8_t slot_state(int slot) const {
+        return ram_slot_state_ ? ram_slot_state_[slot].load(std::memory_order_acquire) : kSlotReady;
+    }
+
+    void assign_slot(int slot, int layer, int expert) {
+        if (ram_slot_layer_[slot] >= 0) {
+            ram_slot_of_[key_idx(ram_slot_layer_[slot], ram_slot_expert_[slot])] = -1;
+        }
+        ram_slot_layer_[slot] = layer;
+        ram_slot_expert_[slot] = expert;
+        ram_slot_touch_[slot] = ++ram_touch_clock_;
+        ram_slot_rehits_[slot] = 0;
+        ram_slot_prefetched_[slot] = 0;
+        ram_slot_of_[key_idx(layer, expert)] = slot;
+    }
+
+    void load_expert_into_slot(int slot, int layer, int expert) {
+        uint8_t* dst = ram_pool_data() + static_cast<size_t>(slot) * slot_stride_;
+        st_->pread_batch(expert_slice_requests(layer, expert, dst), kExpertReadThreads, expert_reads_direct());
+        ram_slot_prefetched_[slot] = 0;
+        if (ram_slot_state_) ram_slot_state_[slot].store(kSlotReady, std::memory_order_release);
+    }
+
+    bool wait_slot_loaded(int slot) {
+        if (slot_state(slot) == kSlotLoading) {
+            std::unique_lock<std::mutex> lk(prefetch_mu_);
+            prefetch_cv_.wait(lk, [&] { return slot_state(slot) != kSlotLoading; });
+        }
+        return slot_state(slot) == kSlotReady;
+    }
+
+    void drain_prefetch() {
+        std::unique_lock<std::mutex> lk(prefetch_mu_);
+        prefetch_cv_.wait(lk, [&] { return prefetch_queue_.empty() && prefetch_inflight_ == 0; });
+    }
+
+    void prefetch_worker() {
+        cudaSetDevice(prefetch_device_);
+        std::unique_lock<std::mutex> lk(prefetch_mu_);
+        for (;;) {
+            prefetch_cv_.wait(lk, [&] { return prefetch_stop_ || !prefetch_queue_.empty(); });
+            if (prefetch_queue_.empty()) return;
+            const PrefetchJob job = prefetch_queue_.front();
+            prefetch_queue_.erase(prefetch_queue_.begin());
+            ++prefetch_inflight_;
+            lk.unlock();
+            uint8_t state = kSlotReady;
+            try {
+                if (job.wait_ev) check_cuda(cudaEventSynchronize(job.wait_ev), "prefetch_wait_slot");
+                uint8_t* dst = ram_pool_data() + static_cast<size_t>(job.slot) * slot_stride_;
+                st_->pread_batch(expert_slice_requests(job.layer, job.expert, dst), kExpertReadThreads, expert_reads_direct());
+            } catch (...) {
+                state = kSlotFailed;
+            }
+            lk.lock();
+            ram_slot_state_[job.slot].store(state, std::memory_order_release);
+            --prefetch_inflight_;
+            prefetch_cv_.notify_all();
+        }
+    }
+
+    void start_prefetch_thread() {
+        stop_prefetch_thread();
+        expert_usage_.reset();
+        prefetch_enabled_ = expert_prefetch() && bounded_ram_mode_ &&
+                            num_ram_slots_ > 0;
+        ram_slot_state_.reset(new std::atomic<uint8_t>[static_cast<size_t>(std::max(1, num_ram_slots_))]);
+        for (int i = 0; i < std::max(1, num_ram_slots_); ++i) ram_slot_state_[i].store(kSlotReady);
+        ram_slot_prefetched_.assign((size_t)num_ram_slots_, 0);
+        if (!prefetch_enabled_) return;
+        prefetch_stop_ = false;
+        if (cudaGetDevice(&prefetch_device_) != cudaSuccess) prefetch_device_ = 0;
+        try {
+            prefetch_thread_ = std::thread([this] { prefetch_worker(); });
+        } catch (const std::system_error&) {
+            prefetch_enabled_ = false;
+        }
+    }
+
+    void stop_prefetch_thread() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(prefetch_mu_);
+            prefetch_stop_ = true;
+            prefetch_cv_.notify_all();
+        }
+        if (prefetch_thread_.joinable()) prefetch_thread_.join();
+        prefetch_queue_.clear();
+        prefetch_inflight_ = 0;
+        prefetch_enabled_ = false;
+    }
+
+    void issue_next_layer_prefetch() {
+        if (!prefetch_enabled_) return;
+        const int next = layer_schedule_.next_layer();
+        if (next < 0 || next >= num_layers_) return;
+        const std::vector<int>& want = expert_usage_.last_visit(next);
+        if (want.empty()) return;
+        const size_t cap = std::max<size_t>(1, static_cast<size_t>(num_ram_slots_) / 2);
+        auto is_target = [&](int i) {
+            if (ram_slot_layer_[i] != next) return false;
+            for (int e : want)
+                if (ram_slot_expert_[i] == e) return true;
+            return false;
+        };
+        auto layer_at = [&](int i) { return ram_slot_layer_[i]; };
+        auto touch_at = [&](int i) { return ram_slot_touch_[i]; };
+        auto rehits_at = [&](int i) { return lru_eviction() ? 0u : ram_slot_rehits_[i]; };
+        std::vector<PrefetchJob> jobs;
+        for (int e : want) {
+            if (jobs.size() >= cap) break;
+            if (e < 0 || e >= E_ || ram_slot_of_[key_idx(next, e)] >= 0) continue;
+            const int victim = select_expert_victim(num_ram_slots_, eviction_schedule(), layer_at, touch_at, rehits_at, [&](int i) {
+                return (ram_slot_cpu_pin_.empty() || !ram_slot_cpu_pin_[i]) && slot_state(i) == kSlotReady && !is_target(i);
+            });
+            if (victim < 0) break;
+            PrefetchJob job;
+            job.slot = victim;
+            job.layer = next;
+            job.expert = e;
+            job.wait_ev = ram_slot_busy_[victim] ? ram_slot_done_ev_[victim] : nullptr;
+            assign_slot(victim, next, e);
+            ram_slot_prefetched_[victim] = 1;
+            ram_slot_state_[victim].store(kSlotLoading, std::memory_order_release);
+            jobs.push_back(job);
+        }
+        if (jobs.empty()) return;
+        stats_.prefetch_issued += jobs.size();
+        std::lock_guard<std::mutex> lk(prefetch_mu_);
+        prefetch_queue_.insert(prefetch_queue_.end(), jobs.begin(), jobs.end());
+        prefetch_cv_.notify_all();
     }
 
     void maybe_decay_hit_counts() {
@@ -593,6 +758,8 @@ public:
     MoeTierManager& operator=(const MoeTierManager&) = delete;
 
     void release() noexcept {
+        stop_prefetch_thread();
+        ram_slot_state_.reset();
         for (size_t i = 0; i < ram_slot_done_ev_.size(); ++i) {
             if (ram_slot_done_ev_[i]) {
                 if (i < ram_slot_busy_.size() && ram_slot_busy_[i]) {
@@ -662,6 +829,34 @@ public:
      */
     void set_integrated_memory(bool enabled) { integrated_memory_ = enabled; }
     bool integrated_memory() const { return integrated_memory_; }
+    /** Schedule the victim choice uses: the learned one, or an empty one under plain LRU eviction. */
+    const LayerScheduleTracker& eviction_schedule() const {
+        static const LayerScheduleTracker kNone;
+        return lru_eviction() ? kNone : layer_schedule_;
+    }
+    /** Expert loads bypass the page cache (O_DIRECT) on unified memory, where a cached copy competes with the pool for the same RAM. */
+    bool expert_reads_direct() const { return integrated_memory_ && env_switch("WARPGRID_EXPERT_DIRECT_IO", 1) != 0; }
+    /** Forces the next-layer expert prefetch on or off; by default it runs on integrated memory. */
+    void set_expert_prefetch(bool enabled) { prefetch_mode_ = enabled ? 1 : 0; }
+    /** Whether expert prefetch is configured: the override, else integrated memory. */
+    bool expert_prefetch() const {
+        const int env = env_switch("WARPGRID_EXPERT_PREFETCH", -1);
+        if (env >= 0) return env > 0;
+        return prefetch_mode_ < 0 ? integrated_memory_ : prefetch_mode_ > 0;
+    }
+    /** Reads an integer switch from the environment, returning fallback when it is unset or empty. */
+    static int env_switch(const char* name, int fallback) {
+        const char* v = std::getenv(name);
+        return (v != nullptr && *v != '\0') ? std::atoi(v) : fallback;
+    }
+    /** True when WARPGRID_EXPERT_EVICT=lru asks for plain least-recently-used eviction of RAM expert slots. */
+    static bool lru_eviction() {
+        static const bool lru = [] {
+            const char* v = std::getenv("WARPGRID_EXPERT_EVICT");
+            return v != nullptr && std::string(v) == "lru";
+        }();
+        return lru;
+    }
     void set_host_mem_available_bytes(size_t bytes) { host_mem_available_bytes_ = bytes; }
     void set_max_vram_slots(int cap) { max_vram_slots_cap_ = cap; }
     // Read-only startup calibration / pool shape (for the dashboard runtime profile).
@@ -799,10 +994,13 @@ public:
         ram_slot_layer_.assign((size_t)num_ram_slots_, -1);
         ram_slot_expert_.assign((size_t)num_ram_slots_, -1);
         ram_slot_touch_.assign((size_t)num_ram_slots_, 0);
+        ram_slot_rehits_.assign((size_t)num_ram_slots_, 0);
+        layer_schedule_.reset();
         ram_slot_of_.assign((size_t)total_experts, -1);
         ram_slot_done_ev_.assign((size_t)num_ram_slots_, nullptr);
         ram_slot_busy_.assign((size_t)num_ram_slots_, 0);
         ram_slot_cpu_pin_.assign((size_t)num_ram_slots_, 0);
+        start_prefetch_thread();
     }
 
     // Allocate fixed-size VRAM slot pool (after dense weights, KV cache, workspace, and DFlash2 are allocated!),
@@ -912,15 +1110,17 @@ public:
         initialized_ = true;
         fprintf(stderr,
                 "[warpgrid-tier] Hybrid MoE active: VRAM pool=%d/%d experts (%.2f GiB, slot=%.2f MiB), "
-                "CPU threads=%d, CPU->PCIe threshold M>=%d, Tier3-RAM-LRU=%s, RAM-pool=%s, UVA=%s, unified=%s\n",
+                "RAM pool=%d experts (%.2f GiB), CPU threads=%d, CPU->PCIe threshold M>=%d, Tier3-RAM-LRU=%s, RAM-pool=%s, UVA=%s, unified=%s, direct-io=%s\n",
                 num_vram_slots_, total_experts,
                 ((double)num_vram_slots_ * slot_stride_) / (1024.0 * 1024.0 * 1024.0),
                 (double)slot_stride_ / (1024.0 * 1024.0),
+                num_ram_slots_, ((double)num_ram_slots_ * slot_stride_) / (1024.0 * 1024.0 * 1024.0),
                 cpu_exec_->num_threads(), cpu_pcie_threshold_,
                 bounded_ram_mode_ ? "ON (NVMe-backed)" : "mmap-direct",
                 bounded_ram_mode_ ? (ram_pool_pinned_ ? "pinned" : "pageable-fallback") : "n/a",
                 (enable_uva_zerocopy_ && ram_pool_dev_) ? "ON" : "OFF",
-                integrated_memory_ ? "ON" : "OFF");
+                integrated_memory_ ? "ON" : "OFF",
+                (expert_reads_direct() && st_ != nullptr && st_->direct_io_available()) ? "ON" : "OFF");
     }
 
     // Quick startup microbenchmark: compare 1-expert CPU AVX2 vs 1-expert PCIe H2D + GPU at M=1,2,4.
@@ -1021,6 +1221,8 @@ public:
         cublasHandle_t cublas,
         cudaStream_t stream)
     {
+        layer_schedule_.on_layer(layer);
+        expert_usage_.begin_visit(layer);
         const size_t tk = (size_t)T * K_;
         const bool is_mega = (T > max_T_);
         int32_t* h_ids_ptr = h_topk_ids_;
@@ -1421,6 +1623,7 @@ public:
             ++stats_.vram_promotions;
         }
 
+        issue_next_layer_prefetch();
         launch_fp32_to_bf16(d_moe_out_fp32, d_out, T * D_, stream);
     }
 };

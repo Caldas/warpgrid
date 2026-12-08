@@ -33,6 +33,7 @@
 // (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
 #include "gguf_loader.hpp"
+#include "memory_budget.hpp"
 #include "model_family.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
@@ -472,10 +473,13 @@ public:
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
     size_t kv_pool_max_bytes = 0; // shared KV block pool cap; 0 = half of physical RAM
     bool quiet = false;
+    int prewarm_threads = 2;
     // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
     bool use_vulkan = false;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device; 0 = automatic (vk_gguf_backend.hpp)
+    /** Resident Vulkan KV in FP16 even when FP32 would fit. */
+    bool vulkan_kv_fp16 = false;
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
     // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
@@ -510,6 +514,15 @@ public:
             }
         }
         gguf.open(file);
+        if (prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
+            const auto pw0 = std::chrono::steady_clock::now();
+            const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
+            const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
+            if (!quiet) {
+                fprintf(stderr, "[generic] page cache prewarmed: %.2f GB in %.2f s (%.0f MB/s, %d threads)\n",
+                        (double)pw_bytes / 1e9, pw_s, pw_s > 0.0 ? (double)pw_bytes / 1e6 / pw_s : 0.0, prewarm_threads);
+            }
+        }
         rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
         family_info = detect_from_gguf(gguf);
         if (!family_info.runnable_generic) {
@@ -930,6 +943,13 @@ public:
     bool vulkan_resident_has_head() const {
 #ifdef WARPGRID_VULKAN
         return vk_ && vk_->resident_has_head();
+#else
+        return false;
+#endif
+    }
+    bool vulkan_resident_kv_fp16() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ && vk_->resident_layers() > 0 && vk_->resident_kv_fp16();
 #else
         return false;
 #endif
@@ -1965,22 +1985,33 @@ private:
         if (!use_vulkan) return;
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(vulkan_device, vulkan_budget_gb, host_env);
+        vk->set_weight_source(gguf.path(), gguf.raw_data(), gguf.file_size());
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
         const uint64_t kvd = (uint64_t)cfg.num_kv_heads * (uint64_t)cfg.head_dim;
         int gpu_kv_seq = 0;
+        bool gpu_kv_f16 = false;
         uint64_t kv_per_layer = 0;
+        auto layer_weight_bytes = [](const GenericLayer& L) {
+            uint64_t b = 0;
+            for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down})
+                if (w->data) b += (uint64_t)w->N * w->row_bytes;
+            return b;
+        };
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
-            // Keep resident FP32 KV within <= 25% of Vulkan budget (and maxStorageBufferRange).
             // Require full req_max_seq coverage so slot 0 never falls back mid-sequence to empty CPU KV.
-            const uint64_t kv_cap = std::min<uint64_t>(vk->budget_bytes() / 4,
-                                                       vk->device_info().max_storage_buffer_range * (uint64_t)layers.size());
-            const uint64_t max_seq_fit = kv_cap / std::max<uint64_t>(1, (uint64_t)layers.size() * 2ull * kvd * 4ull);
-            if (max_seq_fit >= (uint64_t)req_max_seq) {
-                gpu_kv_seq = req_max_seq;
-                kv_per_layer = (uint64_t)gpu_kv_seq * 2ull * kvd * 4ull;
+            uint64_t dense_w = output.data ? (uint64_t)output.N * output.row_bytes : 0;
+            for (const GenericLayer& L : layers) dense_w += layer_weight_bytes(L);
+            const uint64_t kv_cap = vkb::resident_kv_cap_bytes(vk->shares_host_ram(), vk->budget_bytes(), dense_w);
+            const vkb::ResidentKvPlan plan = vkb::plan_resident_kv(kv_cap, vk->device_info().max_storage_buffer_range,
+                                                                   (uint64_t)layers.size(), kvd, req_max_seq,
+                                                                   vulkan_kv_fp16);
+            if (plan.seq > 0) {
+                gpu_kv_seq = plan.seq;
+                gpu_kv_f16 = plan.elem_bytes == 2;
+                kv_per_layer = (uint64_t)gpu_kv_seq * 2ull * kvd * plan.elem_bytes;
             }
         }
         uint64_t kv_reserved = 0;
@@ -1989,13 +2020,7 @@ private:
             VkLayerIds& id = vk_ids_[l];
             // Check if keeping KV headroom for already-resident layers + this layer fits.
             const bool want_res = (kv_per_layer > 0 && !L.is_moe && (l == 0 || kv_reserved == l * kv_per_layer));
-            const uint64_t layer_w_est = (L.wq.data ? (uint64_t)L.wq.N * L.wq.row_bytes : 0) +
-                                         (L.wk.data ? (uint64_t)L.wk.N * L.wk.row_bytes : 0) +
-                                         (L.wv.data ? (uint64_t)L.wv.N * L.wv.row_bytes : 0) +
-                                         (L.wo.data ? (uint64_t)L.wo.N * L.wo.row_bytes : 0) +
-                                         (L.w_gate.data ? (uint64_t)L.w_gate.N * L.w_gate.row_bytes : 0) +
-                                         (L.w_up.data ? (uint64_t)L.w_up.N * L.w_up.row_bytes : 0) +
-                                         (L.w_down.data ? (uint64_t)L.w_down.N * L.w_down.row_bytes : 0);
+            const uint64_t layer_w_est = layer_weight_bytes(L);
             if (want_res && vk->remaining_bytes() >= layer_w_est + kv_reserved + kv_per_layer + (1ull << 20)) {
                 id.q = up(L.wq); id.k = up(L.wk); id.v = up(L.wv); id.o = up(L.wo);
                 id.gate = up(L.w_gate); id.up = up(L.w_up); id.down = up(L.w_down);
@@ -2050,14 +2075,15 @@ private:
             rc.rms_eps = cfg.rms_eps;
             rc.vocab_size = cfg.vocab_size;
             rc.max_kv_seq = gpu_kv_seq;
+            rc.kv_f16 = gpu_kv_f16;
             n_res = vk->setup_resident(rc, rdescs, rope.inv_freq, out_norm_id, vk_out_);
         }
         vk_ = std::move(vk);
         if (!quiet) {
-            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (%.2f GB)\n",
+            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s, kv=%s (%.2f GB)\n",
                     vk_->device_name().c_str(), vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1,
                     n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
-                    (double)vk_->resident_bytes() / 1e9);
+                    n_res == 0 ? "host" : (gpu_kv_f16 ? "fp16" : "fp32"), (double)vk_->resident_bytes() / 1e9);
         }
 #else
         (void)host_env;

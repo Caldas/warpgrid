@@ -20,9 +20,12 @@
 #include "../gguf_loader.hpp"
 #include "vulkan_kernels.hpp"
 
+#include <fcntl.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -113,11 +116,49 @@ inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint6
     const bool shares_ram = d.unified_memory || d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                             d.type == VK_PHYSICAL_DEVICE_TYPE_CPU;
     if (shares_ram && host_envelope_bytes > 0) {
-        // Leave headroom inside the unified host envelope for KV cache, mmap pages, and runtime scratch.
-        b = std::min<uint64_t>(b, host_envelope_bytes / 2);
+        b = std::min<uint64_t>(b, host_envelope_bytes / 4 * 3);
     }
     if (d.device_local_bytes > 0) b = std::min<uint64_t>(b, d.device_local_bytes);
     return b;
+}
+
+/**
+ * Bytes of the Vulkan budget the resident KV cache may take. A discrete GPU keeps a quarter of it; on a
+ * device that shares host RAM the KV gets whatever the dense weights and the scratch reserve (budget / 16)
+ * leave, and never less than that quarter.
+ */
+inline uint64_t resident_kv_cap_bytes(bool shares_ram, uint64_t budget, uint64_t dense_weight_bytes) {
+    const uint64_t quarter = budget / 4;
+    if (!shares_ram) return quarter;
+    const uint64_t taken = dense_weight_bytes + budget / 16;
+    return taken < budget ? std::max<uint64_t>(quarter, budget - taken) : quarter;
+}
+
+/** Resident KV layout: full-context length and bytes per element (4 = FP32, 2 = FP16); seq 0 = not resident. */
+struct ResidentKvPlan {
+    int seq = 0;
+    uint32_t elem_bytes = 0;
+};
+
+/**
+ * Picks the widest KV element that holds req_seq positions for every layer (K and V) within kv_cap, with each
+ * per-layer buffer inside max_range (maxStorageBufferRange). FP32 is preferred unless force_fp16; FP16 halves
+ * the footprint.
+ */
+inline ResidentKvPlan plan_resident_kv(uint64_t kv_cap, uint64_t max_range, uint64_t n_layers, uint64_t kvd, int req_seq,
+                                       bool force_fp16 = false) {
+    ResidentKvPlan p;
+    if (req_seq <= 0 || n_layers == 0 || kvd == 0) return p;
+    for (uint32_t eb : {4u, 2u}) {
+        if (force_fp16 && eb == 4u) continue;
+        const uint64_t one = static_cast<uint64_t>(req_seq) * kvd * eb;
+        if (one <= max_range && n_layers * 2ull * one <= kv_cap) {
+            p.seq = req_seq;
+            p.elem_bytes = eb;
+            return p;
+        }
+    }
+    return p;
 }
 
 inline uint64_t host_ram_bytes() {
@@ -165,6 +206,9 @@ inline bool vk_format_of(uint32_t ggml_type, int64_t K, bool& is_f32, warpgrid::
 class VkGgufBackend {
 public:
     VkGgufBackend() = default;
+    ~VkGgufBackend() {
+        if (src_fd_ >= 0) ::close(src_fd_);
+    }
     VkGgufBackend(const VkGgufBackend&) = delete;
     VkGgufBackend& operator=(const VkGgufBackend&) = delete;
 
@@ -185,6 +229,28 @@ public:
         mats_.clear();
     }
 
+    /**
+     * Registers the file behind a read-only mapping [base, base + len) of weights. Later uploads of a matrix
+     * inside that mapping read it from the file sequentially instead of copying from the mapping, which avoids
+     * page faults when the cached file has been evicted; on a device that shares host RAM the uploaded range is
+     * then dropped from the page cache so the file copy does not compete with the device copy.
+     */
+    void set_weight_source(const std::string& path, const uint8_t* base, size_t len) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (src_fd_ >= 0) ::close(src_fd_);
+        src_fd_ = -1;
+        src_base_ = nullptr;
+        src_len_ = 0;
+        if (!base || len == 0) return;
+        src_fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (src_fd_ < 0) return;
+        src_base_ = base;
+        src_len_ = len;
+    }
+
+    /** Matrix bytes uploaded by reading the registered weight file. */
+    uint64_t file_upload_bytes() const { return file_upload_bytes_.load(std::memory_order_relaxed); }
+
     bool ready() const { return ctx_ != nullptr; }
     bool shares_host_ram() const {
         if (!ctx_) return false;
@@ -195,6 +261,7 @@ public:
     const std::string& device_name() const { return ctx_->info().name; }
     const warpgrid::vulkan::DeviceInfo& device_info() const { return ctx_->info(); }
     uint64_t budget_bytes() const { return budget_; }
+    bool resident_kv_fp16() const { return res_cfg_.kv_f16; }
     uint64_t reserve_bytes() const { return reserve_; }
     uint64_t resident_bytes() const { return used_; }
     uint64_t remaining_bytes() const { return budget_ > used_ + reserve_ ? (budget_ - used_ - reserve_) : 0; }
@@ -205,17 +272,32 @@ public:
     uint64_t resident_submits() const { return resident_submits_.load(std::memory_order_relaxed); }
     void reset_resident_submits() { resident_submits_.store(0, std::memory_order_relaxed); }
 
-    // Sync a contiguous token range [start_pos, start_pos + count) for resident layer `layer` between host
-    // FP32 buffers (layout [count, num_kv_heads * head_dim]) and the GPU KV pool. Used to hydrate GPU KV on
-    // RadixPrefixCache / SSD hits and mirror completed 64-token blocks back for OpenAIServer sharing.
+    /**
+     * Sync a contiguous token range [start_pos, start_pos + count) for resident layer `layer` between host
+     * FP32 buffers (layout [count, num_kv_heads * head_dim]) and the GPU KV pool (converted when it is FP16).
+     * Used to hydrate GPU KV on RadixPrefixCache / SSD hits and mirror completed 64-token blocks back for
+     * OpenAIServer sharing.
+     */
     void upload_kv_range(int layer, int start_pos, int count, const float* k_src, const float* v_src) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!ctx_ || layer < 0 || layer >= resident_layers_ || count <= 0 ||
             start_pos < 0 || start_pos + count > res_cfg_.max_kv_seq)
             throw std::invalid_argument("VkGgufBackend::upload_kv_range: invalid range");
         const uint64_t kvd = static_cast<uint64_t>(res_cfg_.num_kv_heads) * static_cast<uint64_t>(res_cfg_.head_dim);
+        const uint64_t n = static_cast<uint64_t>(count) * kvd;
+        if (res_cfg_.kv_f16) {
+            std::vector<uint16_t> kh(n), vh(n);
+            for (uint64_t i = 0; i < n; ++i) {
+                kh[i] = gguf::f32_to_fp16(k_src[i]);
+                vh[i] = gguf::f32_to_fp16(v_src[i]);
+            }
+            const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 2ull;
+            kv_k_[static_cast<size_t>(layer)].upload(kh.data(), n * 2ull, off);
+            kv_v_[static_cast<size_t>(layer)].upload(vh.data(), n * 2ull, off);
+            return;
+        }
         const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 4ull;
-        const uint64_t bytes = static_cast<uint64_t>(count) * kvd * 4ull;
+        const uint64_t bytes = n * 4ull;
         kv_k_[static_cast<size_t>(layer)].upload(k_src, bytes, off);
         kv_v_[static_cast<size_t>(layer)].upload(v_src, bytes, off);
     }
@@ -225,8 +307,20 @@ public:
             start_pos < 0 || start_pos + count > res_cfg_.max_kv_seq)
             throw std::invalid_argument("VkGgufBackend::download_kv_range: invalid range");
         const uint64_t kvd = static_cast<uint64_t>(res_cfg_.num_kv_heads) * static_cast<uint64_t>(res_cfg_.head_dim);
+        const uint64_t n = static_cast<uint64_t>(count) * kvd;
+        if (res_cfg_.kv_f16) {
+            std::vector<uint16_t> kh(n), vh(n);
+            const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 2ull;
+            kv_k_[static_cast<size_t>(layer)].download(kh.data(), n * 2ull, off);
+            kv_v_[static_cast<size_t>(layer)].download(vh.data(), n * 2ull, off);
+            for (uint64_t i = 0; i < n; ++i) {
+                k_dst[i] = gguf::fp16_to_f32(kh[i]);
+                v_dst[i] = gguf::fp16_to_f32(vh[i]);
+            }
+            return;
+        }
         const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 4ull;
-        const uint64_t bytes = static_cast<uint64_t>(count) * kvd * 4ull;
+        const uint64_t bytes = n * 4ull;
         kv_k_[static_cast<size_t>(layer)].download(k_dst, bytes, off);
         kv_v_[static_cast<size_t>(layer)].download(v_dst, bytes, off);
     }
@@ -260,6 +354,7 @@ public:
         float rms_eps = 1e-6f;
         int vocab_size = 0;
         int max_kv_seq = 0;
+        bool kv_f16 = false;
     };
     struct ResidentLayerDesc {
         int wq = -1, wk = -1, wv = -1, wo = -1, wg = -1, wu = -1, wd = -1;
@@ -268,8 +363,11 @@ public:
         int q_norm = -1, k_norm = -1;
     };
 
-    // Configure full-layer GPU residency for the longest contiguous prefix [0 .. resident_layers) whose
-    // weights, norms AND FP32 KV cache fit inside the remaining Vulkan budget. Returns resident_layers.
+    /**
+     * Configure full-layer GPU residency for the longest contiguous prefix [0 .. resident_layers) whose
+     * weights, norms AND KV cache (FP32, or FP16 with rc.kv_f16) fit inside the remaining Vulkan budget.
+     * Returns resident_layers.
+     */
     int setup_resident(const ResidentConfig& rc, const std::vector<ResidentLayerDesc>& descs,
                        const std::vector<double>& inv_freq, int out_norm_id, int out_mat_id) {
         namespace wv = warpgrid::vulkan;
@@ -298,7 +396,7 @@ public:
         }
 
         const uint64_t kv_dim = static_cast<uint64_t>(rc.num_kv_heads) * static_cast<uint64_t>(rc.head_dim);
-        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * kv_dim * 4ull;
+        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * kv_dim * (rc.kv_f16 ? 2ull : 4ull);
         if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) return 0;
 
         for (size_t l = 0; l < descs.size(); ++l) {
@@ -442,11 +540,12 @@ public:
                 }
 
                 k_->kv_write(*res_batch_, vk, vv, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)],
-                             chunk_pos, kvd, tc);
+                             chunk_pos, kvd, tc, res_cfg_.kv_f16);
                 res_batch_->barrier();
 
                 k_->attn_causal(*res_batch_, vq, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)], vatt,
-                                chunk_pos, Hq, Hkv, hd, static_cast<uint32_t>(res_cfg_.sliding_window), attn_scale, tc);
+                                chunk_pos, Hq, Hkv, hd, static_cast<uint32_t>(res_cfg_.sliding_window), attn_scale, tc,
+                                res_cfg_.kv_f16);
                 res_batch_->barrier();
 
                 dispatch_gemv(ld.wo, vatt, vx, true, tc);
@@ -523,8 +622,9 @@ public:
         auto m = std::make_unique<Mat>();
         try {
             m->buf = wv::VkBuf(*ctx_, padded);
-            constexpr uint64_t kChunk = 64ull << 20;  // bounded staging per copy
-            for (uint64_t off = 0; off < raw; off += kChunk) m->buf.upload(data + off, std::min(kChunk, raw - off), off);
+            if (!upload_from_source(m->buf, data, raw)) {
+                for (uint64_t off = 0; off < raw; off += kUploadChunk) m->buf.upload(data + off, std::min(kUploadChunk, raw - off), off);
+            }
         } catch (const std::exception&) {
             return -1;  // e.g. VK_ERROR_OUT_OF_DEVICE_MEMORY: this matrix stays on the CPU
         }
@@ -612,6 +712,43 @@ public:
     static constexpr int kMaxGroup = 3;
 
 private:
+    static constexpr uint64_t kUploadChunk = 64ull << 20;
+
+    static bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
+        uint64_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::pread(fd, dst + got, static_cast<size_t>(n - got), static_cast<off_t>(off + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) return false;
+            got += static_cast<uint64_t>(r);
+        }
+        return true;
+    }
+
+    bool upload_from_source(warpgrid::vulkan::VkBuf& buf, const uint8_t* data, uint64_t raw) {
+        if (src_fd_ < 0 || data < src_base_ || raw > src_len_ ||
+            static_cast<uint64_t>(data - src_base_) > src_len_ - raw)
+            return false;
+        const uint64_t file_off = static_cast<uint64_t>(data - src_base_);
+        if (buf.host_mapped()) {
+            uint8_t* dst = static_cast<uint8_t*>(buf.mapped());
+            if (!pread_full(src_fd_, dst, raw, file_off)) return false;
+            if (buf.size() > raw) std::memset(dst + raw, 0, static_cast<size_t>(buf.size() - raw));
+        } else {
+            std::vector<uint8_t> chunk(static_cast<size_t>(std::min(kUploadChunk, raw)));
+            for (uint64_t off = 0; off < raw; off += kUploadChunk) {
+                const uint64_t n = std::min(kUploadChunk, raw - off);
+                if (!pread_full(src_fd_, chunk.data(), n, file_off + off)) return false;
+                buf.upload(chunk.data(), n, off);
+            }
+        }
+#if defined(POSIX_FADV_DONTNEED)
+        if (shares_host_ram()) ::posix_fadvise(src_fd_, static_cast<off_t>(file_off), static_cast<off_t>(raw), POSIX_FADV_DONTNEED);
+#endif
+        file_upload_bytes_.fetch_add(raw, std::memory_order_relaxed);
+        return true;
+    }
+
     struct Mat {
         warpgrid::vulkan::VkBuf buf;
         bool f32 = false;
@@ -643,6 +780,10 @@ private:
     int resident_layers_ = 0;
     int out_norm_id_ = -1, out_mat_id_ = -1;
     std::atomic<uint64_t> resident_submits_{0};
+    int src_fd_ = -1;
+    const uint8_t* src_base_ = nullptr;
+    size_t src_len_ = 0;
+    std::atomic<uint64_t> file_upload_bytes_{0};
     std::unique_ptr<warpgrid::vulkan::VkBatch> res_batch_;
     warpgrid::vulkan::VkBuf rx_, rxn_, rq_, rk_, rv_, ratt_, rg_, ru_, ract_, rlog_, rsx_, rslog_;
     warpgrid::vulkan::VkBuf dx_, sx_, dy_[kMaxGroup], sy_[kMaxGroup];

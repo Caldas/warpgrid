@@ -250,7 +250,7 @@ inline uint64_t bound_bytes(const BufView& v) {
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 17);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 19);
         const auto& shaders = spirv::shaders();  // built once per process, < 1 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
                                  {Kernel::rope_f32, sizeof(PcRope)},         {Kernel::gemv_f32, sizeof(PcGemv)},
@@ -260,7 +260,8 @@ public:
                                  {Kernel::gemv_q4_k_gguf, sizeof(PcGemv)},   {Kernel::gemv_q6_k_gguf, sizeof(PcGemv)},
                                  {Kernel::gemv_q5_k_gguf, sizeof(PcGemv)},   {Kernel::rope_batch_f32, sizeof(PcRopeBatch)},
                                  {Kernel::add_bias_f32, sizeof(PcN)},        {Kernel::kv_write_f32, sizeof(PcKvWrite)},
-                                 {Kernel::attn_causal_f32, sizeof(PcAttnCausal)}};
+                                 {Kernel::attn_causal_f32, sizeof(PcAttnCausal)}, {Kernel::kv_write_f16, sizeof(PcKvWrite)},
+                                 {Kernel::attn_causal_f16kv, sizeof(PcAttnCausal)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -399,33 +400,37 @@ public:
         auto g = grid_2d((n + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::add_bias_f32), {y, bias}, &pc, g.first, g.second, T);
     }
+    /** Writes T rows of K/V (fp32 in) at start_pos of the cache; f16 selects an fp16 cache (kv_dim even). */
     void kv_write(VkBatch& b, BufView k_in, BufView v_in, BufView k_dst, BufView v_dst,
-                  uint32_t start_pos, uint32_t kv_dim, uint32_t T = 1) const {
+                  uint32_t start_pos, uint32_t kv_dim, uint32_t T = 1, bool f16 = false) const {
         if (T == 0 || kv_dim == 0) throw std::invalid_argument("kv_write: empty dispatch");
+        if (f16 && kv_dim % 2) throw std::invalid_argument("kv_write: fp16 cache needs an even kv_dim");
+        const uint64_t elem = f16 ? 2ull : 4ull;
         const uint64_t in_bytes = static_cast<uint64_t>(T) * kv_dim * 4ull;
-        const uint64_t end_bytes = (static_cast<uint64_t>(start_pos) + T) * kv_dim * 4ull;
+        const uint64_t end_bytes = (static_cast<uint64_t>(start_pos) + T) * kv_dim * elem;
         if (bound_bytes(k_in) < in_bytes || bound_bytes(v_in) < in_bytes ||
             bound_bytes(k_dst) < end_bytes || bound_bytes(v_dst) < end_bytes)
             throw std::invalid_argument("kv_write: binding too small");
         PcKvWrite pc{start_pos, kv_dim, T};
-        const uint64_t total = static_cast<uint64_t>(T) * kv_dim;
+        const uint64_t total = static_cast<uint64_t>(T) * kv_dim / (f16 ? 2u : 1u);
         auto g = grid_2d((total + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
-        b.dispatch(pipeline(Kernel::kv_write_f32), {k_in, v_in, k_dst, v_dst}, &pc, g.first, g.second);
+        b.dispatch(pipeline(f16 ? Kernel::kv_write_f16 : Kernel::kv_write_f32), {k_in, v_in, k_dst, v_dst}, &pc,
+                   g.first, g.second);
     }
     void attn_causal(VkBatch& b, BufView q, BufView K, BufView V, BufView O, uint32_t start_pos,
                      uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t window,
-                     float scale, uint32_t T = 1) const {
+                     float scale, uint32_t T = 1, bool f16kv = false) const {
         if (T == 0) throw std::invalid_argument("attn_causal: T == 0");
         if (head_dim % 4 || head_dim > spirv::kAttnMaxHeadDim)
             throw std::invalid_argument("attn_causal: head_dim must be a multiple of 4 and <= 256");
         if (n_kv_heads == 0 || n_heads % n_kv_heads) throw std::invalid_argument("attn_causal: bad GQA ratio");
         const uint64_t q_bytes = static_cast<uint64_t>(T) * n_heads * head_dim * 4ull;
-        const uint64_t kv_bytes = (static_cast<uint64_t>(start_pos) + T) * n_kv_heads * head_dim * 4ull;
+        const uint64_t kv_bytes = (static_cast<uint64_t>(start_pos) + T) * n_kv_heads * head_dim * (f16kv ? 2ull : 4ull);
         if (bound_bytes(q) < q_bytes || bound_bytes(O) < q_bytes ||
             bound_bytes(K) < kv_bytes || bound_bytes(V) < kv_bytes)
             throw std::invalid_argument("attn_causal: binding too small");
         PcAttnCausal pc{start_pos, n_heads, n_kv_heads, head_dim, window, scale};
-        b.dispatch(pipeline(Kernel::attn_causal_f32), {q, K, V, O}, &pc, n_heads, T);
+        b.dispatch(pipeline(f16kv ? Kernel::attn_causal_f16kv : Kernel::attn_causal_f32), {q, K, V, O}, &pc, n_heads, T);
     }
     // y[r, :] = softmax(x[r, :])
     void softmax(VkBatch& b, BufView x, BufView y, uint32_t rows, uint32_t ncols) const {

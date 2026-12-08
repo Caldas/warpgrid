@@ -1922,6 +1922,22 @@ void launch_qwen4_ple_ngram_lookup(
     qwen4_ple_update_hist_kernel<<<1, 1, 0, stream>>>(d_tokens, T, d_slot_tok_hist);
 }
 
+__global__ void qwen4_ple_staged_rows_kernel(const uint8_t* __restrict__ d_rows, float weight_scale,
+                                             __nv_bfloat16* __restrict__ d_out) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    const uint8_t q8 = d_rows[((size_t)t * 16 + h) * 128 + d];
+    d_out[(size_t)t * 2048 + h * 128 + d] = __float2bfloat16(q4_fp8_e4m3_to_f32(q8) * weight_scale);
+}
+
+void launch_qwen4_ple_staged_rows(const uint8_t* d_rows, int T, float weight_scale, __nv_bfloat16* d_out,
+                                  cudaStream_t stream) {
+    if (T <= 0) return;
+    dim3 grid(T, 16);
+    qwen4_ple_staged_rows_kernel<<<grid, 128, 0, stream>>>(d_rows, weight_scale, d_out);
+}
+
 __global__ void qwen4_ple_gate_kernel(
     const __nv_bfloat16* __restrict__ key_norm,
     const __nv_bfloat16* __restrict__ query_norm,

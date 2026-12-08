@@ -49,6 +49,13 @@ inline bool parse_meminfo_file(const char* path, double& total_mib, double& avai
     return true;
 }
 
+/** MemTotal of this host in bytes, or 0 when /proc/meminfo is unavailable. */
+inline size_t read_mem_total_bytes() {
+    double total_mib = 0.0, avail_mib = 0.0;
+    if (!parse_meminfo_file("/proc/meminfo", total_mib, avail_mib)) return 0;
+    return static_cast<size_t>(total_mib * 1024.0 * 1024.0);
+}
+
 /** MemAvailable of this host in bytes, or 0 when /proc/meminfo is unavailable. */
 inline size_t read_mem_available_bytes() {
     double total_mib = 0.0, avail_mib = 0.0;
@@ -114,6 +121,16 @@ inline size_t plan_expert_pool_bytes(const ExpertPoolInputs& in) {
         return std::min(requested, detail::sub_floor0(detail::integrated_available_bytes(in), 512 * MiB));
     }
     return device_headroom_bytes(in);
+}
+
+/**
+ * True when a model file of file_bytes can be read whole into the page cache and still leave the
+ * host reserve free: file + max(1 GiB, total / 8) <= MemAvailable. Unknown MemAvailable means no.
+ */
+inline bool should_prewarm_file(size_t file_bytes, size_t mem_available_bytes, size_t mem_total_bytes) {
+    if (file_bytes == 0 || mem_available_bytes == 0) return false;
+    const size_t reserve = integrated_host_reserve_bytes(mem_total_bytes);
+    return file_bytes <= mem_available_bytes && reserve <= mem_available_bytes - file_bytes;
 }
 
 /** True when the estimated MoE weights do not comfortably fit (more than 72% of the headroom). */

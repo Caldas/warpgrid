@@ -4,6 +4,7 @@
 #include "models/qwen4/cuda/kernels.cuh"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
+#include "qwen4_expert_stream.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include "tp_comm.hpp"
@@ -12,7 +13,9 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +69,70 @@ struct Qwen4PLEWeights {
     std::vector<uint8_t*> h_shard_ptrs;
     int64_t rows_per_shard = 1250028;
     float ngram_weight_scale = 1.0f;
+    std::vector<int64_t> h_multipliers;
+    std::vector<int64_t> h_head_vocab_sizes;
+    std::vector<int64_t> h_head_offsets;
+    std::vector<SafetensorsFile::ResolvedSlice> shard_slices;
+};
+
+/**
+ * State of the mode in which experts, PLE rows and embedding rows are read from storage on demand:
+ * a fixed pool of expert slots (host-mapped on integrated GPUs, device memory plus a pinned staging
+ * buffer otherwise), the routed ids and their slot remap, and the pre-gating buffers that predict the
+ * next layer's experts.
+ */
+struct Qwen4ExpertStream {
+    std::unique_ptr<Qwen4ExpertSlotPool> pool;
+    int slots = 0;
+    bool mapped = false;
+    bool prefetch = false;
+    int io_threads = 8;
+    size_t gate_w_one = 0;
+    size_t gate_sc_one = 0;
+    size_t down_w_one = 0;
+    size_t down_sc_one = 0;
+    size_t expert_bytes = 0;
+    uint8_t* h_wg = nullptr;
+    uint8_t* h_wg_sc = nullptr;
+    uint8_t* h_wu = nullptr;
+    uint8_t* h_wu_sc = nullptr;
+    uint8_t* h_wd = nullptr;
+    uint8_t* h_wd_sc = nullptr;
+    float* h_gg = nullptr;
+    float* h_gu = nullptr;
+    float* h_gd = nullptr;
+    uint8_t* d_wg = nullptr;
+    uint8_t* d_wg_sc = nullptr;
+    uint8_t* d_wu = nullptr;
+    uint8_t* d_wu_sc = nullptr;
+    uint8_t* d_wd = nullptr;
+    uint8_t* d_wd_sc = nullptr;
+    float* d_gg = nullptr;
+    float* d_gu = nullptr;
+    float* d_gd = nullptr;
+    uint8_t* h_stage = nullptr;
+    int stage_experts = 0;
+    int32_t* h_ids = nullptr;
+    int32_t* h_slots = nullptr;
+    int32_t* h_spec = nullptr;
+    int32_t* d_slots = nullptr;
+    int32_t* d_spec = nullptr;
+    float* d_spec_w = nullptr;
+    __nv_bfloat16* d_spec_logits = nullptr;
+    cudaEvent_t spec_ev = nullptr;
+    __nv_bfloat16* h_embed_rows = nullptr;
+    uint8_t* h_ple_rows = nullptr;
+    uint8_t* d_ple_rows = nullptr;
+    SafetensorsFile::ResolvedSlice embed_slice;
+    std::vector<std::array<int64_t, 2>> ple_hist;
+    std::vector<void*> pinned;
+    uint64_t expert_loads = 0;
+    uint64_t prefetch_loads = 0;
+    uint64_t bytes_read = 0;
+    double expert_io_ms = 0.0;
+    double prefetch_io_ms = 0.0;
+    double ple_io_ms = 0.0;
+    double embed_io_ms = 0.0;
 };
 
 struct Qwen4LayerWeights {
@@ -240,6 +307,12 @@ public:
     bool fast_fp8 = false;
     bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
+    bool hybrid_moe = false;
+    bool no_hybrid_moe = false;
+    double vram_budget_gb = 0.0;
+    bool stream_experts = false;
+    bool stream_prefetch = true;
+    Qwen4ExpertStream xstream;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
@@ -515,6 +588,13 @@ private:
     void forward_batch_decode_step_gpu(int B, bool all_dense_attn = true);
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);
     void forward_batch_verify_step_gpu(int B, int L, bool all_dense_attn = true);
+    void* pinned_alloc(size_t bytes, bool mapped);
+    void release_weight(const void* p);
+    void setup_expert_stream();
+    void read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool prefetch);
+    void stream_embed(const int32_t* h_tokens, int T);
+    void stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32_t* h_tokens, int T);
+    void stream_moe(int layer, int T);
 };
 
 } // namespace ink

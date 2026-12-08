@@ -146,6 +146,10 @@ void launch_qwen4_ple_ngram_lookup(
     __nv_bfloat16* d_out, // [T, 2048]
     cudaStream_t stream);
 
+/** Converts PLE rows already gathered on the host, [T][16][128] FP8 E4M3, to the [T, 2048] BF16 the lookup writes. */
+void launch_qwen4_ple_staged_rows(const uint8_t* d_rows, int T, float weight_scale, __nv_bfloat16* d_out,
+                                  cudaStream_t stream);
+
 // PLE gate: gated_value[t, s, d] = sigmoid(sign(g)*sqrt(max(|g|,1e-6))) * value[t, d]
 // where g[t, s] = sum_d(key_norm[t, s, d] * query_norm[t, s, d]) / sqrt(D)
 void launch_qwen4_ple_gate(

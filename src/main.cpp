@@ -870,6 +870,9 @@ int main(int argc, char** argv) {
             qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
             qmodel.draft_nvfp4 = draft_nvfp4;
+            qmodel.hybrid_moe = hybrid_moe;
+            qmodel.no_hybrid_moe = no_hybrid_moe;
+            qmodel.vram_budget_gb = vram_budget_gb;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
