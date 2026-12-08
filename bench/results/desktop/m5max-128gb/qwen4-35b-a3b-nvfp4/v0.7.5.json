@@ -1,0 +1,132 @@
+{
+  "box": "m5max-128gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Server: --max-slots 64 --max-seq-len 2048, temp=0, cached=0, enable_thinking=false.",
+    "Measured hardware (bench_hw/hw_probe_metal.mm): 40 GPU cores, 477.17 GB/s D2D memory bandwidth (465.69 GB/s read-only stream), 59.68 TFLOPS FP16."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 80.3,
+        "sse_wall_tok_s": 66.9
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 75.8,
+        "sse_wall_tok_s": 66.7
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 71.7,
+        "sse_wall_tok_s": 64.1
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 67.3,
+        "sse_wall_tok_s": 59.8
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 104.1,
+        "sse_wall_tok_s": 87.6
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 92.0,
+        "sse_wall_tok_s": 81.6
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 87.0,
+        "sse_wall_tok_s": 77.4
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 88.1,
+        "sse_wall_tok_s": 78.3
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), M5 Max Qwen4 hill-climb baseline column",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "e7174d7",
+    "version": "v0.7.5"
+  }
+}

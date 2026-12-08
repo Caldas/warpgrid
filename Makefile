@@ -1,7 +1,10 @@
 UNAME_S := $(shell uname -s)
 ARM_HOST_SIMD := $(shell if grep -qw i8mm /proc/cpuinfo 2>/dev/null || (test "$$(uname -s)" = Darwin && test "$$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null)" = 1); then echo -march=armv8.2-a+dotprod+i8mm; elif grep -qw asimddp /proc/cpuinfo 2>/dev/null || test "$$(uname -s)" = Darwin; then echo -march=armv8.2-a+dotprod; fi)
 TARGET := warpgrid
-COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/dashboard_html.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp
+WARPGRID_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+_HASH := \#
+_UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
+COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -131,9 +134,10 @@ LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl
 
 INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/vision.cu src/sealkv.cu
 QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/dflash2.cu
-SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS)
+ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu
+SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS)
 
-CUDA_HDRS := src/metal/metal_smallbox.hpp src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp
+CUDA_HDRS := src/metal/metal_smallbox.hpp src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp
 
 all: $(TARGET)
 
@@ -159,12 +163,12 @@ endif
 # SPIR-V is built at runtime in pure C++20 (src/vulkan/spv_builder.hpp); no codegen step.
 # make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
 ifeq ($(VULKAN),1)
-VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/vk_gguf_backend.hpp
+VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 # -DWARPGRID_VULKAN: the test also runs GenericTransformerModel --vulkan vs CPU end to end.
 VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN
 VULKAN_LDFLAGS := -lvulkan -lpthread -ldl
 
-tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/generic_model.hpp src/model_family.hpp
+tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/hw_affinity.hpp src/generic_model.hpp src/model_family.hpp
 	g++ $(VULKAN_CXXFLAGS) tests/test_vulkan_kernels.cpp -o tests/test_vulkan_kernels $(VULKAN_LDFLAGS)
 
 test-vulkan: tests/test_vulkan_kernels
@@ -191,14 +195,14 @@ NOCUDA_ARM_SIMD := $(ARM_HOST_SIMD)
 NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),))
 NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
 NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
-NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp
+NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
 NOCUDA_LDLIBS :=
 # make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
 # the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.
 ifeq ($(VULKAN),1)
 NOCUDA_CXXFLAGS += -DWARPGRID_VULKAN
 NOCUDA_LDLIBS += -lvulkan -ldl
-NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/vk_gguf_backend.hpp
+NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/topology_probe.hpp src/vulkan/vk_gguf_backend.hpp src/vulkan/vk_device_pool.hpp
 endif
 .DEFAULT_GOAL := $(NOCUDA_TARGET)
 
@@ -216,3 +220,17 @@ clean-nocuda:
 endif
 
 .PHONY: all test clean
+
+bench-test:
+	python3 -m unittest discover -s bench/tests -t .
+
+bench-render:
+	python3 -m bench.render
+
+bench-check:
+	python3 -m bench.store validate
+	python3 -m bench.render --check
+
+test: bench-test
+
+.PHONY: bench-test bench-render bench-check

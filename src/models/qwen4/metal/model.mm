@@ -75,6 +75,8 @@ struct Q4MoeGroupSortParams { uint32_t T; uint32_t K; uint32_t E; };
 struct Q4MoeDownReduceParams { uint32_t T; uint32_t D; uint32_t K; };
 struct Q4AddGatedSharedParams { uint32_t T; uint32_t D; };
 struct QuantParams { uint32_t N; uint32_t K; };
+struct Q4QuantNvfp4Params { uint32_t N; uint32_t K; float gscale; };
+struct Q4GatherRowsParams { uint32_t B; uint32_t D; };
 struct Q4ArgmaxParams { uint32_t V; uint32_t num_blocks; };
 struct Q4HcDownParams { uint32_t N; uint32_t K; float inv_hc; uint32_t T; };
 struct Q4HcUpMixParams { uint32_t D; uint32_t hc; uint32_t lowrank; uint32_t T; };
@@ -235,6 +237,8 @@ struct MetalQ4SlotState {
     std::vector<id<MTLBuffer>> lin_ssm_state;  // [30] each [32, 128, 128] FP32
     std::vector<id<MTLBuffer>> k_cache;        // [10] each [max_seq, 2, 256] BF16
     std::vector<id<MTLBuffer>> v_cache;        // [10] each [max_seq, 2, 256] BF16
+    std::vector<int> kv_nvme_fd_k;
+    std::vector<int> kv_nvme_fd_v;
     std::vector<id<MTLBuffer>> idx_k_tail;     // [10] each [4, 128] BF16
     std::vector<id<MTLBuffer>> idx_comp_k;     // [10] each [max_groups, 128] BF16
     id<MTLBuffer> ple_tok_hist = nil;          // [2] int64
@@ -288,6 +292,10 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_embed = nil;
     id<MTLComputePipelineState> pso_embed_nvfp4 = nil;
     id<MTLComputePipelineState> pso_linear_nvfp4 = nil;
+    id<MTLComputePipelineState> pso_linear_nvfp4_gemv4 = nil;
+    id<MTLComputePipelineState> pso_linear_nvfp4_mpp64 = nil;
+    id<MTLComputePipelineState> pso_quant_nvfp4 = nil;
+    id<MTLComputePipelineState> pso_gather_rows_bf16 = nil;
     id<MTLComputePipelineState> pso_bf16_add_inplace = nil;
     id<MTLComputePipelineState> pso_bf16_to_f32 = nil;
     id<MTLComputePipelineState> pso_rmsnorm = nil;
@@ -315,6 +323,7 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_deltanet_chunk_recurrence_mpp = nil;
     id<MTLComputePipelineState> pso_deltanet_chunk_out_mpp = nil;
     id<MTLComputePipelineState> pso_attn_qk_prep = nil;
+    id<MTLComputePipelineState> pso_attn_qk_prep_staged = nil;
     id<MTLComputePipelineState> pso_qsa_q_prep = nil;
     id<MTLComputePipelineState> pso_qsa_k_compress = nil;
     id<MTLComputePipelineState> pso_qsa_k_compress_parallel = nil;
@@ -322,6 +331,7 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_qsa_topk_groups = nil;
     id<MTLComputePipelineState> pso_sparse_attn = nil;
     id<MTLComputePipelineState> pso_sparse_attn_prefill_gqa8 = nil;
+    id<MTLComputePipelineState> pso_sparse_attn_gathered_gqa8 = nil;
     id<MTLComputePipelineState> pso_flash_attn_dense_tiled = nil;
     id<MTLComputePipelineState> pso_flash_attn_dense_mpp = nil;
     id<MTLComputePipelineState> pso_sparse_attn_splitk = nil;
@@ -504,6 +514,39 @@ struct Qwen4Model::Impl {
     id<MTLBuffer> b_verify_argmax = nil;
     id<MTLBuffer> b_verify_argmax_vals = nil;
     id<MTLBuffer> b_verify_argmax_idxs = nil;
+    id<MTLBuffer> b_batch_logits = nil;
+    id<MTLBuffer> b_batch_logits_f32 = nil;
+    id<MTLBuffer> b_batch_argmax = nil;
+    id<MTLBuffer> b_batch_argmax_vals = nil;
+    id<MTLBuffer> b_batch_argmax_idxs = nil;
+    uint32_t batch_decode_cap = 0u;
+    uint32_t batch_decode_f32_cap = 0u;
+
+    void ensure_batch_decode_bufs(uint32_t B, uint32_t vocab_size, bool need_f32) {
+        if (B > batch_decode_cap) {
+            b_batch_logits      = alloc_buf(sizeof(uint16_t) * (size_t)B * (size_t)vocab_size);
+            b_batch_argmax      = alloc_buf(sizeof(int32_t) * (size_t)B);
+            b_batch_argmax_vals = alloc_buf(sizeof(float) * (size_t)B * 64u);
+            b_batch_argmax_idxs = alloc_buf(sizeof(int32_t) * (size_t)B * 64u);
+            batch_decode_cap = B;
+        }
+        if (need_f32 && B > batch_decode_f32_cap) {
+            b_batch_logits_f32 = alloc_buf(sizeof(float) * (size_t)B * (size_t)vocab_size);
+            batch_decode_f32_cap = B;
+        }
+    }
+
+    id<MTLBuffer> b_gather_idx = nil;
+    id<MTLBuffer> b_gather_hidden = nil;
+    uint32_t gather_cap = 0;
+
+    void ensure_ragged_gather_bufs(uint32_t B, uint32_t D) {
+        if (B > gather_cap) {
+            b_gather_idx = alloc_buf(sizeof(uint32_t) * (size_t)B);
+            b_gather_hidden = alloc_buf(sizeof(uint16_t) * (size_t)B * (size_t)D);
+            gather_cap = B;
+        }
+    }
 
     // DFlash2 speculative drafter state
     bool df2_loaded = false;
@@ -566,9 +609,68 @@ struct Qwen4Model::Impl {
     const SafetensorsFile* st_ptr = nullptr;
     bool gpu_low_mem = false;
     bool fp8_dense_active = false;
+    bool head_nvfp4_active = false;
+    bool dense_nvfp4_active = false;
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
+    bool kv_nvme_active = false;
+    id<MTLBuffer> b_kv_stage_k = nil;
+    id<MTLBuffer> b_kv_stage_v = nil;
+    id<MTLBuffer> b_kv_gather_k = nil;
+    id<MTLBuffer> b_kv_gather_v = nil;
+    id<MTLBuffer> b_qsa_sel_local = nil;
+    id<MTLBuffer> b_qsa_tail_loc = nil;
+    uint32_t kv_gather_groups_cap = 0;
+    std::vector<int32_t> kv_g2loc_scratch;
+    std::vector<int32_t> kv_uniq_scratch;
     bool cold_moe_active = false;
+
+    void ensure_kv_gather_bufs(uint32_t groups, uint32_t compress_ratio, uint32_t kv_dim) {
+        if (groups > kv_gather_groups_cap) {
+            size_t bytes = (size_t)groups * (size_t)compress_ratio * (size_t)kv_dim * sizeof(uint16_t);
+            b_kv_gather_k = alloc_buf(bytes);
+            b_kv_gather_v = alloc_buf(bytes);
+            kv_gather_groups_cap = groups;
+        }
+    }
+
+    static void pwrite_exact_fd(int fd, const void* src, size_t nbytes, off_t off) {
+        const uint8_t* p = static_cast<const uint8_t*>(src);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t n = ::pwrite(fd, p + done, nbytes - done, off + static_cast<off_t>(done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("KV NVMe pwrite failed");
+            }
+            if (n == 0) throw std::runtime_error("KV NVMe pwrite short write");
+            done += static_cast<size_t>(n);
+        }
+    }
+
+    static void pread_exact_fd(int fd, void* dst, size_t nbytes, off_t off) {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t n = ::pread(fd, p + done, nbytes - done, off + static_cast<off_t>(done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("KV NVMe pread failed");
+            }
+            if (n == 0) {
+                memset(p + done, 0, nbytes - done);
+                return;
+            }
+            done += static_cast<size_t>(n);
+        }
+    }
+
+    ~Impl() {
+        for (auto& sl : slots) {
+            for (int fd : sl.kv_nvme_fd_k) if (fd >= 0) ::close(fd);
+            for (int fd : sl.kv_nvme_fd_v) if (fd >= 0) ::close(fd);
+        }
+    }
     bool moe_is_q2 = false;
     bool moe_is_q3 = false;
     double load_time_s = 0.0;
@@ -594,6 +696,13 @@ struct Qwen4Model::Impl {
     uint64_t ple_nvme_reads = 0;
     bool cold_moe_nocache = false;
     bool cold_no_depth_first = false;
+    bool cold_mtlio_active = false;
+    id<MTLIOCommandQueue> cold_mtlio_queue = nil;
+    id<MTLSharedEvent> cold_mtlio_event = nil;
+    uint64_t cold_mtlio_seq = 0;
+    std::vector<id<MTLIOFileHandle>> cold_mtlio_handles;
+    id<MTLIOCommandBuffer> cold_mtlio_last_cb = nil;
+    std::shared_ptr<std::atomic<bool>> cold_mtlio_failed = std::make_shared<std::atomic<bool>>(false);
     dispatch_queue_t cold_io_queue = nil;
 
     // Per-stage profiler counters (active when profile_stages == true)
@@ -712,6 +821,10 @@ struct Qwen4Model::Impl {
         pso_embed = make_pso("qwen4_embed_kernel");
         pso_embed_nvfp4 = make_pso("qwen4_embed_nvfp4_kernel");
         pso_linear_nvfp4 = make_pso("qwen4_linear_nvfp4_kernel");
+        pso_linear_nvfp4_gemv4 = make_pso("qwen4_linear_nvfp4_gemv4_kernel");
+        pso_linear_nvfp4_mpp64 = make_pso("qwen4_linear_nvfp4_mpp64_kernel", true);
+        pso_quant_nvfp4 = make_pso("qwen4_quant_bf16_to_nvfp4_kernel");
+        pso_gather_rows_bf16 = make_pso("qwen4_gather_rows_bf16_kernel");
         pso_bf16_add_inplace = make_pso("qwen4_bf16_add_inplace_kernel");
         pso_bf16_to_f32 = make_pso("qwen4_bf16_to_f32_kernel");
         pso_rmsnorm = make_pso("qwen4_rmsnorm_kernel");
@@ -739,6 +852,7 @@ struct Qwen4Model::Impl {
         pso_deltanet_chunk_recurrence_mpp = make_pso("qwen4_deltanet_chunk_recurrence_mpp_kernel", true);
         pso_deltanet_chunk_out_mpp = make_pso("qwen4_deltanet_chunk_out_mpp_kernel", true);
         pso_attn_qk_prep = make_pso("qwen4_attn_qk_prep_kernel");
+        pso_attn_qk_prep_staged = make_pso("qwen4_attn_qk_prep_staged_kernel");
         pso_qsa_q_prep = make_pso("qwen4_qsa_q_prep_kernel");
         pso_qsa_k_compress = make_pso("qwen4_qsa_k_compress_kernel");
         pso_qsa_k_compress_parallel = make_pso("qwen4_qsa_k_compress_parallel_kernel");
@@ -746,6 +860,7 @@ struct Qwen4Model::Impl {
         pso_qsa_topk_groups = make_pso("qwen4_qsa_topk_groups_kernel");
         pso_sparse_attn = make_pso("qwen4_sparse_attn_kernel");
         pso_sparse_attn_prefill_gqa8 = make_pso("qwen4_sparse_attn_prefill_gqa8_kernel");
+        pso_sparse_attn_gathered_gqa8 = make_pso("qwen4_sparse_attn_gathered_gqa8_kernel");
         pso_flash_attn_dense_tiled = make_pso("qwen4_flash_attn_dense_tiled_kernel");
         pso_flash_attn_dense_mpp = make_pso("qwen4_flash_attn_dense_mpp_kernel", true);
         pso_sparse_attn_splitk = make_pso("qwen4_sparse_attn_splitk_kernel");
@@ -982,6 +1097,18 @@ struct Qwen4Model::Impl {
     {
         if (W.is_nvfp4) {
             Q4LinearNvfp4Params p{M, N, K, out_fp32 ? 1u : 0u, W.w_gs};
+            if (M >= 4u && pso_linear_nvfp4_mpp64 != nil) {
+                [enc setComputePipelineState:pso_linear_nvfp4_mpp64];
+                [enc setBuffer:X offset:x_off atIndex:0];
+                [enc setBuffer:W.w offset:W.w_off atIndex:1];
+                [enc setBuffer:W.w_sc offset:W.w_sc_off atIndex:2];
+                [enc setBuffer:(Y_bf ? Y_bf : b_dummy) offset:y_bf_off atIndex:3];
+                [enc setBuffer:(Y_f32 ? Y_f32 : b_dummy) offset:y_f32_off atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             [enc setComputePipelineState:pso_linear_nvfp4];
             [enc setBuffer:X offset:x_off atIndex:0];
             [enc setBuffer:W.w offset:W.w_off atIndex:1];
@@ -1307,6 +1434,66 @@ struct Qwen4Model::Impl {
         SafetensorsFile::pread_resolved(es.w_down_gs, 0, &p_wd_gs[s],               sizeof(float), nc);
     }
 
+    void check_cold_mtlio_status() {
+        if (!cold_mtlio_active) return;
+        if (cold_mtlio_last_cb != nil) {
+            if (@available(macOS 14.0, *)) {
+                [cold_mtlio_last_cb waitUntilCompleted];
+                MTLIOStatus st = cold_mtlio_last_cb.status;
+                cold_mtlio_last_cb = nil;
+                if (st != MTLIOStatusComplete) {
+                    cold_mtlio_failed->store(true, std::memory_order_release);
+                }
+            }
+        }
+        if (cold_mtlio_failed->exchange(false, std::memory_order_acq_rel)) {
+            throw std::runtime_error("Cold-MoE MTLIOCommandBuffer read failed");
+        }
+    }
+
+    uint64_t submit_cold_misses_mtlio(const MetalQ4LayerWeights& lw,
+                                      const std::vector<std::pair<int, int>>& misses) {
+        if (@available(macOS 14.0, *)) {
+            check_cold_mtlio_status();
+            id<MTLIOCommandBuffer> iocb = [cold_mtlio_queue commandBuffer];
+            for (const auto& mp : misses) {
+                const auto& es = lw.cold_experts[static_cast<size_t>(mp.first)];
+                const size_t s = static_cast<size_t>(mp.second);
+                auto load_part = [&](const SafetensorsFile::ResolvedSlice& rs, id<MTLBuffer> dst, size_t dst_off, size_t nbytes) {
+                    if (nbytes == 0u) return;
+                    [iocb loadBuffer:dst offset:dst_off size:nbytes
+                        sourceHandle:cold_mtlio_handles[rs.shard_idx]
+                  sourceHandleOffset:static_cast<NSUInteger>(rs.file_offset)];
+                };
+                load_part(es.w_gate,    pool_w_gate,    s * gate_w_one,  gate_w_one);
+                load_part(es.w_gate_sc, pool_w_gate_sc, s * gate_sc_one, gate_sc_one);
+                load_part(es.w_gate_gs, pool_w_gate_gs, s * sizeof(float), sizeof(float));
+                load_part(es.w_up,      pool_w_up,      s * gate_w_one,  gate_w_one);
+                load_part(es.w_up_sc,   pool_w_up_sc,   s * gate_sc_one, gate_sc_one);
+                load_part(es.w_up_gs,   pool_w_up_gs,   s * sizeof(float), sizeof(float));
+                load_part(es.w_down,    pool_w_down,    s * down_w_one,  down_w_one);
+                load_part(es.w_down_sc, pool_w_down_sc, s * down_sc_one, down_sc_one);
+                load_part(es.w_down_gs, pool_w_down_gs, s * sizeof(float), sizeof(float));
+            }
+            uint64_t sig = ++cold_mtlio_seq;
+            std::shared_ptr<std::atomic<bool>> failed_ptr = cold_mtlio_failed;
+            id<MTLSharedEvent> ev = cold_mtlio_event;
+            [iocb addCompletedHandler:^(id<MTLIOCommandBuffer> done) {
+                if (done.status != MTLIOStatusComplete) {
+                    failed_ptr->store(true, std::memory_order_release);
+                    if (ev.signaledValue < sig) {
+                        ev.signaledValue = sig;
+                    }
+                }
+            }];
+            [iocb signalEvent:cold_mtlio_event value:sig];
+            cold_mtlio_last_cb = iocb;
+            [iocb commit];
+            return sig;
+        }
+        return 0ull;
+    }
+
     void load_cold_layer_into_slots(const MetalQ4LayerWeights& lw, int slot_base, int num_experts) {
         if (num_experts <= 0) return;
         const int n_workers = std::min(8, num_experts);
@@ -1340,14 +1527,345 @@ struct Qwen4Model::Impl {
         return true;
     }
 
+    void encode_full_attn_kv_nvme(__strong id<MTLCommandBuffer>& cb,
+                                  __strong id<MTLComputeCommandEncoder>& enc,
+                                  const Qwen4Config& cfg,
+                                  const MetalQ4LayerWeights& lw,
+                                  MetalQ4SlotState& sl,
+                                  id<MTLBuffer> cur_qproj,
+                                  id<MTLBuffer> cur_k, size_t cur_k_off,
+                                  id<MTLBuffer> cur_v, size_t cur_v_off,
+                                  id<MTLBuffer> cur_idx, size_t cur_idx_off,
+                                  uint32_t T,
+                                  uint32_t start_pos,
+                                  bool save_verify_snaps)
+    {
+        const uint32_t Hq = (uint32_t)cfg.num_attention_heads;
+        const uint32_t Hkv = (uint32_t)cfg.num_key_value_heads;
+        const uint32_t HD = (uint32_t)cfg.head_dim;
+        const uint32_t kv_dim = Hkv * HD;
+        const uint32_t idx_heads = (uint32_t)cfg.indexer_n_heads;
+        const uint32_t idx_dim = (uint32_t)cfg.indexer_head_dim;
+        const uint32_t compress_ratio = (uint32_t)cfg.indexer_compress_ratio;
+        const uint32_t budget = (uint32_t)cfg.indexer_budget;
+        const uint32_t group_budget = budget / compress_ratio;
+
+        {
+            Q4AttnQkPrepParams p{T, start_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+            [enc setComputePipelineState:pso_attn_qk_prep_staged];
+            [enc setBuffer:cur_qproj offset:0 atIndex:0];
+            [enc setBuffer:cur_k offset:cur_k_off atIndex:1];
+            [enc setBuffer:cur_v offset:cur_v_off atIndex:2];
+            [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+            [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+            [enc setBuffer:b_attn_q offset:0 atIndex:5];
+            [enc setBuffer:b_attn_gate offset:0 atIndex:6];
+            [enc setBuffer:b_kv_stage_k offset:0 atIndex:7];
+            [enc setBuffer:b_kv_stage_v offset:0 atIndex:8];
+            [enc setBytes:&p length:sizeof(p) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(T, Hq + Hkv, 1)
+                threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+        }
+
+        const uint32_t max_pos = start_pos + T - 1u;
+        const bool use_sparse = (max_pos + 1u) > budget;
+
+        {
+            Q4QsaPrepParams p{T, start_pos, idx_heads, idx_dim, (uint32_t)cfg.rotary_dim,
+                              compress_ratio, cfg.rope_theta, cfg.rms_norm_eps};
+            if (use_sparse) {
+                [enc setComputePipelineState:pso_qsa_q_prep];
+                [enc setBuffer:cur_idx offset:cur_idx_off atIndex:0];
+                [enc setBuffer:lw.idx_q_norm offset:0 atIndex:1];
+                [enc setBuffer:b_idx_q offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(T, idx_heads, 1)
+                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+            }
+            if (save_verify_snaps && (size_t)lw.full_idx < sl.verify_qsa_tail_snaps.size()) {
+                [enc setComputePipelineState:pso_qsa_k_compress_snaps];
+                [enc setBuffer:cur_idx offset:cur_idx_off atIndex:0];
+                [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                [enc setBuffer:sl.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                [enc setBuffer:sl.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                [enc setBuffer:sl.verify_qsa_tail_snaps[lw.full_idx] offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+            } else if (T >= compress_ratio && (start_pos % compress_ratio) == 0u && pso_qsa_k_compress_parallel != nil) {
+                uint32_t n_complete = T / compress_ratio;
+                [enc setComputePipelineState:pso_qsa_k_compress_parallel];
+                [enc setBuffer:cur_idx offset:cur_idx_off atIndex:0];
+                [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                [enc setBuffer:sl.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                [enc setBuffer:sl.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_complete + 1u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+            } else {
+                [enc setComputePipelineState:pso_qsa_k_compress];
+                [enc setBuffer:cur_idx offset:cur_idx_off atIndex:0];
+                [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                [enc setBuffer:sl.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                [enc setBuffer:sl.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+            }
+        }
+
+        if (use_sparse) {
+            uint32_t cur_max_groups = (max_pos + 1u) / compress_ratio;
+            {
+                Q4QsaScoreParams p{T, start_pos, cur_max_groups, idx_heads, idx_dim, compress_ratio};
+                [enc setComputePipelineState:pso_qsa_score_groups];
+                [enc setBuffer:b_idx_q offset:0 atIndex:0];
+                [enc setBuffer:sl.idx_comp_k[lw.full_idx] offset:0 atIndex:1];
+                [enc setBuffer:b_qsa_scores offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((cur_max_groups + 127u) / 128u, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            {
+                Q4QsaTopkParams p{T, start_pos, cur_max_groups, compress_ratio, group_budget};
+                [enc setComputePipelineState:pso_qsa_topk_groups];
+                [enc setBuffer:b_qsa_scores offset:0 atIndex:0];
+                [enc setBuffer:b_qsa_sel offset:0 atIndex:1];
+                [enc setBytes:&p length:sizeof(p) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        [enc endEncoding];
+        commit_and_wait(cb);
+
+        const size_t tok_bytes = (size_t)kv_dim * sizeof(uint16_t);
+        const size_t grp_bytes = (size_t)compress_ratio * tok_bytes;
+        const int fd_k = sl.kv_nvme_fd_k[lw.full_idx];
+        const int fd_v = sl.kv_nvme_fd_v[lw.full_idx];
+        pwrite_exact_fd(fd_k, b_kv_stage_k.contents, (size_t)T * tok_bytes, static_cast<off_t>((size_t)start_pos * tok_bytes));
+        pwrite_exact_fd(fd_v, b_kv_stage_v.contents, (size_t)T * tok_bytes, static_cast<off_t>((size_t)start_pos * tok_bytes));
+
+        if (!use_sparse) {
+            uint32_t need_groups = (max_pos + compress_ratio) / compress_ratio;
+            ensure_kv_gather_bufs(need_groups, compress_ratio, kv_dim);
+            size_t read_bytes = (size_t)(max_pos + 1u) * tok_bytes;
+            pread_exact_fd(fd_k, b_kv_gather_k.contents, read_bytes, 0);
+            pread_exact_fd(fd_v, b_kv_gather_v.contents, read_bytes, 0);
+
+            cb = [queue commandBuffer];
+            enc = [cb computeCommandEncoder];
+            if (HD == 256u && compress_ratio == 4u && Hq == Hkv * 8u) {
+                if (T <= 8u && (start_pos + T) >= 128u) {
+                    uint32_t split_k = (T == 1u) ? 16u : 8u;
+                    Q4SparseAttnSplitKParams p{T, start_pos, Hq, Hkv, HD, compress_ratio, group_budget, 0u, split_k};
+                    [enc setComputePipelineState:pso_sparse_attn_splitk];
+                    [enc setBuffer:b_attn_q offset:0 atIndex:0];
+                    [enc setBuffer:b_kv_gather_k offset:0 atIndex:1];
+                    [enc setBuffer:b_kv_gather_v offset:0 atIndex:2];
+                    [enc setBuffer:b_qsa_sel offset:0 atIndex:3];
+                    [enc setBuffer:b_attn_part_o offset:0 atIndex:4];
+                    [enc setBuffer:b_attn_part_ml offset:0 atIndex:5];
+                    [enc setBytes:&p length:sizeof(p) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, Hkv, split_k)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    [enc setComputePipelineState:pso_sparse_attn_splitk_reduce];
+                    [enc setBuffer:b_attn_part_o offset:0 atIndex:0];
+                    [enc setBuffer:b_attn_part_ml offset:0 atIndex:1];
+                    [enc setBuffer:b_attn_gate offset:0 atIndex:2];
+                    [enc setBuffer:b_attn_out offset:0 atIndex:3];
+                    [enc setBytes:&p length:sizeof(p) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, Hq, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else if (!disable_tiled_qsa && T >= 32u && pso_flash_attn_dense_mpp != nil) {
+                    Q4SparseAttnParams p{T, start_pos, Hq, Hkv, HD, compress_ratio, group_budget, 0u};
+                    [enc setComputePipelineState:pso_flash_attn_dense_mpp];
+                    [enc setBuffer:b_attn_q offset:0 atIndex:0];
+                    [enc setBuffer:b_attn_gate offset:0 atIndex:1];
+                    [enc setBuffer:b_kv_gather_k offset:0 atIndex:2];
+                    [enc setBuffer:b_kv_gather_v offset:0 atIndex:3];
+                    [enc setBuffer:b_attn_out offset:0 atIndex:4];
+                    [enc setBytes:&p length:sizeof(p) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((T + 31u) / 32u, Hq, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    Q4SparseAttnParams p{T, start_pos, Hq, Hkv, HD, compress_ratio, group_budget, 0u};
+                    [enc setComputePipelineState:pso_sparse_attn_prefill_gqa8];
+                    [enc setBuffer:b_attn_q offset:0 atIndex:0];
+                    [enc setBuffer:b_attn_gate offset:0 atIndex:1];
+                    [enc setBuffer:b_kv_gather_k offset:0 atIndex:2];
+                    [enc setBuffer:b_kv_gather_v offset:0 atIndex:3];
+                    [enc setBuffer:b_qsa_sel offset:0 atIndex:4];
+                    [enc setBuffer:b_attn_out offset:0 atIndex:5];
+                    [enc setBytes:&p length:sizeof(p) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(T, Hkv, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            } else {
+                Q4SparseAttnParams p{T, start_pos, Hq, Hkv, HD, compress_ratio, group_budget, 0u};
+                [enc setComputePipelineState:pso_sparse_attn];
+                [enc setBuffer:b_attn_q offset:0 atIndex:0];
+                [enc setBuffer:b_attn_gate offset:0 atIndex:1];
+                [enc setBuffer:b_kv_gather_k offset:0 atIndex:2];
+                [enc setBuffer:b_kv_gather_v offset:0 atIndex:3];
+                [enc setBuffer:b_qsa_sel offset:0 atIndex:4];
+                [enc setBuffer:b_attn_out offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(T, Hq, 1)
+                    threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+            }
+            return;
+        }
+
+        const int32_t* sel_in = static_cast<const int32_t*>(b_qsa_sel.contents);
+        int32_t* sel_out = static_cast<int32_t*>(b_qsa_sel_local.contents);
+        uint32_t* tail_out = static_cast<uint32_t*>(b_qsa_tail_loc.contents);
+        const uint32_t num_group_slots = (max_pos + 1u) / compress_ratio + 1u;
+        if (kv_g2loc_scratch.size() < num_group_slots) {
+            kv_g2loc_scratch.assign(num_group_slots, -1);
+        }
+        kv_uniq_scratch.clear();
+        auto mark_group = [&](int32_t g) {
+            if (g >= 0 && static_cast<uint32_t>(g) < num_group_slots) {
+                if (kv_g2loc_scratch[static_cast<size_t>(g)] == -1) {
+                    kv_g2loc_scratch[static_cast<size_t>(g)] = 0;
+                    kv_uniq_scratch.push_back(g);
+                }
+            }
+        };
+        for (uint32_t t = 0u; t < T; ++t) {
+            const uint32_t pos = start_pos + t;
+            const int32_t* row_in = sel_in + (size_t)t * (size_t)group_budget;
+            for (uint32_t gi = 0u; gi < group_budget; ++gi) {
+                mark_group(row_in[gi]);
+            }
+            uint32_t cg = (pos + 1u) / compress_ratio;
+            uint32_t tail_cnt = (pos + 1u) - cg * compress_ratio;
+            if (tail_cnt > 0u) {
+                mark_group(static_cast<int32_t>(cg));
+            }
+        }
+        std::sort(kv_uniq_scratch.begin(), kv_uniq_scratch.end());
+        const uint32_t n_uniq = static_cast<uint32_t>(kv_uniq_scratch.size());
+        for (uint32_t i = 0u; i < n_uniq; ++i) {
+            kv_g2loc_scratch[static_cast<size_t>(kv_uniq_scratch[i])] = static_cast<int32_t>(i);
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            const uint32_t pos = start_pos + t;
+            const int32_t* row_in = sel_in + (size_t)t * (size_t)group_budget;
+            int32_t* row_out = sel_out + (size_t)t * (size_t)group_budget;
+            for (uint32_t gi = 0u; gi < group_budget; ++gi) {
+                int32_t g = row_in[gi];
+                row_out[gi] = (g >= 0 && static_cast<uint32_t>(g) < num_group_slots)
+                    ? kv_g2loc_scratch[static_cast<size_t>(g)] : -1;
+            }
+            uint32_t cg = (pos + 1u) / compress_ratio;
+            uint32_t tail_cnt = (pos + 1u) - cg * compress_ratio;
+            tail_out[t] = (tail_cnt > 0u) ? static_cast<uint32_t>(kv_g2loc_scratch[static_cast<size_t>(cg)]) : 0u;
+        }
+        for (uint32_t i = 0u; i < n_uniq; ++i) {
+            kv_g2loc_scratch[static_cast<size_t>(kv_uniq_scratch[i])] = -1;
+        }
+
+        ensure_kv_gather_bufs(std::max(1u, n_uniq), compress_ratio, kv_dim);
+        uint8_t* kg_ptr = static_cast<uint8_t*>(b_kv_gather_k.contents);
+        uint8_t* vg_ptr = static_cast<uint8_t*>(b_kv_gather_v.contents);
+        const size_t total_toks = (size_t)max_pos + 1u;
+
+        struct KvReadRun {
+            uint32_t dst_idx;
+            uint32_t first_grp;
+            uint32_t count;
+        };
+        std::vector<KvReadRun> runs;
+        runs.reserve(std::min<size_t>(n_uniq, 1024u));
+        constexpr uint32_t kMaxRunGroups = 128u;
+        for (uint32_t i = 0u; i < n_uniq; ) {
+            uint32_t g0 = static_cast<uint32_t>(kv_uniq_scratch[i]);
+            uint32_t cnt = 1u;
+            while (i + cnt < n_uniq &&
+                   cnt < kMaxRunGroups &&
+                   static_cast<uint32_t>(kv_uniq_scratch[i + cnt]) == g0 + cnt) {
+                ++cnt;
+            }
+            runs.push_back({i, g0, cnt});
+            i += cnt;
+        }
+
+        auto read_run = [&](const KvReadRun& run) {
+            size_t tok0 = static_cast<size_t>(run.first_grp) * (size_t)compress_ratio;
+            size_t max_toks = static_cast<size_t>(run.count) * (size_t)compress_ratio;
+            size_t avail_toks = (tok0 < total_toks) ? std::min<size_t>(max_toks, total_toks - tok0) : 0u;
+            size_t rb = avail_toks * tok_bytes;
+            size_t dst_off = static_cast<size_t>(run.dst_idx) * grp_bytes;
+            size_t dst_bytes = static_cast<size_t>(run.count) * grp_bytes;
+            off_t foff = static_cast<off_t>(tok0 * tok_bytes);
+            if (rb > 0u) {
+                pread_exact_fd(fd_k, kg_ptr + dst_off, rb, foff);
+                pread_exact_fd(fd_v, vg_ptr + dst_off, rb, foff);
+            }
+            if (rb < dst_bytes) {
+                memset(kg_ptr + dst_off + rb, 0, dst_bytes - rb);
+                memset(vg_ptr + dst_off + rb, 0, dst_bytes - rb);
+            }
+        };
+
+        const size_t n_runs = runs.size();
+        if (n_runs == 1u) {
+            read_run(runs[0]);
+        } else if (n_runs > 1u) {
+            const KvReadRun* r_ptr = runs.data();
+            std::mutex err_mu;
+            std::exception_ptr io_err = nullptr;
+            std::mutex* err_mu_ptr = &err_mu;
+            std::exception_ptr* io_err_ptr = &io_err;
+            const size_t n_workers = std::min<size_t>(8u, n_runs);
+            dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            dispatch_apply(n_workers, q, ^(size_t wi) {
+                try {
+                    size_t i0 = (wi * n_runs) / n_workers;
+                    size_t i1 = ((wi + 1u) * n_runs) / n_workers;
+                    for (size_t i = i0; i < i1; ++i) {
+                        read_run(r_ptr[i]);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(*err_mu_ptr);
+                    if (!*io_err_ptr) *io_err_ptr = std::current_exception();
+                }
+            });
+            if (io_err) std::rethrow_exception(io_err);
+        }
+
+        cb = [queue commandBuffer];
+        enc = [cb computeCommandEncoder];
+        Q4SparseAttnParams p{T, start_pos, Hq, Hkv, HD, compress_ratio, group_budget, 1u};
+        [enc setComputePipelineState:pso_sparse_attn_gathered_gqa8];
+        [enc setBuffer:b_attn_q offset:0 atIndex:0];
+        [enc setBuffer:b_attn_gate offset:0 atIndex:1];
+        [enc setBuffer:b_kv_gather_k offset:0 atIndex:2];
+        [enc setBuffer:b_kv_gather_v offset:0 atIndex:3];
+        [enc setBuffer:b_qsa_sel_local offset:0 atIndex:4];
+        [enc setBuffer:b_qsa_tail_loc offset:0 atIndex:5];
+        [enc setBuffer:b_attn_out offset:0 atIndex:6];
+        [enc setBytes:&p length:sizeof(p) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(T, Hkv, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     void encode_deltanet_step(id<MTLComputeCommandEncoder> enc,
                               const MetalQ4LayerWeights& lw,
                               id<MTLBuffer> cur_a, id<MTLBuffer> cur_b, size_t cur_b_off,
                               id<MTLBuffer> ssm_state,
                               uint32_t T, uint32_t lin_kh, uint32_t lin_vh, uint32_t lin_vdim,
                               uint32_t lin_conv_dim, uint32_t val_dim,
-                              bool save_verify_snaps, id<MTLBuffer> verify_snaps) const
+                              bool save_verify_snaps, id<MTLBuffer> verify_snaps,
+                              uint32_t tok_off = 0u) const
     {
+        const size_t qkv_base = (size_t)tok_off * (size_t)lin_conv_dim * sizeof(uint16_t);
+        const size_t ab_base  = (size_t)tok_off * (size_t)lin_vh * sizeof(uint16_t);
+        const size_t out_base = (size_t)tok_off * (size_t)val_dim * sizeof(uint16_t);
         const uint32_t nc = T / 64u;
         const bool have_mpp_dn = (pso_deltanet_chunk_ak_mq_mpp != nil && pso_deltanet_chunk_wu_mpp != nil &&
                                   pso_deltanet_chunk_recurrence_mpp != nil && pso_deltanet_chunk_out_mpp != nil);
@@ -1359,9 +1877,9 @@ struct Qwen4Model::Impl {
             Q4DeltaChunkParams cp{T_chunks, nc, lin_kh, lin_vh};
 
             [enc setComputePipelineState:pso_deltanet_chunk_prep];
-            [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:0];
-            [enc setBuffer:cur_a offset:0 atIndex:1];
-            [enc setBuffer:cur_b offset:cur_b_off atIndex:2];
+            [enc setBuffer:b_lin_qkv_conv offset:qkv_base atIndex:0];
+            [enc setBuffer:cur_a offset:ab_base atIndex:1];
+            [enc setBuffer:cur_b offset:cur_b_off + ab_base atIndex:2];
             [enc setBuffer:lw.lin_A_log offset:0 atIndex:3];
             [enc setBuffer:lw.lin_dt_bias offset:0 atIndex:4];
             [enc setBuffer:b_dn_Q offset:0 atIndex:5];
@@ -1397,7 +1915,6 @@ struct Qwen4Model::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(lin_vh, nc, 1)
                 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-            // Reuse b_dn_Q -> W, b_dn_K -> U, b_dn_Vb -> O
             [enc setComputePipelineState:pso_deltanet_chunk_wu_mpp];
             [enc setBuffer:b_dn_Twy offset:0 atIndex:0];
             [enc setBuffer:b_dn_Kbg offset:0 atIndex:1];
@@ -1424,7 +1941,7 @@ struct Qwen4Model::Impl {
             [enc setBuffer:b_dn_Vb offset:0 atIndex:0];
             [enc setBuffer:b_dn_M_bf16 offset:0 atIndex:1];
             [enc setBuffer:b_dn_K offset:0 atIndex:2];
-            [enc setBuffer:b_lin_out offset:0 atIndex:3];
+            [enc setBuffer:b_lin_out offset:out_base atIndex:3];
             [enc setBytes:&cp length:sizeof(cp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(lin_vh, nc, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1433,13 +1950,13 @@ struct Qwen4Model::Impl {
             if (rem > 0u) {
                 Q4DeltaRuleParams dp{rem, lin_kh, lin_vh, lin_vdim};
                 [enc setComputePipelineState:pso_gated_delta_rule];
-                [enc setBuffer:b_lin_qkv_conv offset:(size_t)T_chunks * lin_conv_dim * sizeof(uint16_t) atIndex:0];
-                [enc setBuffer:cur_a offset:(size_t)T_chunks * lin_vh * sizeof(uint16_t) atIndex:1];
-                [enc setBuffer:cur_b offset:cur_b_off + (size_t)T_chunks * lin_vh * sizeof(uint16_t) atIndex:2];
+                [enc setBuffer:b_lin_qkv_conv offset:qkv_base + (size_t)T_chunks * lin_conv_dim * sizeof(uint16_t) atIndex:0];
+                [enc setBuffer:cur_a offset:ab_base + (size_t)T_chunks * lin_vh * sizeof(uint16_t) atIndex:1];
+                [enc setBuffer:cur_b offset:cur_b_off + ab_base + (size_t)T_chunks * lin_vh * sizeof(uint16_t) atIndex:2];
                 [enc setBuffer:lw.lin_A_log offset:0 atIndex:3];
                 [enc setBuffer:lw.lin_dt_bias offset:0 atIndex:4];
                 [enc setBuffer:ssm_state offset:0 atIndex:5];
-                [enc setBuffer:b_lin_out offset:(size_t)T_chunks * val_dim * sizeof(uint16_t) atIndex:6];
+                [enc setBuffer:b_lin_out offset:out_base + (size_t)T_chunks * val_dim * sizeof(uint16_t) atIndex:6];
                 [enc setBytes:&dp length:sizeof(dp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(lin_vh, 4, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1450,24 +1967,24 @@ struct Qwen4Model::Impl {
         Q4DeltaRuleParams p{T, lin_kh, lin_vh, lin_vdim};
         if (save_verify_snaps && verify_snaps != nil) {
             [enc setComputePipelineState:pso_gated_delta_rule_snaps];
-            [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:0];
-            [enc setBuffer:cur_a offset:0 atIndex:1];
-            [enc setBuffer:cur_b offset:cur_b_off atIndex:2];
+            [enc setBuffer:b_lin_qkv_conv offset:qkv_base atIndex:0];
+            [enc setBuffer:cur_a offset:ab_base atIndex:1];
+            [enc setBuffer:cur_b offset:cur_b_off + ab_base atIndex:2];
             [enc setBuffer:lw.lin_A_log offset:0 atIndex:3];
             [enc setBuffer:lw.lin_dt_bias offset:0 atIndex:4];
             [enc setBuffer:ssm_state offset:0 atIndex:5];
-            [enc setBuffer:b_lin_out offset:0 atIndex:6];
+            [enc setBuffer:b_lin_out offset:out_base atIndex:6];
             [enc setBuffer:verify_snaps offset:0 atIndex:7];
             [enc setBytes:&p length:sizeof(p) atIndex:8];
         } else {
             [enc setComputePipelineState:pso_gated_delta_rule];
-            [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:0];
-            [enc setBuffer:cur_a offset:0 atIndex:1];
-            [enc setBuffer:cur_b offset:cur_b_off atIndex:2];
+            [enc setBuffer:b_lin_qkv_conv offset:qkv_base atIndex:0];
+            [enc setBuffer:cur_a offset:ab_base atIndex:1];
+            [enc setBuffer:cur_b offset:cur_b_off + ab_base atIndex:2];
             [enc setBuffer:lw.lin_A_log offset:0 atIndex:3];
             [enc setBuffer:lw.lin_dt_bias offset:0 atIndex:4];
             [enc setBuffer:ssm_state offset:0 atIndex:5];
-            [enc setBuffer:b_lin_out offset:0 atIndex:6];
+            [enc setBuffer:b_lin_out offset:out_base atIndex:6];
             [enc setBytes:&p length:sizeof(p) atIndex:7];
         }
         [enc dispatchThreadgroups:MTLSizeMake(lin_vh, 4, 1)
@@ -1507,8 +2024,20 @@ struct Qwen4Model::Impl {
                                bool save_verify_snaps = false,
                                uint32_t aux_tok_offset = 0u,
                                uint32_t prune_k = 0u,
-                               uint32_t prune_limit = 0u)
+                               uint32_t prune_limit = 0u,
+                               const int32_t* seg_slots = nullptr,
+                               const int32_t* seg_positions = nullptr,
+                               uint32_t num_segs = 0u,
+                               const int32_t* seg_offsets = nullptr)
     {
+        const uint32_t eff_segs = (num_segs > 0u) ? num_segs : ((seg_slots != nullptr && seg_positions != nullptr) ? T : 0u);
+        const bool multi_seg = (eff_segs > 0u && seg_slots != nullptr && seg_positions != nullptr && T > 1u);
+        auto seg_off_fn = [&](uint32_t b) -> uint32_t {
+            return seg_offsets ? (uint32_t)seg_offsets[b] : b;
+        };
+        auto seg_len_fn = [&](uint32_t b) -> uint32_t {
+            return seg_offsets ? (uint32_t)(seg_offsets[b + 1] - seg_offsets[b]) : 1u;
+        };
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const uint32_t hc = (uint32_t)cfg.hc_count;
         const uint32_t hc_D = hc * D;
@@ -1606,7 +2135,32 @@ struct Qwen4Model::Impl {
                                     count:lw.ple.shard_resources.size()
                                     usage:MTLResourceUsageRead];
                     }
-                    {
+                    if (multi_seg) {
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            Q4PleLookupParams p{slen, cfg.eos_token_id, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale};
+                            [enc setComputePipelineState:pso_ple_ngram_lookup];
+                            [enc setBuffer:b_tokens offset:(size_t)soff * sizeof(int32_t) atIndex:0];
+                            [enc setBuffer:sb.ple_tok_hist offset:0 atIndex:1];
+                            [enc setBuffer:lw.ple.layer_multipliers offset:0 atIndex:2];
+                            [enc setBuffer:lw.ple.head_vocab_sizes offset:0 atIndex:3];
+                            [enc setBuffer:lw.ple.head_offsets offset:0 atIndex:4];
+                            [enc setBuffer:lw.ple.shard_ptrs_buf offset:0 atIndex:5];
+                            [enc setBuffer:b_ple_emb offset:(size_t)soff * 2048u * sizeof(uint16_t) atIndex:6];
+                            [enc setBytes:&p length:sizeof(p) atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake(slen, 16, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            Q4PleUpdateHistParams up{slen};
+                            [enc setComputePipelineState:pso_ple_update_hist];
+                            [enc setBuffer:b_tokens offset:(size_t)soff * sizeof(int32_t) atIndex:0];
+                            [enc setBuffer:sb.ple_tok_hist offset:0 atIndex:1];
+                            [enc setBytes:&up length:sizeof(up) atIndex:2];
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        }
+                    } else {
                         Q4PleLookupParams p{T, cfg.eos_token_id, lw.ple.rows_per_shard, lw.ple.ngram_weight_scale};
                         [enc setComputePipelineState:pso_ple_ngram_lookup];
                         [enc setBuffer:b_tokens offset:0 atIndex:0];
@@ -1621,7 +2175,7 @@ struct Qwen4Model::Impl {
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                 }
-                {
+                if (!multi_seg) {
                     Q4PleUpdateHistParams p{T};
                     [enc setComputePipelineState:pso_ple_update_hist];
                     [enc setBuffer:b_tokens offset:0 atIndex:0];
@@ -1660,7 +2214,35 @@ struct Qwen4Model::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake((n_hc + 255u) / 256u, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-                {
+                if (multi_seg) {
+                    for (uint32_t b = 0u; b < eff_segs; ++b) {
+                        auto& sb = slots[seg_slots[b]];
+                        const uint32_t soff = seg_off_fn(b);
+                        const uint32_t slen = seg_len_fn(b);
+                        Q4DilatedConvParams p{slen, hc_D, (uint32_t)cfg.ple_conv_kernel_size, (uint32_t)cfg.ngram_size};
+                        size_t off = (size_t)soff * (size_t)hc_D * sizeof(uint16_t);
+                        if (save_verify_snaps && sb.verify_ple_conv_snaps != nil) {
+                            [enc setComputePipelineState:pso_dilated_conv1d_silu_add_snaps];
+                            [enc setBuffer:b_ple_gv_norm offset:off atIndex:0];
+                            [enc setBuffer:b_hyper offset:off atIndex:1];
+                            [enc setBuffer:lw.ple.conv1d_w offset:0 atIndex:2];
+                            [enc setBuffer:sb.ple_conv_state offset:0 atIndex:3];
+                            [enc setBuffer:b_hyper offset:off atIndex:4];
+                            [enc setBuffer:sb.verify_ple_conv_snaps offset:0 atIndex:5];
+                            [enc setBytes:&p length:sizeof(p) atIndex:6];
+                        } else {
+                            [enc setComputePipelineState:pso_dilated_conv1d_silu_add];
+                            [enc setBuffer:b_ple_gv_norm offset:off atIndex:0];
+                            [enc setBuffer:b_hyper offset:off atIndex:1];
+                            [enc setBuffer:lw.ple.conv1d_w offset:0 atIndex:2];
+                            [enc setBuffer:sb.ple_conv_state offset:0 atIndex:3];
+                            [enc setBuffer:b_hyper offset:off atIndex:4];
+                            [enc setBytes:&p length:sizeof(p) atIndex:5];
+                        }
+                        [enc dispatchThreadgroups:MTLSizeMake((hc_D + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                } else {
                     Q4DilatedConvParams p{T, hc_D, (uint32_t)cfg.ple_conv_kernel_size, (uint32_t)cfg.ngram_size};
                     if (save_verify_snaps && sl.verify_ple_conv_snaps != nil) {
                         [enc setComputePipelineState:pso_dilated_conv1d_silu_add_snaps];
@@ -1734,34 +2316,141 @@ struct Qwen4Model::Impl {
                 }
                 prof_mark(kProfLinProj);
 
-                {
-                    Q4CausalConvParams p{T, lin_conv_dim, (uint32_t)cfg.linear_conv_kernel_dim};
-                    if (save_verify_snaps && (size_t)lw.linear_idx < sl.verify_conv_snaps.size()) {
-                        [enc setComputePipelineState:pso_causal_conv1d_silu_snaps];
-                        [enc setBuffer:cur_qkv offset:0 atIndex:0];
-                        [enc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
-                        [enc setBuffer:sl.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
-                        [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:3];
-                        [enc setBuffer:sl.verify_conv_snaps[lw.linear_idx] offset:0 atIndex:4];
-                        [enc setBytes:&p length:sizeof(p) atIndex:5];
-                    } else {
-                        [enc setComputePipelineState:pso_causal_conv1d_silu];
-                        [enc setBuffer:cur_qkv offset:0 atIndex:0];
-                        [enc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
-                        [enc setBuffer:sl.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
-                        [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:3];
-                        [enc setBytes:&p length:sizeof(p) atIndex:4];
+                if (multi_seg) {
+                    bool all_short_dn = true;
+                    for (uint32_t b = 0u; b < eff_segs; ++b) {
+                        if (seg_len_fn(b) >= 64u) {
+                            all_short_dn = false;
+                            break;
+                        }
                     }
-                    [enc dispatchThreadgroups:MTLSizeMake((lin_conv_dim + 255u) / 256u, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
-                {
-                    id<MTLBuffer> vsnaps = (save_verify_snaps && (size_t)lw.linear_idx < sl.verify_ssm_snaps.size())
-                                           ? sl.verify_ssm_snaps[lw.linear_idx] : nil;
-                    encode_deltanet_step(enc, lw, cur_a, cur_b, cur_b_off,
-                                         sl.lin_ssm_state[lw.linear_idx],
-                                         T, lin_kh, lin_vh, lin_vdim, lin_conv_dim, val_dim,
-                                         save_verify_snaps, vsnaps);
+                    if (all_short_dn) {
+                        [enc endEncoding];
+                        id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            Q4CausalConvParams cp{slen, lin_conv_dim, (uint32_t)cfg.linear_conv_kernel_dim};
+                            size_t qkv_off = (size_t)soff * (size_t)lin_conv_dim * sizeof(uint16_t);
+                            if (save_verify_snaps && (size_t)lw.linear_idx < sb.verify_conv_snaps.size()) {
+                                [cenc setComputePipelineState:pso_causal_conv1d_silu_snaps];
+                                [cenc setBuffer:cur_qkv offset:qkv_off atIndex:0];
+                                [cenc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
+                                [cenc setBuffer:sb.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
+                                [cenc setBuffer:b_lin_qkv_conv offset:qkv_off atIndex:3];
+                                [cenc setBuffer:sb.verify_conv_snaps[lw.linear_idx] offset:0 atIndex:4];
+                                [cenc setBytes:&cp length:sizeof(cp) atIndex:5];
+                            } else {
+                                [cenc setComputePipelineState:pso_causal_conv1d_silu];
+                                [cenc setBuffer:cur_qkv offset:qkv_off atIndex:0];
+                                [cenc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
+                                [cenc setBuffer:sb.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
+                                [cenc setBuffer:b_lin_qkv_conv offset:qkv_off atIndex:3];
+                                [cenc setBytes:&cp length:sizeof(cp) atIndex:4];
+                            }
+                            [cenc dispatchThreadgroups:MTLSizeMake((lin_conv_dim + 255u) / 256u, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        [cenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            Q4DeltaRuleParams dp{slen, lin_kh, lin_vh, lin_vdim};
+                            size_t qkv_off = (size_t)soff * (size_t)lin_conv_dim * sizeof(uint16_t);
+                            size_t ab_off = (size_t)soff * (size_t)lin_vh * sizeof(uint16_t);
+                            size_t out_off = (size_t)soff * (size_t)val_dim * sizeof(uint16_t);
+                            if (save_verify_snaps && (size_t)lw.linear_idx < sb.verify_ssm_snaps.size()) {
+                                [cenc setComputePipelineState:pso_gated_delta_rule_snaps];
+                                [cenc setBuffer:b_lin_qkv_conv offset:qkv_off atIndex:0];
+                                [cenc setBuffer:cur_a offset:ab_off atIndex:1];
+                                [cenc setBuffer:cur_b offset:cur_b_off + ab_off atIndex:2];
+                                [cenc setBuffer:lw.lin_A_log offset:0 atIndex:3];
+                                [cenc setBuffer:lw.lin_dt_bias offset:0 atIndex:4];
+                                [cenc setBuffer:sb.lin_ssm_state[lw.linear_idx] offset:0 atIndex:5];
+                                [cenc setBuffer:b_lin_out offset:out_off atIndex:6];
+                                [cenc setBuffer:sb.verify_ssm_snaps[lw.linear_idx] offset:0 atIndex:7];
+                                [cenc setBytes:&dp length:sizeof(dp) atIndex:8];
+                            } else {
+                                [cenc setComputePipelineState:pso_gated_delta_rule];
+                                [cenc setBuffer:b_lin_qkv_conv offset:qkv_off atIndex:0];
+                                [cenc setBuffer:cur_a offset:ab_off atIndex:1];
+                                [cenc setBuffer:cur_b offset:cur_b_off + ab_off atIndex:2];
+                                [cenc setBuffer:lw.lin_A_log offset:0 atIndex:3];
+                                [cenc setBuffer:lw.lin_dt_bias offset:0 atIndex:4];
+                                [cenc setBuffer:sb.lin_ssm_state[lw.linear_idx] offset:0 atIndex:5];
+                                [cenc setBuffer:b_lin_out offset:out_off atIndex:6];
+                                [cenc setBytes:&dp length:sizeof(dp) atIndex:7];
+                            }
+                            [cenc dispatchThreadgroups:MTLSizeMake(lin_vh, 4, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                        [cenc endEncoding];
+                        enc = [cb computeCommandEncoder];
+                    } else {
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            Q4CausalConvParams cp{slen, lin_conv_dim, (uint32_t)cfg.linear_conv_kernel_dim};
+                            size_t qkv_off = (size_t)soff * (size_t)lin_conv_dim * sizeof(uint16_t);
+                            if (save_verify_snaps && (size_t)lw.linear_idx < sb.verify_conv_snaps.size()) {
+                                [enc setComputePipelineState:pso_causal_conv1d_silu_snaps];
+                                [enc setBuffer:cur_qkv offset:qkv_off atIndex:0];
+                                [enc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
+                                [enc setBuffer:sb.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
+                                [enc setBuffer:b_lin_qkv_conv offset:qkv_off atIndex:3];
+                                [enc setBuffer:sb.verify_conv_snaps[lw.linear_idx] offset:0 atIndex:4];
+                                [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                            } else {
+                                [enc setComputePipelineState:pso_causal_conv1d_silu];
+                                [enc setBuffer:cur_qkv offset:qkv_off atIndex:0];
+                                [enc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
+                                [enc setBuffer:sb.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
+                                [enc setBuffer:b_lin_qkv_conv offset:qkv_off atIndex:3];
+                                [enc setBytes:&cp length:sizeof(cp) atIndex:4];
+                            }
+                            [enc dispatchThreadgroups:MTLSizeMake((lin_conv_dim + 255u) / 256u, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            id<MTLBuffer> vsnaps = (save_verify_snaps && (size_t)lw.linear_idx < sb.verify_ssm_snaps.size())
+                                                   ? sb.verify_ssm_snaps[lw.linear_idx] : nil;
+                            encode_deltanet_step(enc, lw, cur_a, cur_b, cur_b_off,
+                                                 sb.lin_ssm_state[lw.linear_idx],
+                                                 slen, lin_kh, lin_vh, lin_vdim, lin_conv_dim, val_dim,
+                                                 save_verify_snaps, vsnaps, soff);
+                        }
+                    }
+                } else {
+                    {
+                        Q4CausalConvParams p{T, lin_conv_dim, (uint32_t)cfg.linear_conv_kernel_dim};
+                        if (save_verify_snaps && (size_t)lw.linear_idx < sl.verify_conv_snaps.size()) {
+                            [enc setComputePipelineState:pso_causal_conv1d_silu_snaps];
+                            [enc setBuffer:cur_qkv offset:0 atIndex:0];
+                            [enc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
+                            [enc setBuffer:sl.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
+                            [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:3];
+                            [enc setBuffer:sl.verify_conv_snaps[lw.linear_idx] offset:0 atIndex:4];
+                            [enc setBytes:&p length:sizeof(p) atIndex:5];
+                        } else {
+                            [enc setComputePipelineState:pso_causal_conv1d_silu];
+                            [enc setBuffer:cur_qkv offset:0 atIndex:0];
+                            [enc setBuffer:lw.lin_conv1d_w offset:0 atIndex:1];
+                            [enc setBuffer:sl.lin_conv_state[lw.linear_idx] offset:0 atIndex:2];
+                            [enc setBuffer:b_lin_qkv_conv offset:0 atIndex:3];
+                            [enc setBytes:&p length:sizeof(p) atIndex:4];
+                        }
+                        [enc dispatchThreadgroups:MTLSizeMake((lin_conv_dim + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    {
+                        id<MTLBuffer> vsnaps = (save_verify_snaps && (size_t)lw.linear_idx < sl.verify_ssm_snaps.size())
+                                               ? sl.verify_ssm_snaps[lw.linear_idx] : nil;
+                        encode_deltanet_step(enc, lw, cur_a, cur_b, cur_b_off,
+                                             sl.lin_ssm_state[lw.linear_idx],
+                                             T, lin_kh, lin_vh, lin_vdim, lin_conv_dim, val_dim,
+                                             save_verify_snaps, vsnaps);
+                    }
                 }
                 {
                     uint32_t use_sig = (cfg.output_gate_type == "sigmoid") ? 1u : 0u;
@@ -1804,6 +2493,258 @@ struct Qwen4Model::Impl {
                 }
                 prof_mark(kProfFullProj);
 
+                if (multi_seg) {
+                    bool any_sparse = false;
+                    bool any_splitk = false;
+                    bool any_mpp_prefill = false;
+                    for (uint32_t b = 0u; b < eff_segs; ++b) {
+                        const uint32_t pos_b = (uint32_t)seg_positions[b];
+                        const uint32_t slen = seg_len_fn(b);
+                        if ((pos_b + slen) > budget) any_sparse = true;
+                        if (slen <= 8u && (pos_b + slen) >= 128u) any_splitk = true;
+                        if (!disable_tiled_qsa && slen >= 32u && pso_flash_attn_dense_mpp != nil) any_mpp_prefill = true;
+                    }
+                    if (!any_sparse && (!any_splitk || eff_segs >= 8u) && !any_mpp_prefill && HD == 256u && compress_ratio == 4u && Hq == Hkv * 8u) {
+                        [enc endEncoding];
+                        id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            const uint32_t pos_b = (uint32_t)seg_positions[b];
+                            const size_t qproj_off = (size_t)soff * (size_t)(q_dim * 2u) * sizeof(uint16_t);
+                            const size_t kv_off = (size_t)soff * (size_t)kv_dim * sizeof(uint16_t);
+                            const size_t q_off = (size_t)soff * (size_t)q_dim * sizeof(uint16_t);
+                            const size_t idx_off = (size_t)soff * (size_t)idx_qk_dim * sizeof(uint16_t);
+                            Q4AttnQkPrepParams p{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+                            [cenc setComputePipelineState:pso_attn_qk_prep];
+                            [cenc setBuffer:cur_qproj offset:qproj_off atIndex:0];
+                            [cenc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
+                            [cenc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
+                            [cenc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                            [cenc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                            [cenc setBuffer:b_attn_q offset:q_off atIndex:5];
+                            [cenc setBuffer:b_attn_gate offset:q_off atIndex:6];
+                            [cenc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
+                            [cenc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
+                            [cenc setBytes:&p length:sizeof(p) atIndex:9];
+                            [cenc dispatchThreadgroups:MTLSizeMake(slen, Hq + Hkv, 1)
+                                threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+
+                            Q4QsaPrepParams qp{slen, pos_b, idx_heads, idx_dim, (uint32_t)cfg.rotary_dim,
+                                               compress_ratio, cfg.rope_theta, cfg.rms_norm_eps};
+                            if (save_verify_snaps && (size_t)lw.full_idx < sb.verify_qsa_tail_snaps.size()) {
+                                [cenc setComputePipelineState:pso_qsa_k_compress_snaps];
+                                [cenc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [cenc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                                [cenc setBuffer:sb.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                                [cenc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                                [cenc setBuffer:sb.verify_qsa_tail_snaps[lw.full_idx] offset:0 atIndex:4];
+                                [cenc setBytes:&qp length:sizeof(qp) atIndex:5];
+                                [cenc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            } else if (slen >= compress_ratio && (pos_b % compress_ratio) == 0u && pso_qsa_k_compress_parallel != nil) {
+                                uint32_t n_complete = slen / compress_ratio;
+                                [cenc setComputePipelineState:pso_qsa_k_compress_parallel];
+                                [cenc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [cenc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                                [cenc setBuffer:sb.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                                [cenc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                                [cenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                                [cenc dispatchThreadgroups:MTLSizeMake(n_complete + 1u, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            } else {
+                                [cenc setComputePipelineState:pso_qsa_k_compress];
+                                [cenc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [cenc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                                [cenc setBuffer:sb.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                                [cenc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                                [cenc setBytes:&qp length:sizeof(qp) atIndex:4];
+                                [cenc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            }
+                        }
+                        [cenc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        for (uint32_t b = 0u; b < eff_segs; ++b) {
+                            auto& sb = slots[seg_slots[b]];
+                            const uint32_t soff = seg_off_fn(b);
+                            const uint32_t slen = seg_len_fn(b);
+                            const uint32_t pos_b = (uint32_t)seg_positions[b];
+                            const size_t q_off = (size_t)soff * (size_t)q_dim * sizeof(uint16_t);
+                            Q4SparseAttnParams ap{slen, pos_b, Hq, Hkv, HD, compress_ratio, group_budget, 0u};
+                            [cenc setComputePipelineState:pso_sparse_attn_prefill_gqa8];
+                            [cenc setBuffer:b_attn_q offset:q_off atIndex:0];
+                            [cenc setBuffer:b_attn_gate offset:q_off atIndex:1];
+                            [cenc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:2];
+                            [cenc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:3];
+                            [cenc setBuffer:b_qsa_sel offset:0 atIndex:4];
+                            [cenc setBuffer:b_attn_out offset:q_off atIndex:5];
+                            [cenc setBytes:&ap length:sizeof(ap) atIndex:6];
+                            [cenc dispatchThreadgroups:MTLSizeMake(slen, Hkv, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        [cenc endEncoding];
+                        enc = [cb computeCommandEncoder];
+                    } else {
+                    for (uint32_t b = 0u; b < eff_segs; ++b) {
+                        auto& sb = slots[seg_slots[b]];
+                        const uint32_t soff = seg_off_fn(b);
+                        const uint32_t slen = seg_len_fn(b);
+                        const uint32_t pos_b = (uint32_t)seg_positions[b];
+                        const uint32_t max_pos_b = pos_b + slen - 1u;
+                        const size_t qproj_off = (size_t)soff * (size_t)(q_dim * 2u) * sizeof(uint16_t);
+                        const size_t kv_off = (size_t)soff * (size_t)kv_dim * sizeof(uint16_t);
+                        const size_t q_off = (size_t)soff * (size_t)q_dim * sizeof(uint16_t);
+                        const size_t idx_off = (size_t)soff * (size_t)idx_qk_dim * sizeof(uint16_t);
+                        {
+                            Q4AttnQkPrepParams p{slen, pos_b, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
+                            [enc setComputePipelineState:pso_attn_qk_prep];
+                            [enc setBuffer:cur_qproj offset:qproj_off atIndex:0];
+                            [enc setBuffer:cur_k offset:cur_k_off + kv_off atIndex:1];
+                            [enc setBuffer:cur_v offset:cur_v_off + kv_off atIndex:2];
+                            [enc setBuffer:lw.attn_q_norm offset:0 atIndex:3];
+                            [enc setBuffer:lw.attn_k_norm offset:0 atIndex:4];
+                            [enc setBuffer:b_attn_q offset:q_off atIndex:5];
+                            [enc setBuffer:b_attn_gate offset:q_off atIndex:6];
+                            [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:7];
+                            [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:8];
+                            [enc setBytes:&p length:sizeof(p) atIndex:9];
+                            [enc dispatchThreadgroups:MTLSizeMake(slen, Hq + Hkv, 1)
+                                threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+                        }
+                        const bool use_sparse_b = (max_pos_b + 1u) > budget;
+                        {
+                            Q4QsaPrepParams p{slen, pos_b, idx_heads, idx_dim, (uint32_t)cfg.rotary_dim,
+                                              compress_ratio, cfg.rope_theta, cfg.rms_norm_eps};
+                            if (use_sparse_b) {
+                                [enc setComputePipelineState:pso_qsa_q_prep];
+                                [enc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [enc setBuffer:lw.idx_q_norm offset:0 atIndex:1];
+                                [enc setBuffer:b_idx_q offset:0 atIndex:2];
+                                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                                [enc dispatchThreadgroups:MTLSizeMake(slen, idx_heads, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            }
+                            if (save_verify_snaps && (size_t)lw.full_idx < sb.verify_qsa_tail_snaps.size()) {
+                                [enc setComputePipelineState:pso_qsa_k_compress_snaps];
+                                [enc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                                [enc setBuffer:sb.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                                [enc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                                [enc setBuffer:sb.verify_qsa_tail_snaps[lw.full_idx] offset:0 atIndex:4];
+                                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            } else if (slen >= compress_ratio && (pos_b % compress_ratio) == 0u && pso_qsa_k_compress_parallel != nil) {
+                                uint32_t n_complete = slen / compress_ratio;
+                                [enc setComputePipelineState:pso_qsa_k_compress_parallel];
+                                [enc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                                [enc setBuffer:sb.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                                [enc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                                [enc dispatchThreadgroups:MTLSizeMake(n_complete + 1u, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            } else {
+                                [enc setComputePipelineState:pso_qsa_k_compress];
+                                [enc setBuffer:cur_idx offset:cur_idx_off + idx_off atIndex:0];
+                                [enc setBuffer:lw.idx_k_norm offset:0 atIndex:1];
+                                [enc setBuffer:sb.idx_k_tail[lw.full_idx] offset:0 atIndex:2];
+                                [enc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:3];
+                                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(idx_dim, 1, 1)];
+                            }
+                        }
+                        if (use_sparse_b) {
+                            uint32_t cur_max_groups = (max_pos_b + 1u) / compress_ratio;
+                            {
+                                Q4QsaScoreParams p{slen, pos_b, cur_max_groups, idx_heads, idx_dim, compress_ratio};
+                                [enc setComputePipelineState:pso_qsa_score_groups];
+                                [enc setBuffer:b_idx_q offset:0 atIndex:0];
+                                [enc setBuffer:sb.idx_comp_k[lw.full_idx] offset:0 atIndex:1];
+                                [enc setBuffer:b_qsa_scores offset:0 atIndex:2];
+                                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                                [enc dispatchThreadgroups:MTLSizeMake((cur_max_groups + 127u) / 128u, slen, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            }
+                            {
+                                Q4QsaTopkParams p{slen, pos_b, cur_max_groups, compress_ratio, group_budget};
+                                [enc setComputePipelineState:pso_qsa_topk_groups];
+                                [enc setBuffer:b_qsa_scores offset:0 atIndex:0];
+                                [enc setBuffer:b_qsa_sel offset:0 atIndex:1];
+                                [enc setBytes:&p length:sizeof(p) atIndex:2];
+                                [enc dispatchThreadgroups:MTLSizeMake(slen, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
+                        }
+                        if (HD == 256u && compress_ratio == 4u && Hq == Hkv * 8u) {
+                            if (slen <= 8u && (pos_b + slen) >= 128u) {
+                                uint32_t split_k = (slen == 1u) ? 16u : 8u;
+                                Q4SparseAttnSplitKParams p{slen, pos_b, Hq, Hkv, HD, compress_ratio, group_budget, use_sparse_b ? 1u : 0u, split_k};
+                                [enc setComputePipelineState:pso_sparse_attn_splitk];
+                                [enc setBuffer:b_attn_q offset:q_off atIndex:0];
+                                [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:1];
+                                [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:2];
+                                [enc setBuffer:b_qsa_sel offset:0 atIndex:3];
+                                [enc setBuffer:b_attn_part_o offset:0 atIndex:4];
+                                [enc setBuffer:b_attn_part_ml offset:0 atIndex:5];
+                                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                                [enc dispatchThreadgroups:MTLSizeMake(slen, Hkv, split_k)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                                [enc setComputePipelineState:pso_sparse_attn_splitk_reduce];
+                                [enc setBuffer:b_attn_part_o offset:0 atIndex:0];
+                                [enc setBuffer:b_attn_part_ml offset:0 atIndex:1];
+                                [enc setBuffer:b_attn_gate offset:q_off atIndex:2];
+                                [enc setBuffer:b_attn_out offset:q_off atIndex:3];
+                                [enc setBytes:&p length:sizeof(p) atIndex:4];
+                                [enc dispatchThreadgroups:MTLSizeMake(slen, Hq, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            } else if (!use_sparse_b && !disable_tiled_qsa && slen >= 32u && pso_flash_attn_dense_mpp != nil) {
+                                Q4SparseAttnParams p{slen, pos_b, Hq, Hkv, HD, compress_ratio, group_budget, 0u};
+                                [enc setComputePipelineState:pso_flash_attn_dense_mpp];
+                                [enc setBuffer:b_attn_q offset:q_off atIndex:0];
+                                [enc setBuffer:b_attn_gate offset:q_off atIndex:1];
+                                [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:2];
+                                [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:3];
+                                [enc setBuffer:b_attn_out offset:q_off atIndex:4];
+                                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                                [enc dispatchThreadgroups:MTLSizeMake((slen + 31u) / 32u, Hq, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            } else {
+                                Q4SparseAttnParams p{slen, pos_b, Hq, Hkv, HD, compress_ratio, group_budget, use_sparse_b ? 1u : 0u};
+                                [enc setComputePipelineState:pso_sparse_attn_prefill_gqa8];
+                                [enc setBuffer:b_attn_q offset:q_off atIndex:0];
+                                [enc setBuffer:b_attn_gate offset:q_off atIndex:1];
+                                [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:2];
+                                [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:3];
+                                [enc setBuffer:b_qsa_sel offset:0 atIndex:4];
+                                [enc setBuffer:b_attn_out offset:q_off atIndex:5];
+                                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                                [enc dispatchThreadgroups:MTLSizeMake(slen, Hkv, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
+                        } else {
+                            Q4SparseAttnParams p{slen, pos_b, Hq, Hkv, HD, compress_ratio, group_budget, use_sparse_b ? 1u : 0u};
+                            [enc setComputePipelineState:pso_sparse_attn];
+                            [enc setBuffer:b_attn_q offset:q_off atIndex:0];
+                            [enc setBuffer:b_attn_gate offset:q_off atIndex:1];
+                            [enc setBuffer:sb.k_cache[lw.full_idx] offset:0 atIndex:2];
+                            [enc setBuffer:sb.v_cache[lw.full_idx] offset:0 atIndex:3];
+                            [enc setBuffer:b_qsa_sel offset:0 atIndex:4];
+                            [enc setBuffer:b_attn_out offset:q_off atIndex:5];
+                            [enc setBytes:&p length:sizeof(p) atIndex:6];
+                            [enc dispatchThreadgroups:MTLSizeMake(slen, Hq, 1)
+                                threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+                        }
+                    }
+                    }
+                } else if (kv_nvme_active) {
+                    encode_full_attn_kv_nvme(cb, enc, cfg, lw, sl, cur_qproj,
+                                             cur_k, cur_k_off, cur_v, cur_v_off,
+                                             cur_idx, cur_idx_off, T, start_pos, save_verify_snaps);
+                } else {
                 {
                     Q4AttnQkPrepParams p{T, start_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
                     [enc setComputePipelineState:pso_attn_qk_prep];
@@ -1951,6 +2892,7 @@ struct Qwen4Model::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake(T, Hq, 1)
                         threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
                 }
+                }
                 prof_mark(kProfFullAttn);
 
                 encode_linear(enc, b_attn_out, 0, lw.attn_o_proj, b_sub_out, 0, nil, 0, T, D, q_dim, false);
@@ -2066,6 +3008,7 @@ struct Qwen4Model::Impl {
                 // Flush router outputs to host, stage missing experts via LRU pool + pread(), then run MoE.
                 [enc endEncoding];
                 commit_and_wait(cb);
+                check_cold_mtlio_status();
                 if (prof) {
                     auto now = std::chrono::steady_clock::now();
                     prof_attn_hc_gpu_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -2124,16 +3067,31 @@ struct Qwen4Model::Impl {
                         auto now = std::chrono::steady_clock::now();
                         prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
                     }
-                    if (!misses.empty()) {
-                        // Overlap Shared Expert GPU compute with Cold-MoE NVMe pread()
+                    uint64_t mtlio_wait_val = 0ull;
+                    if (!misses.empty() && cold_mtlio_active && misses.size() <= 32u) {
+                        auto tio0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        if (prof) prof_cold_misses += misses.size();
+                        mtlio_wait_val = submit_cold_misses_mtlio(lw, misses);
+                        if (prof) {
+                            prof_cold_pread_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
+                        }
                         id<MTLCommandBuffer> cb_sh = [queue commandBuffer];
                         id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
                         encode_shared_expert(enc_sh);
                         [enc_sh endEncoding];
                         [cb_sh commit];
                         shared_dispatched = true;
+                    } else {
+                        if (!misses.empty()) {
+                            id<MTLCommandBuffer> cb_sh = [queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc_sh = [cb_sh computeCommandEncoder];
+                            encode_shared_expert(enc_sh);
+                            [enc_sh endEncoding];
+                            [cb_sh commit];
+                            shared_dispatched = true;
+                        }
+                        load_misses(misses);
                     }
-                    load_misses(misses);
                     if (prof) t_stage = std::chrono::steady_clock::now();
                     for (size_t i = 0; i < unique_experts.size(); ++i) {
                         e_to_slot[static_cast<size_t>(unique_experts[i])] = wave_slots[i];
@@ -2144,6 +3102,9 @@ struct Qwen4Model::Impl {
                     }
 
                     cb = [queue commandBuffer];
+                    if (mtlio_wait_val != 0ull) {
+                        [cb encodeWaitForEvent:cold_mtlio_event value:mtlio_wait_val];
+                    }
                     enc = [cb computeCommandEncoder];
                     Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
                     [enc setComputePipelineState:pso_moe_gu];
@@ -2182,7 +3143,17 @@ struct Qwen4Model::Impl {
                             auto now = std::chrono::steady_clock::now();
                             prof_cold_lru_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
                         }
-                        load_misses(misses);
+                        uint64_t wave_io_val = 0ull;
+                        if (!misses.empty() && cold_mtlio_active && misses.size() <= 32u) {
+                            auto tio0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                            if (prof) prof_cold_misses += misses.size();
+                            wave_io_val = submit_cold_misses_mtlio(lw, misses);
+                            if (prof) {
+                                prof_cold_pread_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tio0).count();
+                            }
+                        } else {
+                            load_misses(misses);
+                        }
                         if (prof) t_stage = std::chrono::steady_clock::now();
                         std::fill(e_to_slot.begin(), e_to_slot.end(), -1);
                         for (size_t i = 0; i < w_cnt; ++i) {
@@ -2194,6 +3165,9 @@ struct Qwen4Model::Impl {
                         }
 
                         cb = [queue commandBuffer];
+                        if (wave_io_val != 0ull) {
+                            [cb encodeWaitForEvent:cold_mtlio_event value:wave_io_val];
+                        }
                         enc = [cb computeCommandEncoder];
                         Q4MoeNvfp4Params p{D, inter, K, static_cast<uint32_t>(cold_pool_slots)};
                         [enc setComputePipelineState:pso_moe_gu];
@@ -2237,6 +3211,7 @@ struct Qwen4Model::Impl {
                         if (!last_wave) {
                             [enc endEncoding];
                             commit_and_wait(cb);
+                            check_cold_mtlio_status();
                             if (prof) {
                                 auto now = std::chrono::steady_clock::now();
                                 prof_moe_shared_gpu_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
@@ -2245,7 +3220,7 @@ struct Qwen4Model::Impl {
                         }
                     }
                 }
-            } else if (T >= 16u && E <= 256u && (D % 512u) == 0u && (inter % 512u) == 0u &&
+            } else if ((T > 64u || (T >= 16u && moe_is_q)) && E <= 256u && (D % 512u) == 0u && (inter % 512u) == 0u &&
                        (!moe_is_q || (D % 1024u) == 0u) && b_moe_down_tmp != nil) {
                 Q4MoeGroupSortParams sp{T, K, E};
                 [enc setComputePipelineState:pso_moe_group_sort];
@@ -2318,7 +3293,7 @@ struct Qwen4Model::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((T * D + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 prof_mark(kProfMoE);
-            } else if (T >= 2u && T < 16u && !moe_is_q && E <= 256u && b_moe_down_tmp != nil &&
+            } else if (T >= 2u && T <= 64u && !moe_is_q && E <= 256u && b_moe_down_tmp != nil &&
                        b_moe_active_experts != nil && pso_moe_group_sort_active != nil &&
                        pso_moe_nvfp4_gate_up_dedup != nil && pso_moe_nvfp4_down_dedup != nil) {
                 uint32_t gu_y = (inter + 3u) / 4u;
@@ -2491,6 +3466,7 @@ struct Qwen4Model::Impl {
             if (prof && lw.moe_cold) {
                 [enc endEncoding];
                 commit_and_wait(cb);
+                check_cold_mtlio_status();
                 auto now = std::chrono::steady_clock::now();
                 prof_moe_shared_gpu_ms += std::chrono::duration<double, std::milli>(now - t_stage).count();
                 t_stage = now;
@@ -2668,6 +3644,7 @@ struct Qwen4Model::Impl {
             if (c > 0u) {
                 [enc endEncoding];
                 commit_and_wait(cb);
+                check_cold_mtlio_status();
                 cb = [queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
@@ -2855,6 +3832,11 @@ struct Qwen4Model::Impl {
                     encode_linear(enc, b_mixed, 0, lw.attn_k_proj, b_attn_k, 0, nil, 0, m, kv_dim, D, false);
                     encode_linear(enc, b_mixed, 0, lw.attn_v_proj, b_attn_v, 0, nil, 0, m, kv_dim, D, false);
                     encode_linear(enc, b_mixed, 0, lw.idx_qk_proj, b_idx_qk, 0, nil, 0, m, idx_qk_dim, D, false);
+                    if (kv_nvme_active) {
+                        encode_full_attn_kv_nvme(cb, enc, cfg, lw, sl, b_attn_qproj,
+                                                 b_attn_k, 0, b_attn_v, 0,
+                                                 b_idx_qk, 0, m, cur_pos, false);
+                    } else {
                     {
                         Q4AttnQkPrepParams p{m, cur_pos, Hq, Hkv, HD, (uint32_t)cfg.rotary_dim, cfg.rope_theta, cfg.rms_norm_eps};
                         [enc setComputePipelineState:pso_attn_qk_prep];
@@ -2963,6 +3945,7 @@ struct Qwen4Model::Impl {
                         [enc setBytes:&p length:sizeof(p) atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(m, Hq, 1)
                             threadsPerThreadgroup:MTLSizeMake(HD, 1, 1)];
+                    }
                     }
                     encode_linear(enc, b_attn_out, 0, lw.attn_o_proj, b_sub_out, 0, nil, 0, m, D, q_dim, false);
                 }
@@ -3264,6 +4247,7 @@ struct Qwen4Model::Impl {
             throw std::runtime_error(std::string("Metal command buffer failed: ") +
                                      (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
         }
+        check_cold_mtlio_status();
     }
 };
 
@@ -3339,6 +4323,14 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (ne[0] != '\0') {
                 nvme_embed_env_set = true;
                 nvme_embed_env_val = (std::atoi(ne) != 0);
+            }
+        }
+        bool kv_nvme_env_set = false;
+        bool kv_nvme_env_val = false;
+        if (const char* nk = std::getenv("WARPGRID_Q4_KV_NVME")) {
+            if (nk[0] != '\0') {
+                kv_nvme_env_set = true;
+                kv_nvme_env_val = (std::atoi(nk) != 0);
             }
         }
 
@@ -3457,6 +4449,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         pin.nvme_ple_env_val = nvme_ple_env_val;
         pin.nvme_embed_env_set = nvme_embed_env_set;
         pin.nvme_embed_env_val = nvme_embed_env_val;
+        pin.kv_nvme_env_set = kv_nvme_env_set;
+        pin.kv_nvme_env_val = kv_nvme_env_val;
         pin.hybrid_flag = cli_hybrid;
         pin.no_hybrid_flag = cli_no_hybrid;
         pin.vram_budget_gb = cli_vram_budget;
@@ -3475,12 +4469,61 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         impl_->gpu_low_mem = mem_plan.gpu_low_mem;
         impl_->fp8_dense_active = mem_plan.fp8_dense;
+        bool opt_dense_nvfp4 = dense_nvfp4;
+        if (const char* ev = std::getenv("WARPGRID_Q4_NVFP4_DENSE"); ev && ev[0] != '\0') {
+            opt_dense_nvfp4 = (std::atoi(ev) != 0);
+        }
+        bool opt_head_nvfp4 = head_nvfp4 || opt_dense_nvfp4;
+        if (const char* ev = std::getenv("WARPGRID_Q4_NVFP4_HEAD"); ev && ev[0] != '\0') {
+            opt_head_nvfp4 = (std::atoi(ev) != 0);
+        }
+        impl_->dense_nvfp4_active = opt_dense_nvfp4 && (impl_->pso_quant_nvfp4 != nil);
+        impl_->head_nvfp4_active = opt_head_nvfp4 && (impl_->pso_quant_nvfp4 != nil);
         impl_->nvme_embed_active = mem_plan.nvme_embed && can_offload_embed;
         impl_->nvme_ple_active = mem_plan.nvme_ple;
+        impl_->kv_nvme_active = mem_plan.kv_nvme &&
+                                (cfg.head_dim == 256) && (cfg.indexer_compress_ratio == 4) &&
+                                (cfg.num_attention_heads == cfg.num_key_value_heads * 8) &&
+                                (impl_->pso_attn_qk_prep_staged != nil) &&
+                                (impl_->pso_sparse_attn_gathered_gqa8 != nil);
         impl_->cold_moe_active = mem_plan.enable_cold_moe;
         impl_->cold_pool_slots = mem_plan.cold_pool_slots;
         if (impl_->cold_moe_active) {
             impl_->cold_io_queue = dispatch_queue_create("warpgrid.qwen4.cold_io", DISPATCH_QUEUE_SERIAL);
+            bool disable_mtlio = false;
+            if (const char* env_nm = std::getenv("WARPGRID_Q4_NO_MTLIO")) {
+                disable_mtlio = (std::atoi(env_nm) != 0);
+            }
+            if (!disable_mtlio) {
+                if (@available(macOS 14.0, *)) {
+                    NSError* io_err = nil;
+                    MTLIOCommandQueueDescriptor* desc = [MTLIOCommandQueueDescriptor new];
+                    desc.type = MTLIOCommandQueueTypeConcurrent;
+                    desc.priority = MTLIOPriorityHigh;
+                    id<MTLIOCommandQueue> ioq = [impl_->dev newIOCommandQueueWithDescriptor:desc error:&io_err];
+                    id<MTLSharedEvent> ioev = [impl_->dev newSharedEvent];
+                    if (ioq != nil && ioev != nil && st.num_shards() > 0) {
+                        std::vector<id<MTLIOFileHandle>> handles(st.num_shards(), nil);
+                        bool all_ok = true;
+                        for (size_t si = 0; si < st.num_shards(); ++si) {
+                            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:st.shard_path(si).c_str()]];
+                            handles[si] = [impl_->dev newIOFileHandleWithURL:url error:&io_err];
+                            if (handles[si] == nil) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
+                            impl_->cold_mtlio_queue = ioq;
+                            impl_->cold_mtlio_event = ioev;
+                            impl_->cold_mtlio_handles = std::move(handles);
+                            impl_->cold_mtlio_active = true;
+                            fprintf(stderr, "[warpgrid-qwen4-metal] Cold-MoE MTLIOCommandQueue enabled (%zu shards)\n",
+                                    impl_->cold_mtlio_handles.size());
+                        }
+                    }
+                }
+            }
             if (const char* env_nc = std::getenv("WARPGRID_Q4_COLD_MOE_NOCACHE")) {
                 impl_->cold_moe_nocache = (std::atoi(env_nc) != 0);
             }
@@ -3539,9 +4582,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         // Reusable 64 MiB BF16 staging buffer for streaming GPU BF16->FP8 rowwise quantization
         const size_t kStageBytes = 64u * 1024u * 1024u;
-        id<MTLBuffer> fp8_stage_bf16 = impl_->fp8_dense_active ? impl_->alloc_buf(kStageBytes) : nil;
+        const bool need_quant_stage = impl_->fp8_dense_active || impl_->head_nvfp4_active || impl_->dense_nvfp4_active;
+        id<MTLBuffer> fp8_stage_bf16 = need_quant_stage ? impl_->alloc_buf(kStageBytes) : nil;
 
-        auto load_linear = [&](const std::string& name, bool allow_fp8 = true) -> MetalQ4Linear {
+        auto load_linear = [&](const std::string& name, bool allow_fp8 = true, bool force_nvfp4 = false) -> MetalQ4Linear {
             MetalQ4Linear lin;
             const auto& info = st.info(name);
             if (info.dtype == "U8" && st.has(name + "_scale") && st.has(name + "_scale_2")) {
@@ -3549,6 +4593,47 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lin.w = load_buf(name);
                 lin.w_sc = load_buf(name + "_scale");
                 st.read_into(name + "_scale_2", &lin.w_gs, sizeof(float));
+                return lin;
+            }
+            const bool want_nvfp4 = (force_nvfp4 || (allow_fp8 && impl_->dense_nvfp4_active)) &&
+                                    info.dtype == "BF16" && info.shape.size() == 2 &&
+                                    (info.shape[1] & 15) == 0 && impl_->pso_quant_nvfp4 != nil;
+            if (want_nvfp4) {
+                uint32_t N = static_cast<uint32_t>(info.shape[0]);
+                uint32_t K = static_cast<uint32_t>(info.shape[1]);
+                const float gscale = 1.0f / 64.0f;
+                lin.w = impl_->alloc_buf(static_cast<size_t>(N) * static_cast<size_t>(K >> 1u));
+                lin.w_sc = impl_->alloc_buf(static_cast<size_t>(N) * static_cast<size_t>(K >> 4u));
+                lin.w_gs = gscale;
+                lin.is_nvfp4 = true;
+
+                const size_t row_bf16_bytes = static_cast<size_t>(K) * sizeof(uint16_t);
+                const uint32_t max_chunk_rows = std::max<uint32_t>(1u, static_cast<uint32_t>(kStageBytes / row_bf16_bytes));
+                const uint32_t num_groups = K >> 4u;
+                uint32_t row0 = 0u;
+                while (row0 < N) {
+                    uint32_t rows = std::min<uint32_t>(max_chunk_rows, N - row0);
+                    size_t src_off = static_cast<size_t>(row0) * row_bf16_bytes;
+                    size_t chunk_bytes = static_cast<size_t>(rows) * row_bf16_bytes;
+                    if (impl_->gpu_low_mem) {
+                        st.pread_nocache_slice(name, src_off, fp8_stage_bf16.contents, chunk_bytes);
+                    } else {
+                        st.read_slice(name, src_off, fp8_stage_bf16.contents, chunk_bytes);
+                    }
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    Q4QuantNvfp4Params qp{rows, K, gscale};
+                    [enc setComputePipelineState:impl_->pso_quant_nvfp4];
+                    [enc setBuffer:fp8_stage_bf16 offset:0 atIndex:0];
+                    [enc setBuffer:lin.w offset:static_cast<size_t>(row0) * static_cast<size_t>(K >> 1u) atIndex:1];
+                    [enc setBuffer:lin.w_sc offset:static_cast<size_t>(row0) * static_cast<size_t>(num_groups) atIndex:2];
+                    [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((num_groups + 255u) / 256u, rows, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    impl_->commit_and_wait(cb);
+                    row0 += rows;
+                }
                 return lin;
             }
             if (!allow_fp8 || !impl_->fp8_dense_active || info.dtype != "BF16" || info.shape.size() != 2 || (info.shape[1] & 3) != 0) {
@@ -3610,7 +4695,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         if (cfg.tie_word_embeddings) {
             impl_->lm_head_w = impl_->embed_w;
         } else {
-            impl_->lm_head_w = load_linear("lm_head.weight");
+            impl_->lm_head_w = load_linear("lm_head.weight", true, impl_->head_nvfp4_active);
         }
         impl_->final_hc = load_hc("model.language_model.hyper_connection_mixer", false);
 
@@ -3717,17 +4802,23 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 MetalQ4Linear stacked;
                 if (parts.size() == 0) return stacked;
                 const MetalQ4Linear* first = *parts.begin();
-                if (first->is_nvfp4) return stacked; // only stack BF16 or FP8
+                bool is_nvfp4 = first->is_nvfp4;
                 bool is_fp8 = first->is_fp8;
+                float gs = first->w_gs;
+                bool has_sc = is_fp8 || is_nvfp4;
                 size_t total_w = 0, total_sc = 0;
                 for (auto* p : parts) {
-                    if (p->is_nvfp4 || p->is_fp8 != is_fp8 || p->w == nil) return stacked;
+                    if (p->is_nvfp4 != is_nvfp4 || p->is_fp8 != is_fp8 || p->w == nil) return stacked;
+                    if (is_nvfp4 && p->w_gs != gs) return stacked;
+                    if (has_sc && p->w_sc == nil) return stacked;
                     total_w += p->w.length;
-                    if (is_fp8) total_sc += p->w_sc.length;
+                    if (has_sc) total_sc += p->w_sc.length;
                 }
+                stacked.is_nvfp4 = is_nvfp4;
                 stacked.is_fp8 = is_fp8;
+                stacked.w_gs = gs;
                 stacked.w = impl_->alloc_buf(total_w);
-                if (is_fp8) stacked.w_sc = impl_->alloc_buf(total_sc);
+                if (has_sc) stacked.w_sc = impl_->alloc_buf(total_sc);
                 size_t w_off = 0, sc_off = 0;
                 for (auto* p : parts) {
                     memcpy((uint8_t*)stacked.w.contents + w_off, p->w.contents, p->w.length);
@@ -3735,7 +4826,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                     p->w = stacked.w;
                     p->w_off = w_off;
                     w_off += w_len;
-                    if (is_fp8) {
+                    if (has_sc) {
                         memcpy((uint8_t*)stacked.w_sc.contents + sc_off, p->w_sc.contents, p->w_sc.length);
                         size_t sc_len = p->w_sc.length;
                         p->w_sc = stacked.w_sc;
@@ -3891,12 +4982,33 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
             sl.k_cache.resize(n_full);
             sl.v_cache.resize(n_full);
+            sl.kv_nvme_fd_k.assign(n_full, -1);
+            sl.kv_nvme_fd_v.assign(n_full, -1);
             sl.idx_k_tail.resize(n_full);
             sl.idx_comp_k.resize(n_full);
             for (int i = 0; i < n_full; ++i) {
-                size_t kv_bytes = sizeof(uint16_t) * (size_t)max_seq_len * cfg.num_key_value_heads * cfg.head_dim;
-                sl.k_cache[i] = impl_->alloc_buf(kv_bytes);
-                sl.v_cache[i] = impl_->alloc_buf(kv_bytes);
+                if (impl_->kv_nvme_active) {
+                    auto make_kv_tmp = [&]() -> int {
+                        std::string dir = !ssd_cache_dir.empty() ? ssd_cache_dir : "/tmp";
+                        size_t comma = dir.find(',');
+                        if (comma != std::string::npos) dir = dir.substr(0, comma);
+                        std::error_code ec;
+                        std::filesystem::create_directories(dir, ec);
+                        std::string tmpl = dir + "/wg_q4_kv_XXXXXX";
+                        std::vector<char> buf(tmpl.begin(), tmpl.end());
+                        buf.push_back('\0');
+                        int fd = ::mkstemp(buf.data());
+                        if (fd < 0) throw std::runtime_error("Failed to create Qwen4 KV NVMe backing file in " + dir);
+                        ::unlink(buf.data());
+                        return fd;
+                    };
+                    sl.kv_nvme_fd_k[i] = make_kv_tmp();
+                    sl.kv_nvme_fd_v[i] = make_kv_tmp();
+                } else {
+                    size_t kv_bytes = sizeof(uint16_t) * (size_t)max_seq_len * cfg.num_key_value_heads * cfg.head_dim;
+                    sl.k_cache[i] = impl_->alloc_buf(kv_bytes);
+                    sl.v_cache[i] = impl_->alloc_buf(kv_bytes);
+                }
                 sl.idx_k_tail[i] = impl_->alloc_buf(sizeof(uint16_t) * cfg.indexer_compress_ratio * cfg.indexer_head_dim);
                 sl.idx_comp_k[i] = impl_->alloc_buf(sizeof(uint16_t) * (size_t)impl_->max_groups * cfg.indexer_head_dim);
             }
@@ -3921,7 +5033,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 req_snaps = std::max(0, std::atoi(env_sn));
                 env_sn_set = true;
             }
-            if (req_snaps > 0 && n_full > 0) {
+            if (req_snaps > 0 && n_full > 0 && !impl_->kv_nvme_active) {
                 size_t conv_bytes = sizeof(uint16_t) * (size_t)(cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
                 size_t ssm_bytes = sizeof(float) * (size_t)cfg.linear_num_value_heads *
                                    cfg.linear_key_head_dim * cfg.linear_value_head_dim;
@@ -4064,6 +5176,17 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         impl_->b_idx_q         = impl_->alloc_buf(sizeof(uint16_t) * T * idx_q_dim);
         impl_->b_qsa_scores    = impl_->alloc_buf(sizeof(float) * T * impl_->max_groups);
         impl_->b_qsa_sel       = impl_->alloc_buf(sizeof(int32_t) * T * grp_budget);
+        if (impl_->kv_nvme_active) {
+            impl_->b_kv_stage_k    = impl_->alloc_buf(sizeof(uint16_t) * T * (size_t)kv_dim);
+            impl_->b_kv_stage_v    = impl_->alloc_buf(sizeof(uint16_t) * T * (size_t)kv_dim);
+            impl_->b_qsa_sel_local = impl_->alloc_buf(sizeof(int32_t) * T * (size_t)grp_budget);
+            impl_->b_qsa_tail_loc  = impl_->alloc_buf(sizeof(uint32_t) * T);
+            uint32_t init_g = std::max<uint32_t>(1024u, (uint32_t)((cfg.indexer_budget + (int)T) / cfg.indexer_compress_ratio + 4));
+            impl_->ensure_kv_gather_bufs(init_g, (uint32_t)cfg.indexer_compress_ratio, (uint32_t)kv_dim);
+            fprintf(stderr, "[warpgrid-qwen4-metal] QSA Sparse KV NVMe offload enabled (max_seq=%d, idx_comp_k=%.2f GiB)\n",
+                    max_seq_len,
+                    (double)((size_t)max_slots * (size_t)n_full * (size_t)impl_->max_groups * (size_t)cfg.indexer_head_dim * 2u) / kGiB);
+        }
         impl_->b_attn_part_o   = impl_->alloc_buf(sizeof(float) * 8u * (size_t)cfg.num_attention_heads * 16u * (size_t)cfg.head_dim);
         impl_->b_attn_part_ml  = impl_->alloc_buf(sizeof(float) * 8u * (size_t)cfg.num_attention_heads * 16u * 2u);
 
@@ -4202,7 +5325,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (const char* env_hot = std::getenv("WARPGRID_DFLASH2_HOT_VOCAB"); env_hot && env_hot[0] != '\0') {
                 hot_vocab = std::atoi(env_hot);
             }
-            if (hot_vocab > 0 && hot_vocab < cfg.vocab_size && !impl_->lm_head_w.is_nvfp4) {
+            if (hot_vocab > 0 && hot_vocab < cfg.vocab_size) {
                 int spec_start = std::min(cfg.vocab_size, 248044);
                 int n_spec = cfg.vocab_size - spec_start;
                 int n_base = std::max(0, hot_vocab - n_spec);
@@ -4212,12 +5335,25 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 for (int i = spec_start; i < cfg.vocab_size; ++i) impl_->df2_hot_map.push_back(i);
                 impl_->df2_hot_vocab_size = (int)impl_->df2_hot_map.size();
 
+                impl_->df2_hot_lm_head.is_nvfp4 = impl_->lm_head_w.is_nvfp4;
                 impl_->df2_hot_lm_head.is_fp8 = impl_->lm_head_w.is_fp8;
-                size_t row_bytes = impl_->lm_head_w.is_fp8 ? (size_t)D : ((size_t)D * sizeof(uint16_t));
+                impl_->df2_hot_lm_head.w_gs = impl_->lm_head_w.w_gs;
+                size_t row_bytes = impl_->lm_head_w.is_nvfp4 ? ((size_t)D >> 1u)
+                                 : (impl_->lm_head_w.is_fp8 ? (size_t)D : ((size_t)D * sizeof(uint16_t)));
                 impl_->df2_hot_lm_head.w = impl_->alloc_buf((size_t)impl_->df2_hot_vocab_size * row_bytes);
                 const uint8_t* src_w = (const uint8_t*)impl_->lm_head_w.w.contents;
                 uint8_t* dst_w = (uint8_t*)impl_->df2_hot_lm_head.w.contents;
-                if (impl_->lm_head_w.is_fp8) {
+                if (impl_->lm_head_w.is_nvfp4) {
+                    size_t sc_row_bytes = (size_t)D >> 4u;
+                    impl_->df2_hot_lm_head.w_sc = impl_->alloc_buf((size_t)impl_->df2_hot_vocab_size * sc_row_bytes);
+                    const uint8_t* src_sc = (const uint8_t*)impl_->lm_head_w.w_sc.contents;
+                    uint8_t* dst_sc = (uint8_t*)impl_->df2_hot_lm_head.w_sc.contents;
+                    for (int i = 0; i < impl_->df2_hot_vocab_size; ++i) {
+                        int tid_v = impl_->df2_hot_map[i];
+                        memcpy(dst_w + (size_t)i * row_bytes, src_w + (size_t)tid_v * row_bytes, row_bytes);
+                        memcpy(dst_sc + (size_t)i * sc_row_bytes, src_sc + (size_t)tid_v * sc_row_bytes, sc_row_bytes);
+                    }
+                } else if (impl_->lm_head_w.is_fp8) {
                     impl_->df2_hot_lm_head.w_sc = impl_->alloc_buf((size_t)impl_->df2_hot_vocab_size * sizeof(float));
                     const float* src_sc = (const float*)impl_->lm_head_w.w_sc.contents;
                     float* dst_sc = (float*)impl_->df2_hot_lm_head.w_sc.contents;
@@ -4337,6 +5473,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             mix(static_cast<uint64_t>(prefill_topk));
             mix(static_cast<uint64_t>(prefill_exact_tail));
             mix(static_cast<uint64_t>(impl_->fp8_dense_active ? 1 : 0));
+            mix(static_cast<uint64_t>(impl_->head_nvfp4_active ? 1 : 0));
+            mix(static_cast<uint64_t>(impl_->dense_nvfp4_active ? 1 : 0));
             mix(static_cast<uint64_t>(checkpoint_moe_q3 ? 3 : (checkpoint_moe_q2 ? 2 : 4)));
             mix_file(model_dir + "/config.json");
             mix_file(model_dir + "/tokenizer.json");
@@ -4384,7 +5522,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
         impl_->vram_total_mib = pin.phys_ram_gib * 1024.0;
         impl_->weight_format_label = std::string(checkpoint_moe_q3 ? "Q3_G32" : (checkpoint_moe_q2 ? "Q2_G32" : "NVFP4")) +
-                                     (impl_->fp8_dense_active ? "+FP8" : "+BF16");
+                                     (impl_->dense_nvfp4_active ? "+NVFP4" :
+                                     (impl_->fp8_dense_active ? (impl_->head_nvfp4_active ? "+FP8/H4" : "+FP8")
+                                                              : (impl_->head_nvfp4_active ? "+BF16/H4" : "+BF16")));
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         impl_->load_time_s = load_s;
         fprintf(stderr, "[warpgrid-qwen4-metal] Loaded in %.2f s\n", load_s);
@@ -4396,13 +5536,15 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
     const int n_full = cfg.num_full_layers();
     const double kv_bpt = 2.0 * n_full * cfg.num_key_value_heads * cfg.head_dim * 2.0;
     const double full_40_bpt = 2.0 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * 2.0;
-    p.kv_format = "BF16+QSA";
-    p.kv_bytes_per_token = kv_bpt;
-    p.kv_compression_ratio = (kv_bpt > 0.0 && full_40_bpt > 0.0) ? (full_40_bpt / kv_bpt) : 1.0;
+    p.kv_format = impl_->kv_nvme_active ? "BF16+QSA-NVMe" : "BF16+QSA";
+    p.kv_bytes_per_token = impl_->kv_nvme_active
+        ? ((double)n_full * (double)cfg.indexer_head_dim * 2.0 / (double)std::max(1, cfg.indexer_compress_ratio))
+        : kv_bpt;
+    p.kv_compression_ratio = (p.kv_bytes_per_token > 0.0 && full_40_bpt > 0.0) ? (full_40_bpt / p.kv_bytes_per_token) : 1.0;
     double pool_mib = !impl_->kv_pool_k.empty()
                           ? ((double)num_kv_blocks * (double)kKvBlockSize * kv_bpt / kMiB)
                           : 0.0;
-    p.kv_total_mib = kv_bpt * (double)max_slots * (double)max_seq_len / kMiB + pool_mib;
+    p.kv_total_mib = p.kv_bytes_per_token * (double)max_slots * (double)max_seq_len / kMiB + pool_mib;
     p.weight_format = impl_->weight_format_label;
     p.model_load_s = impl_->load_time_s;
     if (impl_->dev) {
@@ -4806,11 +5948,12 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
     @autoreleasepool {
         impl_->profile_enabled = profile_stages;
         impl_->slots[slot_id].df2_precommitted_len = 0;
-        const bool use_df = impl_->cold_depth_first_ready(cfg) && T >= 64;
+        const int df_min_T = impl_->kv_nvme_active ? 512 : 64;
+        const bool use_df = impl_->cold_depth_first_ready(cfg) && T >= df_min_T;
+        int off = 0;
         if (use_df) {
             const int mega_cap = std::min(max_seq_len, 4096);
-            int off = 0;
-            while (off < T) {
+            while (T - off >= df_min_T) {
                 int mega_n = std::min(mega_cap, T - off);
                 bool is_last = (off + mega_n == T);
                 int rem_after = (T - (off + mega_n)) + saved_tail_rem;
@@ -4821,9 +5964,8 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
                                                 slot_id, is_last, false, eff_prune_k, prune_lim);
                 off += mega_n;
             }
-        } else {
-            int off = 0;
-            while (off < T) {
+        }
+        while (off < T) {
                 int n = std::min(max_batch_tokens, T - off);
                 bool is_last = (off + n == T);
                 int rem_after = (T - (off + n)) + saved_tail_rem;
@@ -4878,7 +6020,6 @@ int32_t Qwen4Model::forward_and_greedy(const int32_t* h_tokens, int T, int start
                 }
                 off += n;
             }
-        }
         if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
             impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], start_pos + T);
         }
@@ -4900,11 +6041,12 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
     @autoreleasepool {
         impl_->profile_enabled = profile_stages;
         impl_->slots[slot_id].df2_precommitted_len = 0;
-        const bool use_df = impl_->cold_depth_first_ready(cfg) && T >= 64;
+        const int df_min_T = impl_->kv_nvme_active ? 512 : 64;
+        const bool use_df = impl_->cold_depth_first_ready(cfg) && T >= df_min_T;
+        int off = 0;
         if (use_df) {
             const int mega_cap = std::min(max_seq_len, 4096);
-            int off = 0;
-            while (off < T) {
+            while (T - off >= df_min_T) {
                 int mega_n = std::min(mega_cap, T - off);
                 bool is_last = (off + mega_n == T);
                 int rem_after = (T - (off + mega_n)) + saved_tail_rem;
@@ -4915,9 +6057,8 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
                                                 slot_id, is_last, true, eff_prune_k, prune_lim);
                 off += mega_n;
             }
-        } else {
-            int off = 0;
-            while (off < T) {
+        }
+        while (off < T) {
                 int n = std::min(max_batch_tokens, T - off);
                 bool is_last = (off + n == T);
                 int rem_after = (T - (off + n)) + saved_tail_rem;
@@ -4958,7 +6099,6 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
                 }
                 off += n;
             }
-        }
         if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
             impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], start_pos + T);
         }
@@ -4970,12 +6110,101 @@ void Qwen4Model::forward_logits(const int32_t* h_tokens, int T, int start_pos, s
 void Qwen4Model::forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots,
                                              const int32_t* h_positions, int B, int32_t* h_out_tokens) {
     @autoreleasepool {
+        if (B <= 0) return;
         impl_->profile_enabled = profile_stages;
+        bool has_dup_slot = false;
+        for (int i = 0; i < B; ++i) {
+            int slot_id = h_slots[i];
+            int pos = h_positions[i];
+            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_decode_greedy: invalid slot_id");
+            if (pos < 0 || pos + 1 > max_seq_len) throw std::runtime_error("forward_batch_decode_greedy: sequence exceeds max_seq_len");
+            for (int j = i + 1; j < B && !has_dup_slot; ++j) {
+                if (h_slots[j] == slot_id) has_dup_slot = true;
+            }
+        }
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
+                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
+                                impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil);
+        if (can_batch) {
+            const int max_b = std::max(1, std::min(64, max_batch_tokens));
+            int off = 0;
+            while (off < B) {
+                const int chunk = std::min(max_b, B - off);
+                if (chunk == 1) {
+                    int slot_id = h_slots[off];
+                    int pos = h_positions[off];
+                    impl_->slots[slot_id].df2_precommitted_len = 0;
+                    memcpy(impl_->b_tokens.contents, &h_tokens[off], sizeof(int32_t));
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl_->encode_forward_hidden(cb, enc, cfg, 1u, (uint32_t)pos, slot_id, false, (uint32_t)off);
+                    impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                         impl_->b_logits, 0, nil, 0,
+                                         1u, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, false);
+                    Q4ArgmaxParams ap{(uint32_t)cfg.vocab_size, 256u};
+                    [enc setComputePipelineState:impl_->pso_argmax_stage1];
+                    [enc setBuffer:impl_->b_logits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->b_argmax_vals offset:0 atIndex:1];
+                    [enc setBuffer:impl_->b_argmax_idxs offset:0 atIndex:2];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setComputePipelineState:impl_->pso_argmax_stage2];
+                    [enc setBuffer:impl_->b_argmax_vals offset:0 atIndex:0];
+                    [enc setBuffer:impl_->b_argmax_idxs offset:0 atIndex:1];
+                    [enc setBuffer:impl_->b_argmax offset:0 atIndex:2];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    impl_->commit_and_wait(cb);
+                    h_out_tokens[off] = ((const int32_t*)impl_->b_argmax.contents)[0];
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], pos + 1);
+                    }
+                    off += 1;
+                    continue;
+                }
+                for (int b = 0; b < chunk; ++b) {
+                    impl_->slots[h_slots[off + b]].df2_precommitted_len = 0;
+                }
+                impl_->ensure_batch_decode_bufs((uint32_t)chunk, (uint32_t)cfg.vocab_size, false);
+                memcpy(impl_->b_tokens.contents, h_tokens + off, sizeof(int32_t) * (size_t)chunk);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)chunk, 0u, h_slots[off],
+                                             false, (uint32_t)off, 0u, 0u, h_slots + off, h_positions + off);
+                impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                     impl_->b_batch_logits, 0, nil, 0,
+                                     (uint32_t)chunk, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, false);
+                Q4ArgmaxBatchSplitParams ap{(uint32_t)chunk, (uint32_t)cfg.vocab_size, 64u};
+                [enc setComputePipelineState:impl_->pso_argmax_batch_stage1];
+                [enc setBuffer:impl_->b_batch_logits offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_batch_argmax_vals offset:0 atIndex:1];
+                [enc setBuffer:impl_->b_batch_argmax_idxs offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(64u, (uint32_t)chunk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:impl_->pso_argmax_batch_stage2];
+                [enc setBuffer:impl_->b_batch_argmax_vals offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_batch_argmax_idxs offset:0 atIndex:1];
+                [enc setBuffer:impl_->b_batch_argmax offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)chunk, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding];
+                impl_->commit_and_wait(cb);
+                memcpy(h_out_tokens + off, impl_->b_batch_argmax.contents, sizeof(int32_t) * (size_t)chunk);
+                for (int b = 0; b < chunk; ++b) {
+                    int slot_id = h_slots[off + b];
+                    int pos = h_positions[off + b];
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], pos + 1);
+                    }
+                }
+                off += chunk;
+            }
+            return;
+        }
         for (int b = 0; b < B; ++b) {
             int slot_id = h_slots[b];
             int pos = h_positions[b];
-            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_decode_greedy: invalid slot_id");
-            if (pos < 0 || pos + 1 > max_seq_len) throw std::runtime_error("forward_batch_decode_greedy: sequence exceeds max_seq_len");
             impl_->slots[slot_id].df2_precommitted_len = 0;
             memcpy(impl_->b_tokens.contents, &h_tokens[b], sizeof(int32_t));
             impl_->stage_embed_nvme(cfg, &h_tokens[b], 1u);
@@ -5011,14 +6240,78 @@ void Qwen4Model::forward_batch_decode_greedy(const int32_t* h_tokens, const int3
 
 void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots,
                                              const int32_t* h_positions, int B, std::vector<float>& h_logits_flat) {
-    h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
+    h_logits_flat.resize((size_t)std::max(0, B) * (size_t)cfg.vocab_size);
     @autoreleasepool {
+        if (B <= 0) return;
         impl_->profile_enabled = profile_stages;
+        bool has_dup_slot = false;
+        for (int i = 0; i < B; ++i) {
+            int slot_id = h_slots[i];
+            int pos = h_positions[i];
+            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_decode_logits: invalid slot_id");
+            if (pos < 0 || pos + 1 > max_seq_len) throw std::runtime_error("forward_batch_decode_logits: sequence exceeds max_seq_len");
+            for (int j = i + 1; j < B && !has_dup_slot; ++j) {
+                if (h_slots[j] == slot_id) has_dup_slot = true;
+            }
+        }
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
+                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active);
+        if (can_batch) {
+            const int max_b = std::max(1, std::min(64, max_batch_tokens));
+            int off = 0;
+            while (off < B) {
+                const int chunk = std::min(max_b, B - off);
+                if (chunk == 1) {
+                    int slot_id = h_slots[off];
+                    int pos = h_positions[off];
+                    impl_->slots[slot_id].df2_precommitted_len = 0;
+                    memcpy(impl_->b_tokens.contents, &h_tokens[off], sizeof(int32_t));
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl_->encode_forward_hidden(cb, enc, cfg, 1u, (uint32_t)pos, slot_id, false, (uint32_t)off);
+                    impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                         nil, 0, impl_->b_logits_f32, 0,
+                                         1u, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, true);
+                    [enc endEncoding];
+                    impl_->commit_and_wait(cb);
+                    memcpy(h_logits_flat.data() + (size_t)off * (size_t)cfg.vocab_size,
+                           impl_->b_logits_f32.contents, sizeof(float) * (size_t)cfg.vocab_size);
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], pos + 1);
+                    }
+                    off += 1;
+                    continue;
+                }
+                for (int b = 0; b < chunk; ++b) {
+                    impl_->slots[h_slots[off + b]].df2_precommitted_len = 0;
+                }
+                impl_->ensure_batch_decode_bufs((uint32_t)chunk, (uint32_t)cfg.vocab_size, true);
+                memcpy(impl_->b_tokens.contents, h_tokens + off, sizeof(int32_t) * (size_t)chunk);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)chunk, 0u, h_slots[off],
+                                             false, (uint32_t)off, 0u, 0u, h_slots + off, h_positions + off);
+                impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                     nil, 0, impl_->b_batch_logits_f32, 0,
+                                     (uint32_t)chunk, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, true);
+                [enc endEncoding];
+                impl_->commit_and_wait(cb);
+                memcpy(h_logits_flat.data() + (size_t)off * (size_t)cfg.vocab_size,
+                       impl_->b_batch_logits_f32.contents, sizeof(float) * (size_t)chunk * (size_t)cfg.vocab_size);
+                for (int b = 0; b < chunk; ++b) {
+                    int slot_id = h_slots[off + b];
+                    int pos = h_positions[off + b];
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], pos + 1);
+                    }
+                }
+                off += chunk;
+            }
+            return;
+        }
         for (int b = 0; b < B; ++b) {
             int slot_id = h_slots[b];
             int pos = h_positions[b];
-            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_decode_logits: invalid slot_id");
-            if (pos < 0 || pos + 1 > max_seq_len) throw std::runtime_error("forward_batch_decode_logits: sequence exceeds max_seq_len");
             impl_->slots[slot_id].df2_precommitted_len = 0;
             memcpy(impl_->b_tokens.contents, &h_tokens[b], sizeof(int32_t));
             impl_->stage_embed_nvme(cfg, &h_tokens[b], 1u);
@@ -5038,6 +6331,14 @@ void Qwen4Model::forward_batch_decode_logits(const int32_t* h_tokens, const int3
             }
         }
     }
+}
+
+bool Qwen4Model::supports_ragged_prefill() const {
+    return !impl_->nvme_embed_active && !impl_->nvme_ple_active && !impl_->cold_moe_active &&
+           !impl_->kv_nvme_active &&
+           !(prefill_topk > 0 && prefill_topk < cfg.num_experts_per_tok) &&
+           impl_->pso_gather_rows_bf16 != nil &&
+           impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil;
 }
 
 int  Qwen4Model::max_dspark_slots() const { return impl_->df2_loaded ? max_slots : 0; }
@@ -5438,14 +6739,118 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
 void Qwen4Model::forward_batch_verify_greedy(const int32_t* h_tokens, const int32_t* h_slots,
                                              const int32_t* h_positions, int B, int L, int32_t* h_out_tokens) {
     if (L <= 0 || L > 8) throw std::runtime_error("forward_batch_verify_greedy: L must be in 1..8");
+    if (B <= 0) return;
     @autoreleasepool {
+        impl_->profile_enabled = profile_stages;
+        bool has_dup_slot = false;
+        for (int i = 0; i < B; ++i) {
+            int slot_id = h_slots[i];
+            int start_pos = h_positions[i];
+            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_verify_greedy: invalid slot_id");
+            if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_batch_verify_greedy: sequence exceeds max_seq_len");
+            for (int j = i + 1; j < B && !has_dup_slot; ++j) {
+                if (h_slots[j] == slot_id) has_dup_slot = true;
+            }
+        }
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
+                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active &&
+                                impl_->pso_argmax_batch_stage1 != nil && impl_->pso_argmax_batch_stage2 != nil);
+        if (can_batch) {
+            const int max_b = std::max(1, std::min(64, max_batch_tokens / L));
+            int off = 0;
+            while (off < B) {
+                const int chunk = std::min(max_b, B - off);
+                if (chunk == 1) {
+                    int slot_id = h_slots[off];
+                    int start_pos = h_positions[off];
+                    const int32_t* tok_b = h_tokens + off * L;
+                    auto& sl = impl_->slots[slot_id];
+                    sl.df2_precommitted_len = 0;
+                    memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
+                    sl.last_verify_L = L;
+                    for (int i = 0; i < L; ++i) sl.h_verify_tokens[i] = tok_b[i];
+                    memcpy(impl_->b_tokens.contents, tok_b, sizeof(int32_t) * (size_t)L);
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)L, (uint32_t)start_pos, slot_id, true, (uint32_t)(off * L));
+                    impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                         impl_->b_verify_logits, 0, nil, 0,
+                                         (uint32_t)L, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, false);
+                    Q4ArgmaxBatchSplitParams ap{(uint32_t)L, (uint32_t)cfg.vocab_size, 64u};
+                    [enc setComputePipelineState:impl_->pso_argmax_batch_stage1];
+                    [enc setBuffer:impl_->b_verify_logits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->b_verify_argmax_vals offset:0 atIndex:1];
+                    [enc setBuffer:impl_->b_verify_argmax_idxs offset:0 atIndex:2];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(64u, (uint32_t)L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc setComputePipelineState:impl_->pso_argmax_batch_stage2];
+                    [enc setBuffer:impl_->b_verify_argmax_vals offset:0 atIndex:0];
+                    [enc setBuffer:impl_->b_verify_argmax_idxs offset:0 atIndex:1];
+                    [enc setBuffer:impl_->b_verify_argmax offset:0 atIndex:2];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)L, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [enc endEncoding];
+                    impl_->commit_and_wait(cb);
+                    memcpy(h_out_tokens + off * L, impl_->b_verify_argmax.contents, sizeof(int32_t) * (size_t)L);
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], start_pos + L);
+                    }
+                    off += 1;
+                    continue;
+                }
+                const uint32_t total_T = (uint32_t)(chunk * L);
+                std::vector<int32_t> seg_offsets(chunk + 1, 0);
+                for (int b = 0; b < chunk; ++b) {
+                    seg_offsets[b] = b * L;
+                    int slot_id = h_slots[off + b];
+                    const int32_t* tok_b = h_tokens + (off + b) * L;
+                    auto& sl = impl_->slots[slot_id];
+                    sl.df2_precommitted_len = 0;
+                    memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
+                    sl.last_verify_L = L;
+                    for (int i = 0; i < L; ++i) sl.h_verify_tokens[i] = tok_b[i];
+                }
+                seg_offsets[chunk] = (int32_t)total_T;
+                impl_->ensure_batch_decode_bufs(total_T, (uint32_t)cfg.vocab_size, false);
+                memcpy(impl_->b_tokens.contents, h_tokens + off * L, sizeof(int32_t) * (size_t)total_T);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                impl_->encode_forward_hidden(cb, enc, cfg, total_T, 0u, h_slots[off], true, (uint32_t)(off * L),
+                                             0u, 0u, h_slots + off, h_positions + off, (uint32_t)chunk, seg_offsets.data());
+                impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                     impl_->b_batch_logits, 0, nil, 0,
+                                     total_T, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, false);
+                Q4ArgmaxBatchSplitParams ap{total_T, (uint32_t)cfg.vocab_size, 64u};
+                [enc setComputePipelineState:impl_->pso_argmax_batch_stage1];
+                [enc setBuffer:impl_->b_batch_logits offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_batch_argmax_vals offset:0 atIndex:1];
+                [enc setBuffer:impl_->b_batch_argmax_idxs offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(64u, total_T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:impl_->pso_argmax_batch_stage2];
+                [enc setBuffer:impl_->b_batch_argmax_vals offset:0 atIndex:0];
+                [enc setBuffer:impl_->b_batch_argmax_idxs offset:0 atIndex:1];
+                [enc setBuffer:impl_->b_batch_argmax offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(total_T, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc endEncoding];
+                impl_->commit_and_wait(cb);
+                memcpy(h_out_tokens + off * L, impl_->b_batch_argmax.contents, sizeof(int32_t) * (size_t)total_T);
+                for (int b = 0; b < chunk; ++b) {
+                    int slot_id = h_slots[off + b];
+                    int start_pos = h_positions[off + b];
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], start_pos + L);
+                    }
+                }
+                off += chunk;
+            }
+            return;
+        }
         for (int b = 0; b < B; ++b) {
             int slot_id = h_slots[b];
             int start_pos = h_positions[b];
             const int32_t* tok_b = h_tokens + b * L;
-            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_verify_greedy: invalid slot_id");
-            if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_batch_verify_greedy: sequence exceeds max_seq_len");
-
             auto& sl = impl_->slots[slot_id];
             sl.df2_precommitted_len = 0;
             memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
@@ -5539,14 +6944,108 @@ void Qwen4Model::forward_batch_verify_sampled(
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
     if (L <= 0 || L > 8) throw std::runtime_error("forward_batch_verify_sampled: L must be in 1..8");
+    if (B <= 0) return;
     @autoreleasepool {
+        impl_->profile_enabled = profile_stages;
+        bool has_dup_slot = false;
+        for (int i = 0; i < B; ++i) {
+            int slot_id = h_slots[i];
+            int start_pos = h_positions[i];
+            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_verify_sampled: invalid slot_id");
+            if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_batch_verify_sampled: sequence exceeds max_seq_len");
+            for (int j = i + 1; j < B && !has_dup_slot; ++j) {
+                if (h_slots[j] == slot_id) has_dup_slot = true;
+            }
+        }
+        const bool can_batch = (B > 1 && !has_dup_slot && !impl_->nvme_embed_active &&
+                                !impl_->nvme_ple_active && !impl_->cold_moe_active && !impl_->kv_nvme_active);
+        if (can_batch) {
+            const int max_b = std::max(1, std::min(64, max_batch_tokens / L));
+            int off = 0;
+            while (off < B) {
+                const int chunk = std::min(max_b, B - off);
+                if (chunk == 1) {
+                    int slot_id = h_slots[off];
+                    int start_pos = h_positions[off];
+                    const int32_t* tok_b = h_tokens + off * L;
+                    auto& sl = impl_->slots[slot_id];
+                    sl.df2_precommitted_len = 0;
+                    memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
+                    sl.last_verify_L = L;
+                    for (int i = 0; i < L; ++i) sl.h_verify_tokens[i] = tok_b[i];
+                    memcpy(impl_->b_tokens.contents, tok_b, sizeof(int32_t) * (size_t)L);
+                    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)L, (uint32_t)start_pos, slot_id, true, (uint32_t)(off * L));
+                    impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                         nil, 0, impl_->b_verify_logits_f32, 0,
+                                         (uint32_t)L, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, true);
+                    [enc endEncoding];
+                    impl_->commit_and_wait(cb);
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], start_pos + L);
+                    }
+                    results[off] = speculative_verify_sequence(
+                        static_cast<const float*>(impl_->b_verify_logits_f32.contents), L - 1, cfg.vocab_size,
+                        tok_b + 1, temps[off], top_ps[off], *rngs[off], 0.0f,
+                        draft_dists ? draft_dists[off] : nullptr,
+                        think_trackers ? think_trackers[off] : nullptr,
+                        top_ks ? top_ks[off] : 0,
+                        min_ps ? min_ps[off] : 0.0f,
+                        dry_trackers ? dry_trackers[off] : nullptr);
+                    off += 1;
+                    continue;
+                }
+                const uint32_t total_T = (uint32_t)(chunk * L);
+                std::vector<int32_t> seg_offsets(chunk + 1, 0);
+                for (int b = 0; b < chunk; ++b) {
+                    seg_offsets[b] = b * L;
+                    int slot_id = h_slots[off + b];
+                    const int32_t* tok_b = h_tokens + (off + b) * L;
+                    auto& sl = impl_->slots[slot_id];
+                    sl.df2_precommitted_len = 0;
+                    memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
+                    sl.last_verify_L = L;
+                    for (int i = 0; i < L; ++i) sl.h_verify_tokens[i] = tok_b[i];
+                }
+                seg_offsets[chunk] = (int32_t)total_T;
+                impl_->ensure_batch_decode_bufs(total_T, (uint32_t)cfg.vocab_size, true);
+                memcpy(impl_->b_tokens.contents, h_tokens + off * L, sizeof(int32_t) * (size_t)total_T);
+                id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                impl_->encode_forward_hidden(cb, enc, cfg, total_T, 0u, h_slots[off], true, (uint32_t)(off * L),
+                                             0u, 0u, h_slots + off, h_positions + off, (uint32_t)chunk, seg_offsets.data());
+                impl_->encode_linear(enc, impl_->b_mixed, 0, impl_->lm_head_w,
+                                     nil, 0, impl_->b_batch_logits_f32, 0,
+                                     total_T, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, true);
+                [enc endEncoding];
+                impl_->commit_and_wait(cb);
+                const float* all_logits = static_cast<const float*>(impl_->b_batch_logits_f32.contents);
+                for (int b = 0; b < chunk; ++b) {
+                    int idx = off + b;
+                    int slot_id = h_slots[idx];
+                    int start_pos = h_positions[idx];
+                    const int32_t* tok_b = h_tokens + idx * L;
+                    if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                        impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], start_pos + L);
+                    }
+                    results[idx] = speculative_verify_sequence(
+                        all_logits + (size_t)b * (size_t)L * (size_t)cfg.vocab_size, L - 1, cfg.vocab_size,
+                        tok_b + 1, temps[idx], top_ps[idx], *rngs[idx], 0.0f,
+                        draft_dists ? draft_dists[idx] : nullptr,
+                        think_trackers ? think_trackers[idx] : nullptr,
+                        top_ks ? top_ks[idx] : 0,
+                        min_ps ? min_ps[idx] : 0.0f,
+                        dry_trackers ? dry_trackers[idx] : nullptr);
+                }
+                off += chunk;
+            }
+            return;
+        }
         for (int b = 0; b < B; ++b) {
             int slot_id = h_slots[b];
             int start_pos = h_positions[b];
             const int32_t* tok_b = h_tokens + b * L;
-            if (slot_id < 0 || slot_id >= max_slots) throw std::runtime_error("forward_batch_verify_sampled: invalid slot_id");
-            if (start_pos < 0 || start_pos + L > max_seq_len) throw std::runtime_error("forward_batch_verify_sampled: sequence exceeds max_seq_len");
-
             auto& sl = impl_->slots[slot_id];
             sl.df2_precommitted_len = 0;
             memcpy(sl.h_ple_hist_pre, sl.ple_tok_hist.contents, sizeof(sl.h_ple_hist_pre));
@@ -5578,6 +7077,153 @@ void Qwen4Model::forward_batch_verify_sampled(
                 top_ks ? top_ks[b] : 0,
                 min_ps ? min_ps[b] : 0.0f,
                 dry_trackers ? dry_trackers[b] : nullptr);
+        }
+    }
+}
+
+void Qwen4Model::forward_ragged_prefill_greedy(
+    const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
+    const int32_t* h_slots, const int32_t* h_offsets,
+    int B, int total_T, int32_t* h_out_tokens,
+    const float* temps, const float* top_ps,
+    const int* top_ks, std::mt19937* const* rngs,
+    const float* min_ps) {
+    (void)h_tok_slots;
+    if (B <= 0) return;
+    bool can_batch = supports_ragged_prefill() && B > 1 && total_T > 0 && total_T <= max_batch_tokens &&
+                     h_offsets[0] == 0 && h_offsets[B] == total_T;
+    std::vector<int32_t> seg_positions(B, 0);
+    std::vector<uint32_t> last_rows(B, 0u);
+    if (can_batch) {
+        for (int b = 0; b < B; ++b) {
+            int off = h_offsets[b];
+            int end = h_offsets[b + 1];
+            int len = end - off;
+            int slot_id = h_slots[b];
+            if (len <= 0 || off < 0 || end > total_T || slot_id < 0 || slot_id >= max_slots) {
+                can_batch = false;
+                break;
+            }
+            int pos0 = h_tok_pos[off];
+            if (pos0 < 0 || pos0 + len > max_seq_len) {
+                can_batch = false;
+                break;
+            }
+            for (int t = 1; t < len; ++t) {
+                if (h_tok_pos[off + t] != pos0 + t) {
+                    can_batch = false;
+                    break;
+                }
+            }
+            if (!can_batch) break;
+            for (int j = b + 1; j < B; ++j) {
+                if (h_slots[j] == slot_id) {
+                    can_batch = false;
+                    break;
+                }
+            }
+            if (!can_batch) break;
+            seg_positions[b] = pos0;
+            last_rows[b] = (uint32_t)(end - 1);
+        }
+    }
+    if (!can_batch) {
+        for (int b = 0; b < B; ++b) {
+            int off = h_offsets[b];
+            int len = h_offsets[b + 1] - off;
+            if (!temps || temps[b] <= 0.0f) {
+                h_out_tokens[b] = forward_and_greedy(h_tokens + off, len, h_tok_pos[off], h_slots[b]);
+            } else {
+                std::vector<float> logits;
+                forward_logits(h_tokens + off, len, h_tok_pos[off], logits, h_slots[b]);
+                h_out_tokens[b] = sample_token(
+                    logits, temps[b], top_ps ? top_ps[b] : 1.0f, *rngs[b],
+                    0.0f, -1, 0.0f, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f);
+            }
+        }
+        return;
+    }
+
+    @autoreleasepool {
+        impl_->profile_enabled = profile_stages;
+        bool any_stoch = false;
+        for (int b = 0; b < B; ++b) {
+            impl_->slots[h_slots[b]].df2_precommitted_len = 0;
+            if (temps && temps[b] > 0.0f) any_stoch = true;
+        }
+        impl_->ensure_ragged_gather_bufs((uint32_t)B, (uint32_t)cfg.hidden_size);
+        impl_->ensure_batch_decode_bufs((uint32_t)B, (uint32_t)cfg.vocab_size, any_stoch);
+        memcpy(impl_->b_tokens.contents, h_tokens, sizeof(int32_t) * (size_t)total_T);
+        memcpy(impl_->b_gather_idx.contents, last_rows.data(), sizeof(uint32_t) * (size_t)B);
+
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl_->encode_forward_hidden(cb, enc, cfg, (uint32_t)total_T, 0u, h_slots[0], false, 0u,
+                                     0u, 0u, h_slots, seg_positions.data(), (uint32_t)B, h_offsets);
+
+        Q4GatherRowsParams gp{(uint32_t)B, (uint32_t)cfg.hidden_size};
+        [enc setComputePipelineState:impl_->pso_gather_rows_bf16];
+        [enc setBuffer:impl_->b_mixed offset:0 atIndex:0];
+        [enc setBuffer:impl_->b_gather_idx offset:0 atIndex:1];
+        [enc setBuffer:impl_->b_gather_hidden offset:0 atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake((uint32_t)cfg.hidden_size, (uint32_t)B, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        if (!any_stoch) {
+            impl_->encode_linear(enc, impl_->b_gather_hidden, 0, impl_->lm_head_w,
+                                 impl_->b_batch_logits, 0, nil, 0,
+                                 (uint32_t)B, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, false);
+            Q4ArgmaxBatchSplitParams ap{(uint32_t)B, (uint32_t)cfg.vocab_size, 64u};
+            [enc setComputePipelineState:impl_->pso_argmax_batch_stage1];
+            [enc setBuffer:impl_->b_batch_logits offset:0 atIndex:0];
+            [enc setBuffer:impl_->b_batch_argmax_vals offset:0 atIndex:1];
+            [enc setBuffer:impl_->b_batch_argmax_idxs offset:0 atIndex:2];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(64u, (uint32_t)B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:impl_->pso_argmax_batch_stage2];
+            [enc setBuffer:impl_->b_batch_argmax_vals offset:0 atIndex:0];
+            [enc setBuffer:impl_->b_batch_argmax_idxs offset:0 atIndex:1];
+            [enc setBuffer:impl_->b_batch_argmax offset:0 atIndex:2];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)B, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding];
+            impl_->commit_and_wait(cb);
+            memcpy(h_out_tokens, impl_->b_batch_argmax.contents, sizeof(int32_t) * (size_t)B);
+        } else {
+            impl_->encode_linear(enc, impl_->b_gather_hidden, 0, impl_->lm_head_w,
+                                 nil, 0, impl_->b_batch_logits_f32, 0,
+                                 (uint32_t)B, (uint32_t)cfg.vocab_size, (uint32_t)cfg.hidden_size, true);
+            [enc endEncoding];
+            impl_->commit_and_wait(cb);
+            const float* all_logits = static_cast<const float*>(impl_->b_batch_logits_f32.contents);
+            std::vector<float> row_logits((size_t)cfg.vocab_size);
+            for (int b = 0; b < B; ++b) {
+                const float* row = all_logits + (size_t)b * (size_t)cfg.vocab_size;
+                if (!temps || temps[b] <= 0.0f) {
+                    int32_t best_id = 0;
+                    float best_v = row[0];
+                    for (int v = 1; v < cfg.vocab_size; ++v) {
+                        if (row[v] > best_v) {
+                            best_v = row[v];
+                            best_id = v;
+                        }
+                    }
+                    h_out_tokens[b] = best_id;
+                } else {
+                    memcpy(row_logits.data(), row, sizeof(float) * (size_t)cfg.vocab_size);
+                    h_out_tokens[b] = sample_token(
+                        row_logits, temps[b], top_ps ? top_ps[b] : 1.0f, *rngs[b],
+                        0.0f, -1, 0.0f, top_ks ? top_ks[b] : 0, min_ps ? min_ps[b] : 0.0f);
+                }
+            }
+        }
+        for (int b = 0; b < B; ++b) {
+            int slot_id = h_slots[b];
+            int len = h_offsets[b + 1] - h_offsets[b];
+            if (slot_id < (int)impl_->slot_prefilled_pos.size()) {
+                impl_->slot_prefilled_pos[slot_id] = std::max(impl_->slot_prefilled_pos[slot_id], seg_positions[b] + len);
+            }
         }
     }
 }

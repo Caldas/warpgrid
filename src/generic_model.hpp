@@ -33,6 +33,7 @@
 // (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
 // other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
 #include "gguf_loader.hpp"
+#include "hw_affinity.hpp"
 #include "memory_budget.hpp"
 #include "model_family.hpp"
 #include "prefix_cache.hpp"
@@ -41,6 +42,7 @@
 #include "ssd_prefix_cache.hpp"
 #include "tokenizer.hpp"
 #ifdef WARPGRID_VULKAN
+#include "vulkan/vk_device_pool.hpp"
 #include "vulkan/vk_gguf_backend.hpp"
 #endif
 #include <algorithm>
@@ -65,25 +67,76 @@
 namespace ink {
 
 // ---------------------------------------------------------------------------
-// Minimal persistent thread pool: run(n_tasks, fn(task, thread)) with dynamic task stealing.
-// The calling thread participates; run() returns after every task finished.
+// Persistent hybrid-aware thread pool: run(n_tasks, fn(task, thread)) with weighted P+E task stealing
+// and Linux tier+NUMA CPU-set pinning (keeps workers strictly inside P-cores and their local NUMA node
+// without rigid 1:1 runqueue stalls on shared hosts; calling thread tid=0 is intentionally left unpinned
+// so HTTP/server threads are never constrained).
 // ---------------------------------------------------------------------------
 class CpuThreadPool {
 public:
     using Fn = std::function<void(int, int)>;
-    explicit CpuThreadPool(int n_threads = 0) { resize(n_threads); }
+    explicit CpuThreadPool(int n_threads = 0, bool pin_workers = false) { resize(n_threads, pin_workers); }
     CpuThreadPool(const CpuThreadPool&) = delete;
     CpuThreadPool& operator=(const CpuThreadPool&) = delete;
     ~CpuThreadPool() { stop(); }
 
     int size() const { return n_threads_; }
+    bool pinned() const { return pin_workers_; }
 
-    void resize(int n_threads) {
+    void resize(int n_threads, bool pin_workers = false) {
         stop();
-        if (n_threads <= 0) n_threads = (int)std::max(1u, std::thread::hardware_concurrency());
+        const auto& topo = hw::host_cpu_topology();
+        if (n_threads <= 0) {
+            n_threads = std::max(1, topo.recommended_compute_threads());
+        }
+        const int max_t = std::max(256, static_cast<int>(topo.cores.size()) * 2);
+        n_threads = std::clamp(n_threads, 1, max_t);
         n_threads_ = n_threads;
-        quit_ = false;
-        for (int i = 1; i < n_threads_; ++i) workers_.emplace_back([this, i] { worker(i); });
+#if defined(__linux__)
+        pin_workers_ = pin_workers && n_threads_ > 1 && !topo.compute_cpus.empty();
+#else
+        (void)pin_workers;
+        pin_workers_ = false;
+#endif
+        worker_cpu_sets_.assign((size_t)n_threads_, {});
+        worker_is_ecore_.assign((size_t)n_threads_, 0);
+        if (!topo.compute_cpus.empty()) {
+            for (int i = 0; i < n_threads_; ++i) {
+                const int cid = topo.compute_cpus[(size_t)i % topo.compute_cpus.size()];
+                const bool is_e = (topo.tier_of_cpu(cid) == hw::CoreTier::Efficiency);
+                worker_is_ecore_[(size_t)i] = is_e ? 1u : 0u;
+                const int nid = topo.numa_node_of_cpu(cid);
+                if (!is_e) {
+                    auto it = topo.numa_p_cpus.find(nid);
+                    if (it != topo.numa_p_cpus.end() && !it->second.empty()) {
+                        worker_cpu_sets_[(size_t)i] = it->second;
+                    }
+                } else {
+                    auto it = topo.numa_compute_cpus.find(nid);
+                    if (it != topo.numa_compute_cpus.end() && !it->second.empty()) {
+                        worker_cpu_sets_[(size_t)i] = it->second;
+                    }
+                }
+            }
+        }
+        // Only spin-wait when thread count fits within distinct physical P-cores (never spin SMT siblings
+        // against each other or against tid=0 on the same physical core!).
+        const int phys_p = std::max(1, topo.physical_p_cores);
+        worker_spin_us_ = (n_threads_ <= phys_p) ? kWorkerSpinWaitUs : 0;
+        main_spin_us_ = (n_threads_ <= phys_p) ? kMainSpinWaitUs : 0;
+        gen_.store(0, std::memory_order_relaxed);
+        done_workers_.store(0, std::memory_order_relaxed);
+        sleeping_workers_.store(0, std::memory_order_relaxed);
+        main_sleeping_.store(false, std::memory_order_relaxed);
+        quit_.store(false, std::memory_order_relaxed);
+        try {
+            for (int i = 1; i < n_threads_; ++i) workers_.emplace_back([this, i] { worker(i); });
+        } catch (...) {
+            stop();
+            n_threads_ = 1;
+            pin_workers_ = false;
+            throw;
+        }
     }
 
     void run(int n_tasks, const Fn& fn) {
@@ -92,71 +145,143 @@ public:
             for (int t = 0; t < n_tasks; ++t) fn(t, 0);
             return;
         }
-        std::unique_lock<std::mutex> lk(mu_);
         fn_ = &fn;
         n_tasks_ = n_tasks;
         next_.store(0, std::memory_order_relaxed);
-        ++generation_;
-        lk.unlock();
-        cv_.notify_all();
+        done_workers_.store(0, std::memory_order_relaxed);
+        // seq_cst publish paired with sleeping_workers_ seq_cst check prevents any lost wakeup.
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            cv_.notify_all();
+        }
         drain(fn, n_tasks, 0);
-        lk.lock();
-        // Every worker that joined this generation must leave before fn/next_ can be reused.
-        done_cv_.wait(lk, [&] { return active_ == 0; });
+        // Wait for all workers: fast user-space pause spin (~150 us, zero sched_yield syscalls),
+        // then cleanly block on done_cv_ if any worker was preempted by the OS scheduler.
+        const int want = n_threads_ - 1;
+        if (done_workers_.load(std::memory_order_acquire) < want) {
+            if (main_spin_us_ > 0) {
+                const auto wt0 = std::chrono::steady_clock::now();
+                int iter = 0;
+                while (done_workers_.load(std::memory_order_acquire) < want) {
+                    hw::cpu_pause();
+                    if ((++iter & 63) == 0) {
+                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - wt0)
+                                            .count();
+                        if (us >= main_spin_us_) break;
+                    }
+                }
+            }
+            if (done_workers_.load(std::memory_order_acquire) < want) {
+                std::unique_lock<std::mutex> lk(done_mu_);
+                main_sleeping_.store(true, std::memory_order_seq_cst);
+                done_cv_.wait(lk, [&] { return done_workers_.load(std::memory_order_seq_cst) >= want; });
+                main_sleeping_.store(false, std::memory_order_release);
+            }
+        }
         fn_ = nullptr;
     }
 
 private:
+    static constexpr int64_t kWorkerSpinWaitUs = 50;  // physical-core-only short spin (zero SMT contention, 0% idle CPU)
+    static constexpr int64_t kMainSpinWaitUs = 30;    // short barrier spin before done_cv_
     int n_threads_ = 1;
+    bool pin_workers_ = false;
+    int64_t worker_spin_us_ = 0;
+    int64_t main_spin_us_ = 0;
+    std::vector<std::vector<int>> worker_cpu_sets_;
+    std::vector<uint8_t> worker_is_ecore_;
     std::vector<std::thread> workers_;
-    std::mutex mu_;
+    std::mutex mu_, done_mu_;
     std::condition_variable cv_, done_cv_;
     const Fn* fn_ = nullptr;
     int n_tasks_ = 0;
-    int active_ = 0;
-    uint64_t generation_ = 0;
-    bool quit_ = false;
-    std::atomic<int> next_{0};
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<int> done_workers_{0};
+    alignas(64) std::atomic<int> next_{0};
+    std::atomic<int> sleeping_workers_{0};
+    std::atomic<bool> main_sleeping_{false};
+    std::atomic<bool> quit_{false};
 
     void drain(const Fn& fn, int n_tasks, int tid) {
+        const bool is_e = (tid >= 0 && (size_t)tid < worker_is_ecore_.size()) ? (worker_is_ecore_[(size_t)tid] != 0) : false;
+        const int64_t nt64 = static_cast<int64_t>(n_threads_);
         for (;;) {
-            int t = next_.fetch_add(1, std::memory_order_relaxed);
-            if (t >= n_tasks) break;
-            fn(t, tid);
+            // Guided weighted stealing: P-cores take small chunks (up to 4) when plenty of work remains,
+            // tapering to 1 near the tail; E-cores always take 1 task so they never stall P-cores.
+            int chunk = 1;
+            if (!is_e && static_cast<int64_t>(n_tasks) >= nt64 * 4) {
+                const int cur = next_.load(std::memory_order_relaxed);
+                const int64_t rem = static_cast<int64_t>(n_tasks) - static_cast<int64_t>(cur);
+                if (rem <= 0) break;
+                chunk = static_cast<int>(std::clamp<int64_t>(rem / (nt64 * 2), 1, 4));
+            }
+            const int t0 = next_.fetch_add(chunk, std::memory_order_relaxed);
+            if (t0 >= n_tasks) break;
+            const int t1 = static_cast<int>(std::min<int64_t>(n_tasks, static_cast<int64_t>(t0) + chunk));
+            for (int t = t0; t < t1; ++t) fn(t, tid);
         }
     }
 
     void worker(int tid) {
+        if (pin_workers_ && (size_t)tid < worker_cpu_sets_.size() && !worker_cpu_sets_[(size_t)tid].empty()) {
+            hw::pin_current_thread_set(worker_cpu_sets_[(size_t)tid]);
+        }
+        const int want = n_threads_ - 1;
         uint64_t seen = 0;
         for (;;) {
-            const Fn* fn = nullptr;
-            int n = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return quit_ || generation_ != seen; });
-                if (quit_) return;
-                seen = generation_;
-                if (!fn_) continue;
-                fn = fn_;
-                n = n_tasks_;
-                ++active_;
+            // 1) Short user-space spin-wait (only when n_threads <= physical P-cores, zero SMT contention).
+            uint64_t cur = gen_.load(std::memory_order_acquire);
+            if (worker_spin_us_ > 0 && cur == seen && !quit_.load(std::memory_order_acquire)) {
+                const auto spin_t0 = std::chrono::steady_clock::now();
+                int iter = 0;
+                for (;;) {
+                    cur = gen_.load(std::memory_order_acquire);
+                    if (cur != seen || quit_.load(std::memory_order_acquire)) break;
+                    hw::cpu_pause();
+                    if ((++iter & 63) == 0) {
+                        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                            std::chrono::steady_clock::now() - spin_t0)
+                                            .count();
+                        if (us >= worker_spin_us_) break;
+                    }
+                }
             }
-            drain(*fn, n, tid);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (--active_ == 0) done_cv_.notify_all();
+            // 2) If still idle after kWorkerSpinWaitUs, drop cleanly into futex sleep (0% CPU between requests).
+            if (cur == seen && !quit_.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> lk(mu_);
+                sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+                cv_.wait(lk, [&] {
+                    return quit_.load(std::memory_order_seq_cst) || gen_.load(std::memory_order_seq_cst) != seen;
+                });
+                sleeping_workers_.fetch_sub(1, std::memory_order_release);
+                cur = gen_.load(std::memory_order_acquire);
+            }
+            if (quit_.load(std::memory_order_acquire)) return;
+            seen = cur;
+            const Fn* fn = fn_;
+            const int n = n_tasks_;
+            if (fn) drain(*fn, n, tid);
+            if (done_workers_.fetch_add(1, std::memory_order_seq_cst) + 1 == want) {
+                if (main_sleeping_.load(std::memory_order_seq_cst)) {
+                    std::lock_guard<std::mutex> lk(done_mu_);
+                    done_cv_.notify_one();
+                }
             }
         }
     }
 
     void stop() {
+        quit_.store(true, std::memory_order_seq_cst);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            quit_ = true;
+            cv_.notify_all();
         }
-        cv_.notify_all();
         for (auto& w : workers_) w.join();
         workers_.clear();
+        sleeping_workers_.store(0, std::memory_order_relaxed);
+        main_sleeping_.store(false, std::memory_order_relaxed);
     }
 };
 
@@ -371,8 +496,8 @@ inline void rms_norm_row(const float* x, const float* w, float* y, int n, float 
 }
 
 inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
-    return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" || arch == "gemma" ||
-           arch == "gemma2" || arch == "gemma3" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
+    return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" ||
+           arch == "gemma3" || arch == "gemma4" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
 }
 
 // llama.cpp hard-codes SmolLM3's NoPE period (n_no_rope_layer_step = 4); other archs rope every layer.
@@ -426,7 +551,7 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
         (fam.family == ModelFamily::DeepSeekV2MLA && fam.deepseek_r1_template)) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
     } else if (tok.find_special_or_vocab("<|im_start|>", -1) >= 0) {
-        tok.chatml_think_mode = (arch == "qwen35" || arch == "qwen3_5") ? 2 : (arch.rfind("qwen3", 0) == 0 ? 1 : 0);
+        tok.chatml_think_mode = (arch.rfind("qwen3_7", 0) == 0 || arch.rfind("qwen37", 0) == 0) ? 1 : 0;
         tok.set_chat_template(Tokenizer::ChatTemplate::ChatML);
     } else if (tok.find_special_or_vocab("<|start_header_id|>", -1) >= 0) {
         tok.set_chat_template(Tokenizer::ChatTemplate::Llama3);
@@ -467,7 +592,8 @@ public:
 
     // Engine options (set before load())
     KvCacheType kv_type = KvCacheType::F16;
-    int n_threads = 0;            // 0 = hardware_concurrency
+    int n_threads = 0;            // 0 = topology-aware auto (P-cores on hybrid, NUMA-interleaved)
+    bool cpu_pin = true;          // pin CPU pool workers to P-cores / NUMA-interleaved compute CPUs
     int kv_page_tokens = 256;     // KV page granularity (tokens)
     int attn_split_min_len = 512; // split-K attention only for spans longer than this
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
@@ -477,7 +603,9 @@ public:
     // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
     bool use_vulkan = false;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
-    double vulkan_budget_gb = 0;  // > 0: weight budget on the device; 0 = automatic (vk_gguf_backend.hpp)
+    std::string vulkan_devices;   // --vulkan-devices: multi-GPU spec ("auto", "all", "0,1", "nvidia,intel")
+    bool tp_force = false;        // --tp-force: override anti-straggler guard (e.g. mix discrete GPU + UMA iGPU)
+    double vulkan_budget_gb = 0;  // > 0: weight budget on the device (or per GPU in multi-GPU); 0 = automatic
     /** Resident Vulkan KV in FP16 even when FP32 would fit. */
     bool vulkan_kv_fp16 = false;
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
@@ -574,6 +702,8 @@ public:
 #ifdef WARPGRID_VULKAN
         if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
             vk_host_used = vk_->resident_bytes() + (256ull << 20);
+        } else if (vk_pool_ && vk_pool_->ready() && vk_pool_->uma_resident_bytes() > 0) {
+            vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
 #endif
         uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
@@ -591,6 +721,7 @@ public:
             auto dm = std::make_unique<GenericTransformerModel>();
             dm->kv_type = kv_type;
             dm->n_threads = n_threads;
+            dm->cpu_pin = cpu_pin;
             dm->q8_activations = q8_activations;
             dm->quiet = true;
             // Partition remaining KV envelope strictly between draft (<= 25%) and target (>= 75%).
@@ -656,7 +787,7 @@ public:
                     num_kv_blocks, (double)num_kv_blocks * (double)block_bytes() / 1e9, max_slots, max_seq_len);
         }
 
-        pool_.resize(n_threads);
+        pool_.resize(n_threads, cpu_pin);
         slot_history_.assign((size_t)max_slots, {});
         draft_pos_.assign((size_t)max_slots, 0);
 
@@ -675,6 +806,8 @@ public:
         }
         load_time_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
         if (!quiet) {
+            fprintf(stderr, "[generic] cpu topology: %s | pool=%d threads (pin=%s)\n",
+                    hw::host_cpu_topology().summary().c_str(), pool_.size(), pool_.pinned() ? "on" : "off");
             fprintf(stderr,
                     "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s%s%s%s\n",
                     cfg.name.c_str(), model_family_name(cfg.family), cfg.arch.c_str(), cfg.hidden_size, cfg.num_layers,
@@ -918,14 +1051,32 @@ public:
         if (vk_ && vk_->ready()) {
             p.gpu_name = vk_->device_name();
             p.vram_total_mib = (double)vk_->device_info().device_local_bytes / kMiB;
+        } else if (vk_pool_ && vk_pool_->ready()) {
+            p.gpu_name = vk_pool_->plan().summary;
+            p.vram_total_mib = (double)vk_pool_->total_vram_bytes() / kMiB;
         }
 #endif
     }
     const char* backend_name() const {
 #ifdef WARPGRID_VULKAN
+        if (vk_pool_) return "vulkan-tp";
         if (vk_) return "vulkan";
 #endif
         return "cpu";
+    }
+    int vulkan_tp_gpus() const {
+#ifdef WARPGRID_VULKAN
+        return vk_pool_ ? static_cast<int>(vk_pool_->num_tp_gpus()) : (vk_ ? 1 : 0);
+#else
+        return 0;
+#endif
+    }
+    std::string vulkan_tp_plan_summary() const {
+#ifdef WARPGRID_VULKAN
+        return vk_pool_ ? vk_pool_->plan().summary : vk_tp_plan_summary_;
+#else
+        return {};
+#endif
     }
     // Matrices resident on the Vulkan device (0 without --vulkan).
     int vulkan_offloaded_matrices() const {
@@ -959,6 +1110,13 @@ public:
         return vk_ ? vk_->resident_submits() : 0;
 #else
         return 0;
+#endif
+    }
+    const char* vulkan_resident_kv_fmt_name() const {
+#ifdef WARPGRID_VULKAN
+        return (vk_ && vk_->resident_layers() > 0) ? warpgrid::vulkan::kv_fmt_name(vk_->resident_kv_fmt()) : "none";
+#else
+        return "none";
 #endif
     }
     bool has_vision() const { return false; }
@@ -1278,6 +1436,8 @@ private:
     std::vector<int32_t> vk_gpu_kv_blocks_;
 #ifdef WARPGRID_VULKAN
     std::unique_ptr<VkGgufBackend> vk_;
+    std::unique_ptr<VkDevicePool> vk_pool_;
+    std::string vk_tp_plan_summary_;
 #endif
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
@@ -1468,8 +1628,7 @@ private:
         cfg.shared_expert_ffn_length = (int)g.arch_int("expert_shared_feed_forward_length", 0);
         cfg.leading_dense_blocks = (int)g.arch_int("leading_dense_block_count", 0);
         cfg.expert_gating_func = (int)g.arch_int("expert_gating_func", 1);
-        const bool default_norm_topk = (cfg.arch == "qwen3moe" || cfg.arch == "qwen3_moe" ||
-                                        cfg.arch == "qwen2moe" || cfg.arch == "qwen2_moe" ||
+        const bool default_norm_topk = (cfg.arch == "qwen3_7_moe" || cfg.arch == "qwen37moe" ||
                                         cfg.arch == "mixtral" || cfg.arch == "llama");
         cfg.expert_weights_norm = g.get_bool(cfg.arch + ".expert_weights_norm", default_norm_topk);
         cfg.expert_weights_scale = (float)g.arch_f("expert_weights_scale", 1.0);
@@ -1982,17 +2141,69 @@ private:
         vk_gpu_kv_len_ = 0;
 #ifdef WARPGRID_VULKAN
         vk_.reset();
-        if (!use_vulkan) return;
+        vk_pool_.reset();
+        vk_tp_plan_summary_.clear();
+        if (!use_vulkan && vulkan_devices.empty()) return;
+
+        std::string single_dev_spec = vulkan_device;
+        if (!vulkan_devices.empty()) {
+            auto pool = std::make_unique<VkDevicePool>();
+            pool->init(vulkan_devices, vulkan_budget_gb, host_env, tp_force,
+                       gguf.file_size(), static_cast<uint32_t>(cfg.num_layers),
+                       static_cast<uint32_t>(cfg.hidden_size), /*min_tp_gpus=*/2);
+            vk_tp_plan_summary_ = pool->plan().summary;
+            if (pool->num_tp_gpus() >= 2) {
+                auto up_row = [&](const GgufMatrix& m) {
+                    return m.data ? pool->upload_row_sharded(m.type, m.data, m.K, m.N) : -1;
+                };
+                auto up_col = [&](const GgufMatrix& m) {
+                    return m.data ? pool->upload_col_sharded(m.type, m.data, m.K, m.N) : -1;
+                };
+                for (size_t l = 0; l < layers.size(); ++l) {
+                    const GenericLayer& L = layers[l];
+                    VkLayerIds& id = vk_ids_[l];
+                    id.q = up_row(L.wq);
+                    id.k = up_row(L.wk);
+                    id.v = up_row(L.wv);
+                    id.o = up_col(L.wo);
+                    id.gate = up_row(L.w_gate);
+                    id.up = up_row(L.w_up);
+                    id.down = up_col(L.w_down);
+                }
+                vk_out_ = up_row(output);
+                vk_pool_ = std::move(pool);
+                if (!quiet) {
+                    fprintf(stderr,
+                            "[generic-vulkan-tp] %s | offloaded=%d/%d matrices (%.2f GB total, rebar=%s, dmabuf=%s)\n",
+                            vk_pool_->plan().summary.c_str(), vulkan_offloaded_matrices(),
+                            (int)layers.size() * 7 + 1, (double)vk_pool_->total_resident_bytes() / 1e9,
+                            vk_pool_->all_rebar() ? "yes" : "partial/no",
+                            vk_pool_->all_dma_buf() ? "yes" : "no");
+                }
+                return;
+            }
+            // Anti-straggler (or single-GPU spec) selected 1 GPU: release pool context and run full-resident path.
+            if (!pool->plan().tp_entry_indices.empty()) {
+                const uint32_t win_idx = pool->probed_topology()[pool->plan().tp_entry_indices[0]].info.index;
+                single_dev_spec = std::to_string(win_idx);
+                if (!quiet) {
+                    fprintf(stderr, "[generic-vulkan-tp] %s -> single-GPU full-resident path on device #%u\n",
+                            pool->plan().summary.c_str(), win_idx);
+                }
+            }
+            pool.reset();
+        }
+
         auto vk = std::make_unique<VkGgufBackend>();
-        vk->init(vulkan_device, vulkan_budget_gb, host_env);
+        vk->init(single_dev_spec, vulkan_budget_gb, host_env);
         vk->set_weight_source(gguf.path(), gguf.raw_data(), gguf.file_size());
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
         const uint64_t kvd = (uint64_t)cfg.num_kv_heads * (uint64_t)cfg.head_dim;
         int gpu_kv_seq = 0;
-        bool gpu_kv_f16 = false;
         uint64_t kv_per_layer = 0;
+        warpgrid::vulkan::VkKvFmt gpu_kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
         auto layer_weight_bytes = [](const GenericLayer& L) {
             uint64_t b = 0;
             for (const GgufMatrix* w : {&L.wq, &L.wk, &L.wv, &L.wo, &L.w_gate, &L.w_up, &L.w_down})
@@ -2001,17 +2212,49 @@ private:
         };
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
-            // Require full req_max_seq coverage so slot 0 never falls back mid-sequence to empty CPU KV.
-            uint64_t dense_w = output.data ? (uint64_t)output.N * output.row_bytes : 0;
-            for (const GenericLayer& L : layers) dense_w += layer_weight_bytes(L);
-            const uint64_t kv_cap = vkb::resident_kv_cap_bytes(vk->shares_host_ram(), vk->budget_bytes(), dense_w);
-            const vkb::ResidentKvPlan plan = vkb::plan_resident_kv(kv_cap, vk->device_info().max_storage_buffer_range,
-                                                                   (uint64_t)layers.size(), kvd, req_max_seq,
-                                                                   vulkan_kv_fp16);
-            if (plan.seq > 0) {
-                gpu_kv_seq = plan.seq;
-                gpu_kv_f16 = plan.elem_bytes == 2;
-                kv_per_layer = (uint64_t)gpu_kv_seq * 2ull * kvd * plan.elem_bytes;
+            // Keep resident KV within <= 25% (F32/F16), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget (more on a device
+            // that shares host RAM, see vkb::resident_kv_budget) and maxStorageBufferRange. Honor --kv-int4 (Q4, 5.33x vs FP32) and --kv-q8 (Q8, 3.56x vs FP32),
+            // and automatically compress FP32 -> Q8 -> Q4 when long context would otherwise fall back to 0/32!
+            const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
+            const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
+                can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0);
+            // Measure how many dense layers (+ LM head) fit purely as weights so KV residency prefers keeping
+            // all max_w_layers (+ head) resident first, and never cannibalizes > 4 GPU layers into CPU fallback.
+            std::vector<uint64_t> prefix_w(layers.size() + 1, 0);
+            size_t max_w_layers = 0;
+            for (size_t l = 0; l < layers.size(); ++l) {
+                const GenericLayer& L = layers[l];
+                const uint64_t lw = layer_weight_bytes(L);
+                prefix_w[l + 1] = prefix_w[l] + lw;
+                if (prefix_w[l + 1] <= vk->remaining_bytes()) max_w_layers = l + 1;
+            }
+            const uint64_t head_w_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
+            const size_t min_keep = (max_w_layers > 4) ? (max_w_layers - 4) : max_w_layers;
+            auto try_pick = [&](size_t keep_layers, uint64_t extra_w) -> bool {
+                if (keep_layers == 0) return false;
+                const uint64_t need_w = prefix_w[keep_layers] + extra_w;
+                if (vk->remaining_bytes() <= need_w + (4ull << 20)) return false;
+                const uint64_t headroom = vk->remaining_bytes() - need_w - (4ull << 20);
+                for (auto cand : candidates) {
+                    const uint64_t one_tok_one_buf = warpgrid::vulkan::kv_token_bytes(cand, kvd);
+                    const uint64_t kv_cap_budget =
+                        vkb::resident_kv_budget(cand, vk->shares_host_ram(), vk->budget_bytes(), headroom, need_w);
+                    const uint64_t kv_one_bytes = (uint64_t)req_max_seq * one_tok_one_buf;
+                    const uint64_t total_kv_bytes = (uint64_t)keep_layers * 2ull * kv_one_bytes;
+                    if (kv_one_bytes <= vk->device_info().max_storage_buffer_range && total_kv_bytes <= kv_cap_budget) {
+                        gpu_kv_fmt = cand;
+                        gpu_kv_seq = req_max_seq;
+                        kv_per_layer = 2ull * kv_one_bytes;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            // Pass 1: preserve ALL max_w_layers + LM head (zero CPU fallback); Pass 2: all max_w_layers; Pass 3: <=4 layer trade.
+            if (!try_pick(max_w_layers, (max_w_layers == layers.size()) ? head_w_est : 0ull)) {
+                if (!try_pick(max_w_layers, 0ull)) {
+                    try_pick(min_keep, 0ull);
+                }
             }
         }
         uint64_t kv_reserved = 0;
@@ -2075,29 +2318,34 @@ private:
             rc.rms_eps = cfg.rms_eps;
             rc.vocab_size = cfg.vocab_size;
             rc.max_kv_seq = gpu_kv_seq;
-            rc.kv_f16 = gpu_kv_f16;
+            rc.kv_fmt = gpu_kv_fmt;
             n_res = vk->setup_resident(rc, rdescs, rope.inv_freq, out_norm_id, vk_out_);
         }
         vk_ = std::move(vk);
         if (!quiet) {
-            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s, kv=%s (%.2f GB)\n",
+            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (kv=%s %dctx, %.2f GB)\n",
                     vk_->device_name().c_str(), vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1,
                     n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
-                    n_res == 0 ? "host" : (gpu_kv_f16 ? "fp16" : "fp32"), (double)vk_->resident_bytes() / 1e9);
+                    warpgrid::vulkan::kv_fmt_name(vk_->resident_kv_fmt()), vk_->resident_max_seq(),
+                    (double)vk_->resident_bytes() / 1e9);
         }
 #else
         (void)host_env;
         (void)req_max_seq;
-        if (use_vulkan) {
+        if (use_vulkan || !vulkan_devices.empty()) {
             throw std::runtime_error("this build has no Vulkan backend: rebuild with `make NO_CUDA=1 VULKAN=1` to use --vulkan");
         }
 #endif
     }
 
-    // y = W x for T tokens: on the Vulkan device when W is resident there (vk_id >= 0), else the CPU matmul.
+    // y = W x for T tokens: on the Vulkan device(s) when W is resident there (vk_id >= 0), else the CPU matmul.
     void project(const GgufMatrix& W, int vk_id, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
                  const gguf::Q8ActBuffer* xq = nullptr) {
 #ifdef WARPGRID_VULKAN
+        if (vk_pool_ && vk_id >= 0) {
+            vk_pool_->matmul(vk_id, x, T, y, bias);
+            return;
+        }
         if (vk_ && vk_id >= 0) {
             vk_->matmul(vk_id, x, T, y, bias);
             return;

@@ -1,0 +1,125 @@
+{
+  "box": "mi350x-288gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-05",
+  "notes": [
+    "c / step_ms once all c slots are saturated, temp=0, cached=0."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 233.2
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 8,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 1473.1
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 32,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 4712.4
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 64,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 7214.0,
+        "step_ms": 8.87
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 1,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 249.8
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 8,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 1632.2
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 32,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 5035.8
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    },
+    {
+      "concurrency": 64,
+      "method": "steady-state",
+      "metrics": {
+        "steady_state_tok_s": 7863.6,
+        "step_ms": 8.14
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 1030
+      },
+      "workload": "steady-1k"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), MI350X steady-state table",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "aedb222",
+    "version": "v0.7.3"
+  }
+}

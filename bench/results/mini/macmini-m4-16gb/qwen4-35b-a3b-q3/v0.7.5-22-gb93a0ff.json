@@ -1,0 +1,46 @@
+{
+  "box": "macmini-m4-16gb",
+  "build": "qwen4-35b-a3b-q3",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "QSA sparse KV NVMe offload, --max-slots 1, auto-enabled when --max-seq-len > 131,072 exceeds the KV RAM budget. 38-token --bench prompt: capacity, not filled-context throughput. Both runs answered 17*19=323.",
+    "512K: idx_comp_k 0.31 GiB (est KV 0.43 GiB), Cold-MoE pool 5,218 → 7,071 hot experts (8.42 GiB). 1M: idx_comp_k 0.63 GiB (est KV 0.74 GiB), 6,808 hot experts (8.10 GiB)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 9.37
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "max_seq_len": 524288,
+        "prompt_tokens": 38
+      },
+      "workload": "capacity-512k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 11.25
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "max_seq_len": 1048576,
+        "prompt_tokens": 38
+      },
+      "workload": "capacity-1m"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), small-box extended-context capacity",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "b93a0ff",
+    "version": "v0.7.5-22-gb93a0ff"
+  }
+}

@@ -5,6 +5,8 @@ warpgrid-nocuda
 *.metallib
 src/metal/kernels_metallib_embed.hpp
 src/metal/kernels_source_embed.hpp
+src/version_stamp.hpp
+src/version_stamp.hpp.tmp
 bench_hw/hw_probe_metal
 tests/test_host
 tests/test_metal_kernels
@@ -15,3 +17,4 @@ tests/test_vulkan_kernels
 # Local demo recordings
 assets/demo-x/
 assets/qwen4-4way-demo.mov
+__pycache__/

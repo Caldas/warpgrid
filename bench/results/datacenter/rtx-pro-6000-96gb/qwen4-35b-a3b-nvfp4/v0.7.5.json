@@ -1,0 +1,86 @@
+{
+  "box": "rtx-pro-6000-96gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "RTX PRO 6000 Blackwell (sm_120a)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 189.5
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 278.1
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 302.3
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 2144.6,
+        "sse_wall_tok_s": 1806.1
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 2505.8,
+        "sse_wall_tok_s": 2076.9
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), cross-platform table",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "e7174d7",
+    "version": "v0.7.5"
+  }
+}

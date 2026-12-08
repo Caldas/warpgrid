@@ -1,0 +1,1 @@
+Write a complete, self-contained Go program (package main) implementing a worker pool that processes jobs from a channel with context cancellation and a timeout. Reply with the code only, in a single fenced code block.

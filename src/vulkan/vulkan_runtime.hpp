@@ -139,6 +139,10 @@ struct DeviceInfo {
     uint32_t timestamp_valid_bits = 0;
 
     bool is_gpu() const { return type != VK_PHYSICAL_DEVICE_TYPE_CPU && vendor != Vendor::Software; }
+    bool has_rebar() const {
+        return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !unified_memory &&
+               host_visible_device_local_bytes > (256ull << 20);
+    }
 
     std::string api_string() const {
         return std::to_string(VK_API_VERSION_MAJOR(api_version)) + "." +
@@ -540,9 +544,10 @@ inline void cmd_memory_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stag
 class VkBuf {
 public:
     VkBuf() = default;
-    // Device-local storage buffer. On unified-memory devices (iGPU / lavapipe) the memory is
-    // also host-visible+coherent and persistently mapped, so uploads are a plain memcpy.
-    VkBuf(VkContext& ctx, VkDeviceSize bytes, bool force_host_visible = false) : ctx_(&ctx), size_(bytes) {
+    // Device-local storage buffer. On unified-memory devices (iGPU / lavapipe), or discrete ReBAR devices
+    // when prefer_rebar is true, the memory is also host-visible+coherent and persistently mapped (zero staging).
+    VkBuf(VkContext& ctx, VkDeviceSize bytes, bool force_host_visible = false, bool prefer_rebar = false)
+        : ctx_(&ctx), size_(bytes) {
         if (bytes == 0) bytes = 4;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = bytes;
@@ -556,7 +561,12 @@ public:
         uint32_t type = UINT32_MAX;
         if (force_host_visible) {
             type = ctx.find_memory_type(req.memoryTypeBits, hv, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        } else if (ctx.info().unified_memory) {
+            if (type == UINT32_MAX) {
+                vkDestroyBuffer(dev, buf_, nullptr);
+                buf_ = VK_NULL_HANDLE;
+                throw std::runtime_error("no HOST_VISIBLE|HOST_COHERENT memory type for staging buffer");
+            }
+        } else if (ctx.info().unified_memory || (prefer_rebar && ctx.info().has_rebar())) {
             type = ctx.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | hv);
         }
         if (type == UINT32_MAX) type = ctx.find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
@@ -782,6 +792,10 @@ public:
     }
     ~VkBatch() {
         VkDevice dev = ctx_->device();
+        if (in_flight_ && fence_) {
+            (void)vkWaitForFences(dev, 1, &fence_, VK_TRUE, UINT64_MAX);
+            in_flight_ = false;
+        }
         if (qpool_) vkDestroyQueryPool(dev, qpool_, nullptr);
         if (fence_) vkDestroyFence(dev, fence_, nullptr);
         if (cb_) vkFreeCommandBuffers(dev, cmd_pool_, 1, &cb_);
@@ -792,6 +806,7 @@ public:
     VkBatch& operator=(const VkBatch&) = delete;
 
     void begin() {
+        if (in_flight_) throw std::logic_error("VkBatch::begin while previous async submission is still in flight");
         vk_check(vkResetDescriptorPool(ctx_->device(), pool_, 0), "vkResetDescriptorPool");
         vk_check(vkResetCommandBuffer(cb_, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -882,18 +897,27 @@ public:
         recording_ = false;
     }
 
-    // Submits the recorded command buffer and blocks. Returns host wall-clock milliseconds.
-    // The batch can be re-submitted any number of times without re-recording.
-    double submit_wait() {
-        if (recording_) throw std::logic_error("VkBatch::submit_wait before end()");
+    // Non-blocking submit (pair with wait() for concurrent multi-GPU execution without thread-spawn overhead).
+    void submit_async() {
+        if (recording_) throw std::logic_error("VkBatch::submit_async before end()");
+        if (in_flight_) throw std::logic_error("VkBatch::submit_async while previous submission is still in flight");
         VkDevice dev = ctx_->device();
         vk_check(vkResetFences(dev, 1, &fence_), "vkResetFences");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cb_;
-        auto t0 = std::chrono::steady_clock::now();
+        submit_t0_ = std::chrono::steady_clock::now();
         vk_check(ctx_->submit(si, fence_), "vkQueueSubmit");
-        vk_check(vkWaitForFences(dev, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        in_flight_ = true;
+    }
+
+    // Waits for the fence armed by submit_async() and updates GPU timestamps. Returns host wall-clock ms.
+    double wait() {
+        if (!in_flight_) return 0.0;
+        VkDevice dev = ctx_->device();
+        VkResult r = vkWaitForFences(dev, 1, &fence_, VK_TRUE, UINT64_MAX);
+        in_flight_ = false;
+        vk_check(r, "vkWaitForFences");
         auto t1 = std::chrono::steady_clock::now();
         last_gpu_ms_ = -1.0;
         if (timestamps_) {
@@ -905,7 +929,16 @@ public:
                 last_gpu_ms_ = static_cast<double>((ts[1] - ts[0]) & mask) * ctx_->info().timestamp_period_ns * 1e-6;
             }
         }
-        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return std::chrono::duration<double, std::milli>(t1 - submit_t0_).count();
+    }
+
+    bool in_flight() const { return in_flight_; }
+
+    // Submits the recorded command buffer and blocks. Returns host wall-clock milliseconds.
+    // The batch can be re-submitted any number of times without re-recording.
+    double submit_wait() {
+        submit_async();
+        return wait();
     }
 
     double last_gpu_ms() const { return last_gpu_ms_; }
@@ -922,8 +955,10 @@ private:
     VkQueryPool qpool_ = VK_NULL_HANDLE;
     bool timestamps_ = false;
     bool recording_ = false;
+    bool in_flight_ = false;
     uint32_t dispatches_ = 0;
     double last_gpu_ms_ = -1.0;
+    std::chrono::steady_clock::time_point submit_t0_{};
 };
 
 // Splits a 1D workgroup count into (x, y) respecting maxComputeWorkGroupCount[0].

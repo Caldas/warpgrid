@@ -6,6 +6,7 @@
 #include "models/qwen4/rocm/model.hpp"
 #else
 #include "models/qwen4/cuda/model.hpp"
+#include "models/ergo/cuda/model.hpp"
 #endif
 #endif
 #include "lifecycle.hpp"
@@ -47,6 +48,7 @@ struct GenericRunOptions {
     int max_chunk = 512;
     int max_slots = 8;
     int cpu_threads = 0;
+    bool cpu_pin = true;
     bool kv_int4 = false;
     bool kv_q8 = false;
     bool bench_mode = false;
@@ -68,6 +70,8 @@ struct GenericRunOptions {
     std::string dashboard_cors_origin;
     bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
     std::string vulkan_device;        // --vulkan-device <index|name substring>
+    std::string vulkan_devices;       // --vulkan-devices <auto|all|0,1|nvidia,intel>
+    bool tp_force = false;            // --tp-force: override anti-straggler guard
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
     double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
@@ -83,8 +87,11 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     ink::GenericTransformerModel model;
     model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
     model.n_threads = o.cpu_threads;
+    model.cpu_pin = o.cpu_pin;
     model.use_vulkan = o.use_vulkan;
     model.vulkan_device = o.vulkan_device;
+    model.vulkan_devices = o.vulkan_devices;
+    model.tp_force = o.tp_force;
     model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.ram_budget_gb = o.ram_budget_gb;
     model.kv_budget_gb = o.kv_budget_gb;
@@ -305,6 +312,8 @@ static std::string self_exe_path() {
 static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
     std::string state_dir = ink::default_state_dir();
     std::string instance = "default";
+    bool instance_explicit = false;
+    bool show_all = false;
     std::string model_dir;
     std::string served_name;
     int port = 8888;
@@ -316,7 +325,8 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
     for (int i = 0; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--state-dir" && i + 1 < argc) state_dir = argv[++i];
-        else if (a == "--instance" && i + 1 < argc) instance = argv[++i];
+        else if (a == "--instance" && i + 1 < argc) { instance = argv[++i]; instance_explicit = true; }
+        else if (a == "--all" || a == "-a") show_all = true;
         else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
@@ -324,7 +334,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         else if (a == "--tail" && i + 1 < argc) tail_n = std::stoi(argv[++i]);
         else if (a == "--start-timeout-ms" && i + 1 < argc) start_timeout_ms = std::stoi(argv[++i]);
         else if (a == "--help" || a == "-h") {
-            fprintf(stderr, "Usage: %s <start|stop|status|restart|logs> [--state-dir DIR] [--instance NAME] [--model DIR] [--port N] [--served-model-name NAME] [--tail N] [-f]\n", "warpgrid");
+            fprintf(stderr, "Usage: %s <start|stop|status|restart|logs|list|ps> [--state-dir DIR] [--instance NAME] [--all] [--model DIR] [--port N] [--served-model-name NAME] [--start-timeout-ms MS] [--tail N] [-f]\n", "warpgrid");
             return 0;
         } else if (a == "--api-key") {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
@@ -452,27 +462,51 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         printf("Stopped warpgrid (pid %d)\n", pid);
         return 0;
     }
+    auto print_instance_list = [&]() -> int {
+        auto names = ink::list_instances(state_dir);
+        if (names.empty()) {
+            printf("No warpgrid instances found in %s\n", state_dir.c_str());
+            return (cmd == "status") ? 1 : 0;
+        }
+        int running_count = 0;
+        printf("%-20s %-10s %-8s %-7s %s\n", "INSTANCE", "STATUS", "PID", "PORT", "MODEL");
+        for (const auto& name : names) {
+            auto info = ink::inspect_instance(state_dir, name);
+            if (info.running) ++running_count;
+            std::string pid_str = info.running ? std::to_string(info.pid) : "-";
+            std::string port_str = info.port.empty() ? "-" : info.port;
+            std::string model_str = info.model.empty() ? "-" : info.model;
+            printf("%-20s %-10s %-8s %-7s %s\n",
+                   info.name.c_str(),
+                   info.running ? "running" : "stopped",
+                   pid_str.c_str(),
+                   port_str.c_str(),
+                   model_str.c_str());
+        }
+        return (cmd == "status" && running_count == 0) ? 1 : 0;
+    };
+
+    if (cmd == "list" || cmd == "ps") {
+        return print_instance_list();
+    }
     if (cmd == "status") {
-        int pid = 0;
-        long long status_epoch = 0;
-        std::vector<std::string> status_argv; std::string status_model;
-        ink::read_state(paths.state_file(), status_argv, status_model, nullptr, &status_epoch);
-        if (!ink::read_pid_file(paths.pid_file(), pid) || !identity_matches(pid, status_epoch)) {
+        if (show_all) {
+            return print_instance_list();
+        }
+        auto info = ink::inspect_instance(state_dir, instance);
+        if (!info.running) {
+            if (!instance_explicit) {
+                auto names = ink::list_instances(state_dir);
+                if (!names.empty()) {
+                    return print_instance_list();
+                }
+            }
             printf("warpgrid (%s) is not running\n", instance.c_str());
             return 1;
         }
-        printf("warpgrid (%s) is running (pid %d)\n", instance.c_str(), pid);
-        std::vector<std::string> argv_state; std::string model_dir2;
-        if (ink::read_state(paths.state_file(), argv_state, model_dir2)) {
-            for (size_t i = 0; i < argv_state.size(); ++i) {
-                if (argv_state[i] == "--port" && i + 1 < argv_state.size()) {
-                    printf("  port: %s\n", argv_state[i + 1].c_str());
-                }
-                if (argv_state[i] == "--model" && i + 1 < argv_state.size()) {
-                    printf("  model: %s\n", argv_state[i + 1].c_str());
-                }
-            }
-        }
+        printf("warpgrid (%s) is running (pid %d)\n", instance.c_str(), info.pid);
+        if (!info.port.empty()) printf("  port: %s\n", info.port.c_str());
+        if (!info.model.empty()) printf("  model: %s\n", info.model.c_str());
         return 0;
     }
     if (cmd == "restart") {
@@ -607,7 +641,11 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
-        if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs") {
+        if (cmd == "--version" || cmd == "-V") {
+            printf("warpgrid %s\n", ink::warpgrid_version());
+            return 0;
+        }
+        if (cmd == "start" || cmd == "stop" || cmd == "status" || cmd == "restart" || cmd == "logs" || cmd == "list" || cmd == "ps") {
             return run_lifecycle(cmd, argc - 2, argv + 2);
         }
     }
@@ -638,7 +676,10 @@ int main(int argc, char** argv) {
     double ram_budget_gb = 0.0;
     bool use_vulkan = false;
     std::string vulkan_device;
+    std::string vulkan_devices;
+    bool tp_force = false;
     int cpu_threads = 0;
+    bool cpu_pin = true;
     std::string cpu_isa = "auto";
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
@@ -752,8 +793,12 @@ int main(int argc, char** argv) {
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
         else if (a == "--vulkan") use_vulkan = true;
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
+        else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
+        else if (a == "--tp-force") tp_force = true;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
+        else if (a == "--cpu-pin") cpu_pin = true;
+        else if (a == "--no-cpu-pin") cpu_pin = false;
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
@@ -779,11 +824,22 @@ int main(int argc, char** argv) {
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
                     "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
+                    "  --vulkan-devices <S>   Multi-GPU heterogeneous Vulkan TP (auto, all, 0,1, amd,intel, nvidia,intel);\n"
+                    "                         auto-probes BW/PCIe/ReBAR with anti-straggler guard (--tp-force overrides)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
-                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n",
-                    argv[0]);
+                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
+                    "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
+                    "  --version, -V          Print warpgrid version and exit\n"
+                    "\nDaemon lifecycle subcommands:\n"
+                    "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
+                    "  %s stop    [--instance NAME]\n"
+                    "  %s restart [--instance NAME] [--api-key KEY] [--start-timeout-ms MS]\n"
+                    "  %s status  [--instance NAME | --all]\n"
+                    "  %s list    (or ps) List all instances in --state-dir\n"
+                    "  %s logs    [--instance NAME] [--tail N] [-f]\n",
+                    argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
             return 0;
         }
         else if (a == "--fast-fp8") {
@@ -796,8 +852,8 @@ int main(int argc, char** argv) {
     }
 
 #if !defined(WARPGRID_VULKAN)
-    if (use_vulkan) {
-        fprintf(stderr, "Error: --vulkan / --vulkan-device need the Vulkan backend, which this binary was built without.\n"
+    if (use_vulkan || !vulkan_devices.empty()) {
+        fprintf(stderr, "Error: --vulkan / --vulkan-device / --vulkan-devices need the Vulkan backend, which this binary was built without.\n"
                         "       Rebuild with: make NO_CUDA=1 VULKAN=1\n");
         return 1;
     }
@@ -1054,6 +1110,35 @@ int main(int argc, char** argv) {
             server.run();
             return 0;
         }
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        if (ink::ErgoConfig::is_ergo_model_dir(model_dir)) {
+            if (served_name == "Inkling-2-Mini") served_name = "Amazon-Ergo";
+            ink::Tokenizer tok;
+            std::string tok_path = model_dir + "/tokenizer.json";
+            tok.load(tok_path);
+            tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+
+            ink::ErgoModel emodel;
+            if (vram_budget_gb > 0.0) {
+                emodel.vram_expert_budget_bytes = (size_t)(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            emodel.load(model_dir, max_seq, max_chunk, max_slots);
+
+            if (!default_temp_explicit) default_temp = 1.0f;
+            if (!default_top_p_explicit) default_top_p = 0.99f;
+
+            ink::OpenAIServer<ink::ErgoModel> server(
+                emodel, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k);
+            server.set_prefill_scout(scout_cfg);
+            server.run();
+            return 0;
+        }
+#endif
 #endif // !WARPGRID_NO_CUDA
         {
             const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
@@ -1067,6 +1152,7 @@ int main(int argc, char** argv) {
                 o.max_chunk = max_chunk;
                 o.max_slots = max_slots;
                 o.cpu_threads = cpu_threads;
+                o.cpu_pin = cpu_pin;
                 o.kv_int4 = kv_int4;
                 o.kv_q8 = kv_q8;
                 o.bench_mode = bench_mode;
@@ -1094,6 +1180,8 @@ int main(int argc, char** argv) {
                 o.dashboard_cors_origin = dashboard_cors_origin;
                 o.use_vulkan = use_vulkan;
                 o.vulkan_device = vulkan_device;
+                o.vulkan_devices = vulkan_devices;
+                o.tp_force = tp_force;
                 o.vulkan_budget_gb = vram_budget_gb;
                 o.ram_budget_gb = ram_budget_gb;
                 o.kv_budget_gb = kv_budget_gb;
@@ -1110,7 +1198,7 @@ int main(int argc, char** argv) {
             (void)local_kv_fp8; (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
-            (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k;
+            (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +

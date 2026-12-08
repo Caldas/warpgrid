@@ -401,6 +401,8 @@ struct Qwen4MetalMemoryPlanInput {
     bool nvme_ple_env_val = false;
     bool nvme_embed_env_set = false;
     bool nvme_embed_env_val = false;
+    bool kv_nvme_env_set = false;
+    bool kv_nvme_env_val = false;
     bool hybrid_flag = false;
     bool no_hybrid_flag = false;
     double vram_budget_gb = 0.0;
@@ -411,6 +413,7 @@ struct Qwen4MetalMemoryPlan {
     bool fp8_dense = false;
     bool nvme_embed = false;
     bool nvme_ple = false;
+    bool kv_nvme = false;
     bool enable_cold_moe = false;
     bool budget_impossible = false;
     int num_resident_moe_layers = 40;
@@ -436,6 +439,17 @@ inline double estimate_qwen4_metal_kv_gib(const Qwen4MetalMemoryPlanInput& in, i
         2.0 * (double)seq * (double)in.num_kv_heads * (double)in.head_dim * 2.0 +
         (double)(seq / cr + 2) * (double)in.indexer_head_dim * 2.0);
     return ((double)slots * (lin_per_slot + full_per_slot)) / kGiB;
+}
+
+inline double estimate_qwen4_metal_kv_nvme_gib(const Qwen4MetalMemoryPlanInput& in, int slots, int seq) {
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    const int cr = std::max(1, in.indexer_compress_ratio);
+    const double lin_per_slot = (double)in.num_linear_layers * (
+        (double)in.linear_num_value_heads * (double)in.linear_key_head_dim * (double)in.linear_value_head_dim * 4.0 +
+        3.0 * 8192.0 * 2.0);
+    const double idx_per_slot = (double)in.num_full_layers * (
+        (double)(seq / cr + 2) * (double)in.indexer_head_dim * 2.0);
+    return ((double)slots * (lin_per_slot + idx_per_slot)) / kGiB + 0.06;
 }
 
 inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanInput& in) {
@@ -506,15 +520,20 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
             return plan;
         }
         plan.avail_kv_gib = std::max(min_kv_gib, budget_gib - full_weight_gib);
-        while (plan.final_slots > 1 &&
-               estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+        const bool auto_kv_nvme = (in.requested_seq > 131072) &&
+                                  (estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib);
+        plan.kv_nvme = in.kv_nvme_env_set ? in.kv_nvme_env_val : auto_kv_nvme;
+        auto est_kv = [&](int s, int l) -> double {
+            return plan.kv_nvme ? estimate_qwen4_metal_kv_nvme_gib(in, s, l)
+                                : estimate_qwen4_metal_kv_gib(in, s, l);
+        };
+        while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
             plan.final_slots -= 1;
         }
-        while (plan.final_seq > 2048 &&
-               estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+        while (plan.final_seq > 2048 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
             plan.final_seq = std::max(2048, plan.final_seq / 2);
         }
-        plan.est_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
+        plan.est_kv_gib = est_kv(plan.final_slots, plan.final_seq);
         plan.est_total_gib = full_weight_gib + plan.est_kv_gib;
         return plan;
     }
@@ -549,15 +568,21 @@ inline Qwen4MetalMemoryPlan plan_qwen4_metal_memory(const Qwen4MetalMemoryPlanIn
         : std::max(min_kv_gib, std::min(leftover_total_gib * 0.25, 2.0));
     plan.avail_kv_gib = std::min(std::max(min_kv_gib, leftover_total_gib - min_pool_gib), kv_cap_gib);
 
-    while (plan.final_slots > 1 &&
-           estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+    const bool auto_kv_nvme = (in.requested_seq > 131072) &&
+                              (estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib);
+    plan.kv_nvme = in.kv_nvme_env_set ? in.kv_nvme_env_val : auto_kv_nvme;
+    auto est_kv = [&](int s, int l) -> double {
+        return plan.kv_nvme ? estimate_qwen4_metal_kv_nvme_gib(in, s, l)
+                            : estimate_qwen4_metal_kv_gib(in, s, l);
+    };
+
+    while (plan.final_slots > 1 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
         plan.final_slots -= 1;
     }
-    while (plan.final_seq > 2048 &&
-           estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
+    while (plan.final_seq > 2048 && est_kv(plan.final_slots, plan.final_seq) > plan.avail_kv_gib) {
         plan.final_seq = std::max(2048, plan.final_seq / 2);
     }
-    plan.est_kv_gib = estimate_qwen4_metal_kv_gib(in, plan.final_slots, plan.final_seq);
+    plan.est_kv_gib = est_kv(plan.final_slots, plan.final_seq);
 
     double pool_budget_gib = std::max(min_pool_gib, budget_gib - resident_no_moe_gib - plan.est_kv_gib);
     // When --low-mem is explicitly used on a large-RAM machine without --vram-budget, cap pool to ~6.5 GiB

@@ -1,0 +1,345 @@
+[suite]
+version = 1
+ladder = [1, 8, 32, 64]
+
+[[suite.history]]
+version = 1
+corpus_digest = "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4"
+
+[compiler.cpp]
+cmd = ["c++", "-std=c++20", "-fsyntax-only", "-x", "c++", "{src}"]
+suffix = ".cpp"
+
+[compiler.python]
+cmd = ["python3", "-m", "py_compile", "{src}"]
+suffix = ".py"
+
+[compiler.rust]
+cmd = ["rustc", "--edition=2021", "--crate-type=lib", "--emit=metadata", "--out-dir", "{tmp}", "{src}"]
+suffix = ".rs"
+
+[compiler.go]
+cmd = ["go", "vet", "{src}"]
+suffix = ".go"
+
+[[corpus]]
+id = "prose-bandwidth"
+kind = "prose"
+path = "corpus/prose/bandwidth.txt"
+sha256 = "6dd390d98f368058fc373f9e302b24ad3316bb21e8bcf18a324898291c1a5a27"
+
+[[corpus]]
+id = "prose-speculative"
+kind = "prose"
+path = "corpus/prose/speculative.txt"
+sha256 = "e4ad81272f8239e1f0820940d6e9baf47b91763f9fb8d43c7dc45c4c9783d0a8"
+
+[[corpus]]
+id = "prose-moe-history"
+kind = "prose"
+path = "corpus/prose/moe_history.txt"
+sha256 = "33744f1d858963689a488d1de4b0236f89bd91eee4fa63119af44e21ff6cfd28"
+
+[[corpus]]
+id = "prose-kv-tradeoffs"
+kind = "prose"
+path = "corpus/prose/kv_tradeoffs.txt"
+sha256 = "56373f442f641546c3591007d879faec4250e8105111375899fe2be60db6fff5"
+
+[[corpus]]
+id = "code-cpp-spsc-ring"
+kind = "code"
+lang = "cpp"
+path = "corpus/code/cpp_spsc_ring.txt"
+sha256 = "67490d56c7db0d4e8488319da67d9c3ad005b5dfb78817a1b0cdc04bac436cc7"
+
+[[corpus]]
+id = "code-cpp-lru-cache"
+kind = "code"
+lang = "cpp"
+path = "corpus/code/cpp_lru_cache.txt"
+sha256 = "812da647ad73a953ebd7343e38c247fedfdbe77cbe72f69036ab445ac6942d71"
+
+[[corpus]]
+id = "code-py-async-backoff"
+kind = "code"
+lang = "python"
+path = "corpus/code/py_async_backoff.txt"
+sha256 = "c30351a80553d5e89dfddcfa99e4b503563f836c914db848afafa7b3ff8fad21"
+
+[[corpus]]
+id = "code-rust-bst"
+kind = "code"
+lang = "rust"
+path = "corpus/code/rust_bst.txt"
+sha256 = "b453f7484f1a4d58dc204a5c5811d21e4217c27c97e1dbd88e31618912eba36d"
+
+[[corpus]]
+id = "code-go-worker-pool"
+kind = "code"
+lang = "go"
+path = "corpus/code/go_worker_pool.txt"
+sha256 = "4003f02090ca4f7aea0bdfcdc0a987c8187a959127f18641c66df0f9053aea58"
+
+[[workload]]
+id = "prose"
+kind = "prose"
+prompts = ["prose-bandwidth", "prose-speculative", "prose-moe-history", "prose-kv-tradeoffs"]
+max_tokens = 128
+max_seq_len = 2048
+
+[[workload]]
+id = "code"
+kind = "code"
+prompts = ["code-cpp-spsc-ring", "code-cpp-lru-cache", "code-py-async-backoff", "code-rust-bst", "code-go-worker-pool"]
+max_tokens = 1024
+max_seq_len = 4096
+
+[[tier]]
+id = "mini"
+title = "Mini boxes (up to 32 GB)"
+workloads = ["prose", "code"]
+
+[[tier]]
+id = "desktop"
+title = "Desktop and workstation boxes"
+workloads = ["prose", "code"]
+
+[[tier]]
+id = "desktop-cluster"
+title = "Desktop clusters (multi-node)"
+workloads = ["prose", "code"]
+
+[[tier]]
+id = "datacenter"
+title = "Datacenter accelerators"
+workloads = ["prose", "code"]
+
+[[build]]
+id = "qwen4-35b-a3b-nvfp4"
+model = "Qwen4-35B-A3B"
+quant = "NVFP4"
+weights_gib = 43.7
+kv_bytes_per_token = 20480
+state_bytes_per_slot = 64487424
+modes = ["lossless", "fast-fp8", "dflash2"]
+
+[[build]]
+id = "qwen4-35b-a3b-q3"
+model = "Qwen4-35B-A3B"
+quant = "Q3_G32_SYM_FP8"
+weights_gib = 32.78
+resident_gib = 7.73
+kv_bytes_per_token = 20480
+state_bytes_per_slot = 64487424
+modes = ["lossless", "fast-fp8"]
+
+[[build]]
+id = "qwen4-35b-a3b-q2"
+model = "Qwen4-35B-A3B"
+quant = "Q2_G32_SYM_FP8"
+weights_gib = 29.03
+resident_gib = 9.96
+kv_bytes_per_token = 20480
+state_bytes_per_slot = 64487424
+modes = ["lossless"]
+
+[[build]]
+id = "inkling-2-mini-nvfp4"
+model = "Inkling-2-Mini"
+quant = "NVFP4"
+weights_gib = 19.2
+kv_bytes_per_token = 32768
+state_bytes_per_slot = 167772160
+modes = ["lossless", "fast-fp8", "dflash2", "kv-int4"]
+
+[[build]]
+id = "inkling-2-mini-q3"
+model = "Inkling-2-Mini"
+quant = "Q3Core/Q2Outer"
+weights_gib = 11.54
+kv_bytes_per_token = 12780
+state_bytes_per_slot = 167772160
+modes = ["lossless", "kv-int4"]
+
+[[build]]
+id = "inkling-2-mini-q3-hybrid"
+model = "Inkling-2-Mini"
+quant = "Q3_G64 (VRAM+RAM+NVMe)"
+weights_gib = 12.9
+resident_gib = 3.75
+kv_bytes_per_token = 12780
+state_bytes_per_slot = 167772160
+modes = ["lossless", "kv-int4", "dflash2"]
+
+[[box]]
+id = "macmini-m4-16gb"
+tier = "mini"
+title = "Apple M4 Mac mini 16 GB"
+chip = "Apple M4"
+backend = "metal"
+memory_gib = 16
+usable_gib = 14
+bandwidth_gbs = 99.22
+status = "measured"
+builds = ["qwen4-35b-a3b-q3", "qwen4-35b-a3b-q2", "inkling-2-mini-q3"]
+recipes = { "qwen4-35b-a3b-q3" = "recipes/qwen4/macmini-16gb-q3.sh", "qwen4-35b-a3b-q2" = "recipes/qwen4/macmini-16gb-q2.sh", "inkling-2-mini-q3" = "recipes/inkling/macmini-16gb-q3.sh" }
+modes = { "qwen4-35b-a3b-q3" = ["lossless", "fast-fp8"], "qwen4-35b-a3b-q2" = ["lossless"], "inkling-2-mini-q3" = ["kv-int4"] }
+
+[[box]]
+id = "rtx-4050-laptop-6gb"
+tier = "mini"
+title = "NVIDIA RTX 4050 Laptop 6 GB"
+chip = "AD107 (sm_89)"
+backend = "cuda"
+memory_gib = 6
+usable_gib = 6
+status = "measured"
+builds = ["inkling-2-mini-q3-hybrid"]
+modes = { "inkling-2-mini-q3-hybrid" = ["kv-int4"] }
+
+[[box]]
+id = "m5max-64gb"
+tier = "desktop"
+title = "Apple M5 Max 64 GB"
+chip = "Apple M5 Max"
+backend = "metal"
+memory_gib = 64
+usable_gib = 48
+status = "untested"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
+
+[[box]]
+id = "m5max-128gb"
+tier = "desktop"
+title = "Apple M5 Max 128 GB"
+chip = "Apple M5 Max"
+backend = "metal"
+memory_gib = 128
+usable_gib = 100
+bandwidth_gbs = 477.17
+status = "measured"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
+
+[[box]]
+id = "mac-studio-m4max-128gb"
+tier = "desktop"
+title = "Apple Mac Studio M4 Max 128 GB"
+chip = "Apple M4 Max"
+backend = "metal"
+memory_gib = 128
+usable_gib = 100
+status = "untested"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
+
+[[box]]
+id = "mac-studio-m3ultra-512gb"
+tier = "desktop"
+title = "Apple Mac Studio M3 Ultra 512 GB"
+chip = "Apple M3 Ultra"
+backend = "metal"
+memory_gib = 512
+usable_gib = 384
+status = "untested"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/m5max-128gb.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/m5max-128gb.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2", "kv-int4"] }
+
+[[box]]
+id = "dgx-spark-128gb"
+tier = "desktop"
+title = "NVIDIA DGX Spark (GB10) 128 GB"
+chip = "NVIDIA GB10 (sm_121a)"
+backend = "cuda"
+memory_gib = 121.69
+usable_gib = 105
+bandwidth_gbs = 222.30
+status = "measured"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/dgx-spark.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/dgx-spark.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
+
+[[box]]
+id = "ai-max-395-128gb"
+tier = "desktop"
+title = "Beelink AMD Ryzen AI Max+ 395 128 GB"
+chip = "AMD Ryzen AI Max+ 395 (gfx1151)"
+backend = "rocm"
+memory_gib = 128
+usable_gib = 96
+status = "untested"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
+
+[[box]]
+id = "dgx-spark-tp2"
+tier = "desktop-cluster"
+title = "2x NVIDIA DGX Spark (TP=2, RoCE)"
+chip = "NVIDIA GB10 (sm_121a)"
+backend = "cuda"
+memory_gib = 121.69
+nodes = 2
+usable_gib = 210
+status = "measured"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/dgx-spark-tp2.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/dgx-spark-tp2.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
+
+[[box]]
+id = "mac-studio-tb5-pair"
+tier = "desktop-cluster"
+title = "2x Apple Mac Studio M3 Ultra 512 GB (Thunderbolt 5)"
+chip = "Apple M3 Ultra"
+backend = "metal"
+memory_gib = 512
+nodes = 2
+usable_gib = 768
+status = "planned"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
+
+[[box]]
+id = "ai-max-395-pair"
+tier = "desktop-cluster"
+title = "2x Beelink AMD Ryzen AI Max+ 395 128 GB"
+chip = "AMD Ryzen AI Max+ 395 (gfx1151)"
+backend = "rocm"
+memory_gib = 128
+nodes = 2
+usable_gib = 192
+status = "planned"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
+
+[[box]]
+id = "rtx-pro-6000-96gb"
+tier = "datacenter"
+title = "NVIDIA RTX PRO 6000 Blackwell 96 GB"
+chip = "NVIDIA GB202 (sm_120a)"
+backend = "cuda"
+memory_gib = 96
+usable_gib = 94.97
+bandwidth_gbs = 1451.99
+status = "measured"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/rtx-pro-6000.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/rtx-pro-6000.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }
+
+[[box]]
+id = "mi350x-288gb"
+tier = "datacenter"
+title = "AMD Instinct MI350X 288 GB"
+chip = "AMD MI350X (gfx950)"
+backend = "rocm"
+memory_gib = 288
+usable_gib = 280
+status = "measured"
+builds = ["qwen4-35b-a3b-nvfp4", "inkling-2-mini-nvfp4"]
+recipes = { "qwen4-35b-a3b-nvfp4" = "recipes/qwen4/mi350x-rocm.sh", "inkling-2-mini-nvfp4" = "recipes/inkling/mi350x-rocm.sh" }
+modes = { "qwen4-35b-a3b-nvfp4" = ["lossless", "fast-fp8", "dflash2"], "inkling-2-mini-nvfp4" = ["lossless", "fast-fp8", "dflash2"] }

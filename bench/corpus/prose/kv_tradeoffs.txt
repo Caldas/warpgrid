@@ -1,0 +1,1 @@
+Summarise the trade-offs between storing a key-value cache in BF16, FP8 and 4-bit formats for long-context inference, with one practical recommendation for each format.

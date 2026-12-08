@@ -1150,7 +1150,7 @@ static void test_server_http_routing_auth_and_dashboard() {
     // /health is public, carries the dashboard CORS headers.
     auto h = cov::http_req(port, "GET", "/health");
     EXPECT_EQ(h.status, 200);
-    EXPECT_TRUE(h.body == "{\"status\":\"ok\"}");
+    EXPECT_TRUE(h.body == ink::format_health_json());
     EXPECT_TRUE(h.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
     EXPECT_TRUE(h.headers.find("Vary: Origin") != std::string::npos);
 
@@ -1172,7 +1172,9 @@ static void test_server_http_routing_auth_and_dashboard() {
     EXPECT_EQ(cov::http_req(port, "GET", "/status").status, 401);
     auto st = cov::http_req(port, "GET", "/status", "", key_hdr);
     EXPECT_EQ(st.status, 200);
-    EXPECT_TRUE(json::parse(st.body).contains("requests"));
+    auto st_json = json::parse(st.body);
+    EXPECT_TRUE(st_json.contains("requests"));
+    EXPECT_EQ(st_json["version"].as_str(), std::string(ink::warpgrid_version()));
     auto me = cov::http_req(port, "GET", "/metrics", "", key_hdr);
     EXPECT_EQ(me.status, 200);
     EXPECT_TRUE(me.headers.find("text/plain; version=0.0.4") != std::string::npos);

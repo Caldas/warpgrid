@@ -1,0 +1,196 @@
+{
+  "box": "rtx-4050-laptop-6gb",
+  "build": "inkling-2-mini-q3-hybrid",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-05",
+  "notes": [
+    "kv-int4+uva: integration with a UVA=ON pinned RAM pool, a regression; measured before the !4 fix, exact commit not recorded; 175.87 ms/tok at 131K.",
+    "kv-int4+dma3: UVA=OFF on PCIe + 3-engine async CPU+DMA (!4 a54a754); 76.99 ms/tok at 131K.",
+    "kv-int4+mmap-direct: fast-head / VRAM pass, tier 3 = mmap-direct (ram_miss=0) (!4 a54a754); 68.90 ms/tok at 131K.",
+    "kv-int4+dflash2-k4: DFlash 2 drafter k=4, 60.0% accept, mean_a=3.40 (!2 + !4); 42.83 ms/tok at 131K.",
+    "kv-int4+dflash2-k5: rerun with k=5: 48.8% accept at 131K; 65.8% accept, mean_a=4.27 at 16K. The k=4 rerun at 16K gave 27.09 tok/s.",
+    "kv-int4+dflash2-k4+snapshots: median calibration + num_snapshots=2 (+0 VRAM pinned RAM) + THP fix, 61.5% accept, mean_a=3.46, 1.04 s warm load; its 16K figure is from a cold OS cache (!4 a54a754).",
+    "At 16K the KV is 0.34 GiB, leaving 983–991 VRAM experts (3.19–3.22 GiB) without DFlash 2 or 666–667 (2.16 GiB) with it.",
+    "Q3_G64 checkpoint (3.32 MiB expert slot), --max-slots 1, --no-vision, auto --low-mem; 17 × 19 prompt (31 tokens, 36 with DFlash 2), every run reached 323. Decode token counts differ between rows (63, 101, 85, 124, 127): compare as trends, not exact A/B pairs.",
+    "sm_89 lacks Blackwell FP4/MXFP8 tensor cores, so the engine loads head FP8+BF16; the gain does not come from an NVFP4 head."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 5.69
+      },
+      "mode": "kv-int4+uva",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "685/3072, 2.22 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 19.21
+      },
+      "mode": "kv-int4+uva",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 12.99
+      },
+      "mode": "kv-int4+dma3",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "685/3072, 2.22 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 17.64
+      },
+      "mode": "kv-int4+dma3",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 14.51
+      },
+      "mode": "kv-int4+mmap-direct",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "693/3072, 2.25 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 25.82
+      },
+      "mode": "kv-int4+mmap-direct",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 23.35
+      },
+      "mode": "kv-int4+dflash2-k4",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "368/3072, 1.19 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 21.37
+      },
+      "mode": "kv-int4+dflash2-k4",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 22.14
+      },
+      "mode": "kv-int4+dflash2-k5",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "368/3072, 1.19 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 32.87
+      },
+      "mode": "kv-int4+dflash2-k5",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 27.09
+      },
+      "mode": "kv-int4+dflash2-k4",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k-k4-rerun"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 25.71,
+        "load_s": 1.04
+      },
+      "mode": "kv-int4+dflash2-k4+snapshots",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "368/3072, 1.19 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 18.0
+      },
+      "mode": "kv-int4+dflash2-k4+snapshots",
+      "shape": {
+        "max_seq_len": 16384
+      },
+      "workload": "decode-16k"
+    }
+  ],
+  "schema": 1,
+  "source": "docs/COMMUNITY_BENCHMARKS.md (hand-written, before the suite), §2.1 hill-climb table (!4 steps)",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "a54a754",
+    "version": "v0.7.0-10-ga54a754"
+  }
+}

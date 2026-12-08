@@ -1,0 +1,50 @@
+{
+  "box": "macmini-m4-16gb",
+  "build": "qwen4-35b-a3b-q3",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Offload auto-enabled by --max-seq-len 524288; prompts below 131K; wall times 58.9 s (6K) and 154.2 s (18K).",
+    "Recovered needles: TG-49281 (6,045 tokens, 15% depth) and Pistachio gelato (18,190 tokens, 35% depth)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 6045,
+        "niah_pass": 1,
+        "niah_total": 1
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "max_seq_len": 524288,
+        "needle_depth": "15%"
+      },
+      "workload": "niah-6k"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 18190,
+        "niah_pass": 1,
+        "niah_total": 1
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "max_seq_len": 524288,
+        "needle_depth": "35%"
+      },
+      "workload": "niah-18k"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), small-box NIAH",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "34ac462",
+    "version": "v0.7.5-23-g34ac462"
+  }
+}

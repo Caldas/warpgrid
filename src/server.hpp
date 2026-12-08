@@ -27,7 +27,25 @@
 #include <thread>
 #include <vector>
 
+#if defined(__has_include)
+#if __has_include("version_stamp.hpp")
+#include "version_stamp.hpp"
+#endif
+#endif
+
 namespace ink {
+
+inline const char* warpgrid_version() {
+#ifdef WARPGRID_VERSION
+    return WARPGRID_VERSION;
+#else
+    return "dev";
+#endif
+}
+
+inline std::string format_health_json() {
+    return std::string("{\"status\":\"ok\",\"version\":") + json::escape_str(warpgrid_version()) + "}";
+}
 
 template <typename> struct member_fn_owner;
 template <typename C, typename R, typename... A>
@@ -1342,8 +1360,6 @@ class OpenAIServer {
         st->seed = sp.seed;
         st->rng.seed(st->seed);
         st->think_tracker.budget = sp.thinking_budget;
-        st->think_tracker.thinking_id = tok_.thinking_id;
-        st->think_tracker.end_message_id = tok_.end_message_id;
         st->dry_tracker.multiplier = sp.dry_multiplier;
         st->dry_tracker.base = sp.dry_base;
         st->dry_tracker.allowed_length = sp.dry_allowed_length;
@@ -1369,6 +1385,9 @@ class OpenAIServer {
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
         st->prompt_ids = tok_.encode_chat(req, img_counts.empty() ? nullptr : &img_counts);
+        st->think_tracker.configure(
+            tok_.thinking_id, tok_.thinking_end_id, tok_.end_message_id,
+            tok_.prompt_opens_thinking(st->prompt_ids));
         if (prefill_scout_.enabled() && st->images.empty()) {
             auto scout_res = prefill_scout_.prune(st->prompt_ids);
             if (scout_res.applied) {
@@ -1944,7 +1963,7 @@ class OpenAIServer {
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
         } else if (method == "GET" && path == "/health") {
-            send_json(fd, 200, "{\"status\":\"ok\"}", cors);
+            send_json(fd, 200, format_health_json(), cors);
         } else if (method == "GET" && path == "/status") {
             send_json(fd, 200, metrics_.format_status_json(), cors);
         } else if (method == "GET" && path == "/metrics") {
@@ -2021,7 +2040,7 @@ public:
                        }
                    }(),
                    m.max_slots, m.max_seq_len, !m.dflash2_dir.empty(),
-                   parse_http_url(otlp_endpoint).valid),
+                   parse_http_url(otlp_endpoint).valid, warpgrid_version()),
           otlp_(otlp_endpoint) {}
 
     ~OpenAIServer() {
@@ -2049,14 +2068,15 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
-                port_, served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
+                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
                 dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
                 default_temp_, default_top_p_, default_top_k_, default_min_p_,
                 default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
                 verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
                 loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
                 default_thinking_budget_);
+        fflush(stderr);
         while (true) {
             int cfd = ::accept(sfd, nullptr, nullptr);
             if (cfd < 0) continue;

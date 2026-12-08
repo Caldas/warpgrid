@@ -273,6 +273,7 @@ RuntimeProfile collect_runtime_profile(const ModelT& model) {
 class ServerMetrics {
     std::string model_name_;
     std::string backend_;
+    std::string version_;
     int max_slots_;
     int max_seq_len_;
     bool dflash2_enabled_;
@@ -483,9 +484,11 @@ class ServerMetrics {
 
 public:
     ServerMetrics(std::string model_name, std::string backend, int max_slots,
-                  int max_seq_len, bool dflash2_enabled, bool otlp_enabled)
+                  int max_seq_len, bool dflash2_enabled, bool otlp_enabled,
+                  std::string version = "")
         : model_name_(std::move(model_name)),
           backend_(std::move(backend)),
+          version_(std::move(version)),
           max_slots_(std::max(1, max_slots)),
           max_seq_len_(max_seq_len),
           dflash2_enabled_(dflash2_enabled),
@@ -629,6 +632,7 @@ public:
             ? (100.0 * (double)s.kv_blocks_used / (double)s.kv_blocks_total) : 0.0;
 
         json::Value root;
+        root["version"] = json::Value{json::Value::String, false, 0, version_};
         root["model"] = json::Value{json::Value::String, false, 0, model_name_};
         root["backend"] = json::Value{json::Value::String, false, 0, backend_};
         root["uptime_s"] = json::Value{json::Value::Number, false, uptime_s};

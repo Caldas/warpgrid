@@ -7,7 +7,7 @@
 </h3>
 
 <p align="center">
-  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · GPU-Native DRY · 262K Context</strong>
+  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · 2-Tier Loop Defense · Daemon Lifecycle CLI · 262K Context</strong>
 </p>
 
 ---
@@ -26,23 +26,26 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 
 ---
 
-## Reference Benchmarks — `Qwen4-35B-A3B` Across 5 Platforms (`v0.7.0`)
+## Reference Benchmarks — `Qwen4-35B-A3B` Across 5 Platforms (`v0.7.5+`)
 
-Measured end-to-end on **`warpgrid v0.7.0`** serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (and `Q3_G32_SYM_FP8` on 16 GB Apple Silicon) across all 5 supported platforms from a single C++20 codebase — **lossless by default**, DRY OFF (`0.0`) by default, with opt-in `--fast-fp8` / `--draft-nvfp4`:
+> See **[BENCHMARKS.md](BENCHMARKS.md)** for full like-for-like concurrency ladders (`c=1/8/32/64`, lossless & `--fast-fp8`, no-spec & `DFlash 2 k=7`), exact methodology, and Apple M5 Max Metal 4 concurrent hill-climb results (**6.0×** Qwen4 / **+33%** Inkling at `c=64`).
 
-| Platform | Backend / Build | Decode | Prefill / TTFT | Highlights & Recipe |
+Measured end-to-end on **`warpgrid v0.7.5+`** serving `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (and `Q3_G32_SYM_FP8` on 16 GB Apple Silicon) across all 5 supported platforms from a single C++20 codebase — **lossless by default**, official Qwen4 sampling defaults (`temp=1.0, top_p=0.95, top_k=20, min_p=0.0, DRY=0.0`), with opt-in `--fast-fp8` / `--draft-nvfp4`:
+
+| Platform | Backend / Build | Decode | Batched / Prefill | Highlights & Recipe |
 |---|---|---:|---:|---|
-| **NVIDIA RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120a` | **214.5 tok/s** `c=1` (`176.9` prose @ `T=0.7`)<br>**318–325 tok/s** `c=4` | **~7,700 tok/s** prefill | GPU-side sampled verify (zero PCIe logit stall), CUDA-Graph batched verify (`B=2..8`), stochastic DFlash 2 · [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) |
-| **AMD Instinct MI350X (288 GB)** | ROCm / HIP `gfx950` | **152.7 tok/s** lossless BF16 (`149.7` DFlash 2 `k=5`) | **1,404.3 tok/s** (4K) | CDNA 4 MFMA16 grouped MoE, GQA-8 sparse attn, HIP-Graph DFlash 2 (`1.70×` decode, `1.63×` prefill) · [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) |
-| **2× NVIDIA DGX Spark (`TP=2`, 256 GB)** | CUDA `sm_121a` | **100.2 tok/s** @ 19K warm (`262K` ctx) | **3,383 tok/s** (19K cold, `5.86 s`) | Multi-node Direct RoCE RDMA `TP=2`, batch-adaptive DFlash 2, opt-in `--draft-nvfp4` · [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) |
-| **Apple M5 Max (128 GB)** | Apple Metal 4 | **104.8 tok/s** (`DFlash 2 k=5`, `--fast-fp8`)<br>**86.3 tok/s** @ 16K · **74.7 tok/s** lossless | **1,832.5 tok/s** (16K cold)<br>**102.6 ms** 16K warm TTFT | Metal 4 MPP64 grouped MoE, Split-K FlashDecoding (`3.29×` @ 16K), budgeted RadixPrefixCache (`~350×` warm TTFT) · [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) |
-| **Apple M4 Mac mini (16 GB)** | Apple Metal (`Q3_G32`) | **13.6–14 tok/s** (`Q3_G32`, **5/5 tool-call PASS**)<br>**30.3 tok/s** (`Q2_G32` 100% RAM) | **2.90 s** cold load (`16K` ctx) | `Q3_G32_SYM_FP8` (`3.25 bpw`, `cos=0.986`, `69.5%` experts in `8.47 GiB` wired LRU, zero swap) · [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) |
+| **AMD Instinct MI350X (288 GB)** | ROCm / HIP `gfx950` | **230.4 tok/s** lossless `c=1`<br>**251.3 tok/s** `--fast-fp8` `c=1` | **3,089.7 tok/s** SSE `c=64` lossless (**4,554.6** pure dec)<br>**7,214.0 / 7,863.6** steady-state GPU `c=64` | CDNA 4 MFMA16 grouped MoE, GQA-8 sparse attn, HIP-Graph DFlash 2 · [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) |
+| **NVIDIA RTX PRO 6000 Blackwell (96 GB)** | CUDA `sm_120a` | **189.5 tok/s** lossless `c=1`<br>**278.1 tok/s** `--fast-fp8` `c=1`<br>**302.3 tok/s** DF2 `k=7` `--fast-fp8` | **1,806.1 tok/s** SSE `c=64` lossless (**2,144.6** pure dec)<br>**2,076.9 tok/s** SSE `c=64` `--fast-fp8` (**2,505.8** pure dec) | Wave-2 `sm_120a` kernels, batched QSA sparse attn, CUDA-Graph verify (`B=2..64`), stochastic DFlash 2 · [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) |
+| **1× NVIDIA DGX Spark (`TP=1`, 128 GB)** | CUDA `sm_121a` | **96.9 tok/s** Rust / **123.8 tok/s** JSON (`--fast-fp8`, DF2 `k=7`)<br>**94.4 tok/s** CLI `--fast-fp8` (`40.6` lossless) | **346.6 / 529.7** SSE/pure `c=64` lossless (**409.6 / 638.7** `--fast-fp8`)<br>**6,300.1 tok/s** (15.3K cold prefill) | W4A4 small-M TC, Split-K HC TC, L2-cached MoE, `chunk=4096/8192` · [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) |
+| **2× NVIDIA DGX Spark (`TP=2`, 256 GB)** | CUDA `sm_121a` | **155.0–166.6 tok/s** Rust (`17.9 ms/step`)<br>**226.7–267.3 tok/s** JSON (`--fast-fp8`, DF2 `k=7`) | **497.6 / 808.5** SSE/pure `c=64` lossless (**572.0 / 961.9** `--fast-fp8`)<br>**7,781.5 tok/s** (30K–35K cold prefill) | Multi-block fused Direct RoCE RDMA `TP=2`, W4A4 small-M TC, Split-K HC TC, L2-cached MoE · [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) |
+| **Apple M5 Max (128 GB)** | Apple Metal 4 | **78.7 tok/s** lossless / **106.2 tok/s** `--fast-fp8` `c=1`<br>**123.4 tok/s** DF2 `k=7` `--fast-fp8` | **241.0 / 403.9** SSE/pure `c=64` lossless (**6.0×**)<br>**276.9 / 432.5** SSE/pure `c=64` `--fast-fp8` (**4.9×**) | Single-CB batched decode, concurrent GDN + Full Attn, `dedup` MoE (`T<=64`), `--ssd-cache` · [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) |
+| **Apple M4 Mac mini (16 GB)** | Apple Metal (`Q3_G32`) | **13.5 tok/s** HTTP / **15.8 tok/s** pure (`Q3_G32`, **5/5 tool-call PASS**)<br>**30.3 tok/s** (`Q2_G32` 100% RAM) | **131K ctx** (`--ssd-cache`)<br>**2.90 s** cold load (`16K` ctx) | `Q3_G32_SYM_FP8` (`3.25 bpw`, `cos=0.986`, wired LRU + NVMe `--ssd-cache`, zero swap) · [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) |
 
 ---
 
 ## Reference Benchmarks (NVIDIA DGX Spark — GB10, `sm_121a`)
 
-Measured end-to-end on **`warpgrid v0.5.1`** (`pread`-staged GPU loader) serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **GPU-native DRY ON by default**, **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`):
+Measured end-to-end on **`warpgrid v0.5.1`** (`pread`-staged GPU loader) serving official `thinkingmachines/Inkling-2-Mini` (`ed40e7da`) + `incoai/Inkling-2-Mini-DFlash2` (`4f9088ea`) with **24–48 concurrent slots × 262,144 max context**, and **30/30 Quality Guard PASS** on a standard multi-workload HTTP/SSE benchmark harness (`cmpbench.sh`). *(Note: as of `v0.7.5`, DRY is **OFF (`0.0`) by default** for coding safety — preventing identifier corruption — and Inkling uses official `temp=1.0, top_p=1.0, top_k=0, reasoning_effort=0.9` with 2-tier model-agnostic loop defense.)*
 
 ### 1× &amp; 2× DGX Spark Benchmarks (`v0.5.1`, `--fast-fp8`)
 
@@ -147,17 +150,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a prebuilt binary** from [GitHub Releases (`v0.5.2`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.2):
-
-```bash
-# macOS Apple Silicon (arm64, macOS 15+, Metal)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.2/warpgrid-v0.5.2-macos-arm64.tar.gz | tar -xz
-
-# NVIDIA DGX Spark (Linux aarch64, GB10 sm_121a, CUDA 13.0)
-curl -fL https://github.com/cglab-public/warpgrid/releases/download/v0.5.2/warpgrid-v0.5.2-linux-aarch64-dgx-spark-cuda13.tar.gz | tar -xz
-```
-
-*(Checksums are included in `SHA256SUMS.txt` on the [release page](https://github.com/cglab-public/warpgrid/releases/tag/v0.5.2).)*
+**Option A — Download a release** from [GitHub Releases (`v0.7.5`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.7.5) or [GitLab Releases (`v0.7.5`)](https://gitlab.com/opensource_cglab/warpgrid/-/releases/v0.7.5). Prebuilt binaries from earlier releases (`v0.5.2`) are also archived on GitHub Releases.
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
@@ -227,8 +220,19 @@ uv run --with numpy python3 scripts/inkling/quantize_q2.py \
   --drop-vision
 ```
 
+```bash
+# Background daemon lifecycle management (v0.7.5+):
+./warpgrid --version
+./warpgrid start   --instance my-model --model ./Inkling-2-Mini --dflash2 ./Inkling-2-Mini-DFlash2 --draft-k 7 --port 8888 --dashboard --start-timeout-ms 120000
+./warpgrid list    # (or: ./warpgrid ps) list all instances in ~/.warpgrid
+./warpgrid status  # [--instance my-model | --all]
+./warpgrid logs    --instance my-model --tail 50 -f
+./warpgrid restart --instance my-model [--api-key <key>]
+./warpgrid stop    --instance my-model
+```
+
 Endpoints (see [OBSERVABILITY.md](OBSERVABILITY.md) for Prometheus, Datadog, and OpenTelemetry setup):
-- `GET /health` *(always unauthenticated for liveness probes)*
+- `GET /health` *(always unauthenticated for liveness probes; returns `{"status":"ok","version":"..."}`)*
 - `GET /status` (live JSON snapshot: active/pending requests, per-slot KV occupancy, prefix-cache hit ratio, decode `tok/s`, DFlash 2 `mean_a`)
 - `GET /metrics` (Prometheus / Datadog OpenMetrics text format)
 - `GET /v1/models`
@@ -255,6 +259,15 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--draft-nvfp4` | `false` | Opt-in (CUDA Qwen4): quantize DFlash2 drafter + draft LM head to NVFP4 while keeping the target model lossless |
 | `--fast-fp8` | `false` | Opt-in lossy speed tier: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV |
 | `--dry-multiplier <float>` | `0.0` | Opt-in DRY repetition penalty (`0.0` = off by default for all models; auto-disabled at `temperature=0.0` unless set per-request; for creative prose only, pair with `--dry-allowed-length 8`) |
+| `--default-temp <float>` | model default | Default sampling temperature (`1.0` for Qwen4 & Inkling; `0.6` otherwise) |
+| `--default-top-p <float>` | model default | Default nucleus sampling `top_p` (`0.95` for Qwen4, `1.0` for Inkling) |
+| `--default-top-k <int>` | model default | Default `top_k` (`20` for Qwen4, `0` = disabled for Inkling) |
+| `--default-min-p <float>` | `0.0` | Default `min_p` threshold |
+| `--default-thinking-budget <int>` | `0` | Soft token cap on `<think>` / reasoning blocks (`0` = unlimited; supports both Inkling & Qwen4 `</think>`) |
+| `--loop-action <mode>` | `stop` | 2-tier loop defense action: `stop` (clean halt + metadata), `compact-hint`, or `context-error` (HTTP 400 `context_length_exceeded`); disable with `--no-loop-guard` |
+| `--loop-nudge` | `false` | Opt-in Stage-1 soft sampling nudge before halting on detected loops |
+| `--dashboard` | `false` | Serve built-in live telemetry UI at `GET /dashboard` (and `GET /`) |
+| `--version` / `-V` | — | Print `warpgrid` version and exit |
 | `--draft-vocab-file <path>` | *(empty)* | Optional pruned frequency-ranked draft vocab binary (DSpark & CUDA DFlash 2) |
 | `--otlp-endpoint <url>` | *(off)* | Optional OTLP/HTTP JSON trace exporter (e.g. `http://127.0.0.1:4318` for Datadog / OTel Collector) |
 | `--moe-group-thresh <int>` | `64` | Token threshold `T` for grouped `cuBLASLt` NVFP4 MoE |
@@ -276,16 +289,21 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 - ~~**Multi-Node CUDA Tensor Parallelism (`TP > 1`) & Direct RoCE RDMA:**~~ Shipped (`src/tp_comm.hpp`, dynamic NCCL + TCP bootstrap + Direct `libibverbs` RoCE RDMA AllReduce).
 - ~~**Native AMD ROCm/HIP Backend:**~~ Shipped (`src/rocm/`, CDNA 4 `gfx950` FP8 MFMA + portable RDNA 3.5 `gfx1151`).
 - ~~**Small-Box 3-Tier Hybrid MoE & Persistent NVMe Prefix Cache:**~~ Shipped across CUDA & Apple Metal (`--hybrid`, `--low-mem`, `--ssd-cache`).
-- **Multi-Model Support:** Generalize beyond `Inkling-2-Mini` to additional NVFP4 / MoE / dense Transformer families.
+- ~~**Multi-Model Support:**~~ Shipped (`Inkling-2-Mini`, `Qwen4-35B-A3B` across CUDA/ROCm/Metal, and portable GGUF CPU/Vulkan engine for Qwen2/3, DeepSeek-R1/V2/V3 MLA, Llama 3, SmolLM3).
+- ~~**Daemon Lifecycle & 2-Tier Loop Defense:**~~ Shipped (`start`/`stop`/`restart`/`status`/`list`/`logs`, `--version`, intra-gen 24-tok n-gram + stateless session loop analyzer).
 
 ---
 
 ## License
 
-MIT
+Apache License 2.0 — see [LICENSE](LICENSE).
 
 
 ## Community Benchmarks
 
 See [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md) for verified consumer GPU (6 GB NVIDIA), integrated GPU (Intel ANV Vulkan), and CPU 128K benchmarks and submission guidelines.
+
+## Standard Benchmark Suite
+
+`BENCHMARKS.md` and the measured-results block of `docs/COMMUNITY_BENCHMARKS.md` are generated from committed result files. See [bench/README.md](bench/README.md) for how to run the standard prose + code suite on a box between releases and regenerate both documents.
 

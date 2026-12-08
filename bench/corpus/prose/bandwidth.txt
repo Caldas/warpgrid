@@ -1,0 +1,1 @@
+Explain in detail how memory bandwidth limits the decode speed of a large language model on a single GPU, and why batching several requests together raises total throughput.

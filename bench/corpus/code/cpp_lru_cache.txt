@@ -1,0 +1,1 @@
+Write a complete, self-contained C++20 program that implements an LRU cache class template with get and put in O(1), and a main function that demonstrates eviction. Reply with the code only, in a single fenced code block.

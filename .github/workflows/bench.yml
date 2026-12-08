@@ -1,0 +1,22 @@
+name: bench
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Suite, store, runner and renderer tests
+        run: make bench-test
+      - name: Result store is valid and the generated documents are up to date
+        run: make bench-check

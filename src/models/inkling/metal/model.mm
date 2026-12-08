@@ -35,6 +35,7 @@ struct AttnResParams {
 struct CtrlParams { uint32_t T; uint32_t D; uint32_t rank; float eps; };
 struct PairRmsCtrlDownParams { uint32_t T; uint32_t D; uint32_t rank; float eps; };
 struct SconvStaticParams { uint32_t T; uint32_t C; uint32_t has_snap; };
+struct SconvStaticBatchedT1Params { uint32_t n_seq; uint32_t C; uint32_t slots[64]; };
 struct SconvDynamicParams { uint32_t T; uint32_t num_kv_heads; uint32_t head_dim; uint32_t has_snap; };
 struct SconvKvAttnPrepParams {
     uint32_t start_pos; uint32_t T; uint32_t cache_cap;
@@ -70,8 +71,8 @@ struct AttnBatchSplitKParams {
     uint32_t T; uint32_t cache_cap; uint32_t is_local; uint32_t window_size;
     uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim; uint32_t rel_extent;
     uint32_t num_splits; uint32_t n_seq; uint32_t max_blocks_per_seq; uint32_t _pad;
-    uint32_t slots[8];
-    uint32_t positions[8];
+    uint32_t slots[64];
+    uint32_t positions[64];
 };
 struct RouterParams { uint32_t T; uint32_t D; uint32_t E; uint32_t K; float route_scale; };
 struct RouterPruneParams { uint32_t T; uint32_t D; uint32_t E; uint32_t K; float route_scale; uint32_t prune_k; uint32_t prune_limit; };
@@ -294,6 +295,7 @@ struct Inkling2Model::Impl {
     id<MTLComputePipelineState> pso_ctrl_gf_prefill64 = nil;
     id<MTLComputePipelineState> pso_fp32_rmsnorm = nil;
     id<MTLComputePipelineState> pso_sconv_static = nil;
+    id<MTLComputePipelineState> pso_sconv_static_batched_t1 = nil;
     id<MTLComputePipelineState> pso_sconv_static_prefill = nil;
     id<MTLComputePipelineState> pso_sconv_static_prefill_vec4 = nil;
     id<MTLComputePipelineState> pso_sconv_dynamic = nil;
@@ -2411,8 +2413,8 @@ struct Inkling2Model::Impl {
             }
 
             bool did_batched_mpp_attn = false;
-            if (!use_fused_attn_t1 && n_seq >= 1 && n_seq <= 8 &&
-                (kv_int4 && !vc.is_local ? (t_seq >= 1 && t_seq <= 8) : (t_seq >= 2 && t_seq <= 8)) &&
+            if (!use_fused_attn_t1 && n_seq >= 1 && n_seq <= (t_seq == 1 ? 64 : 8) &&
+                ((t_seq == 1 && n_seq >= 2) || (kv_int4 && !vc.is_local ? (t_seq >= 1 && t_seq <= 8) : (t_seq >= 2 && t_seq <= 8))) &&
                 cfg.head_dim == 128 && (cfg.num_attention_heads % cfg.num_key_value_heads) == 0 &&
                 (t_seq * (cfg.num_attention_heads / cfg.num_key_value_heads)) <= 32 &&
                 pso_attention_fp8_reduce_batched != nil &&
@@ -2441,10 +2443,12 @@ struct Inkling2Model::Impl {
                         : (uint32_t)(pos_b + t_seq);
                     if (span > max_k_span) max_k_span = span;
                 }
-                uint32_t max_sp = (n_seq == 1) ? 64u : 32u;
+                uint32_t max_sp = (t_seq == 1 && n_seq > 8)
+                    ? std::max(1u, std::min(32u, 2048u / (uint32_t)n_seq))
+                    : ((n_seq == 1) ? 64u : 32u);
                 uint32_t num_splits = vc.is_local
                     ? std::min(std::min(16u, max_sp), std::max(1u, (max_k_span + 127u) / 128u))
-                    : std::min(max_sp, std::max((n_seq == 1 ? (max_k_span >= 512u ? 8u : 1u) : 4u), max_k_span / 256u));
+                    : std::min(max_sp, std::max((n_seq == 1 ? (max_k_span >= 512u ? 8u : 1u) : (n_seq >= 16 ? 1u : 4u)), max_k_span / 256u));
                 bskp.num_splits = num_splits;
 
                 if (vc.is_local) {
@@ -3019,6 +3023,19 @@ struct Inkling2Model::Impl {
                 sync_b();
                 flush_stage(prof_dense_proj_ms);
 
+                if (batched_seq && n_seq >= 2 && n_seq <= 64 && t_seq == 1 && !save_conv_snaps && pso_sconv_static_batched_t1 != nil) {
+                    SconvStaticBatchedT1Params bp{};
+                    bp.n_seq = (uint32_t)n_seq;
+                    bp.C = D;
+                    for (int b = 0; b < n_seq; ++b) bp.slots[b] = (uint32_t)batch_slots[b];
+                    [enc setComputePipelineState:pso_sconv_static_batched_t1];
+                    [enc setBuffer:b_attn_proj offset:0 atIndex:0];
+                    [enc setBuffer:lw.attn_sconv_w offset:0 atIndex:1];
+                    [enc setBuffer:vc.attn_conv_state offset:0 atIndex:2];
+                    [enc setBuffer:b_attn_out offset:0 atIndex:3];
+                    [enc setBytes:&bp length:sizeof(bp) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(D, (uint32_t)n_seq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
                 for (int b = 0; b < n_seq; ++b) {
                     int s_id = batched_seq ? batch_slots[b] : slot_id;
                     size_t d_cs_off = (size_t)s_id * 3 * D * 2;
@@ -3062,6 +3079,7 @@ struct Inkling2Model::Impl {
                     }
                 }
                 sync_b();
+                }
                 flush_stage(prof_attn_sconv_ms);
             }
 
@@ -3868,6 +3886,19 @@ struct Inkling2Model::Impl {
                 [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 sync_b();
             } else {
+                if (batched_seq && n_seq >= 2 && n_seq <= 64 && t_seq == 1 && !save_conv_snaps && pso_sconv_static_batched_t1 != nil) {
+                    SconvStaticBatchedT1Params bp{};
+                    bp.n_seq = (uint32_t)n_seq;
+                    bp.C = D;
+                    for (int b = 0; b < n_seq; ++b) bp.slots[b] = (uint32_t)batch_slots[b];
+                    [enc setComputePipelineState:pso_sconv_static_batched_t1];
+                    [enc setBuffer:b_mlp_raw offset:0 atIndex:0];
+                    [enc setBuffer:lw.mlp_sconv_w offset:0 atIndex:1];
+                    [enc setBuffer:vc.mlp_conv_state offset:0 atIndex:2];
+                    [enc setBuffer:b_mlp_out offset:0 atIndex:3];
+                    [enc setBytes:&bp length:sizeof(bp) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(D, (uint32_t)n_seq, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
                 for (int b = 0; b < n_seq; ++b) {
                     int s_id = batched_seq ? batch_slots[b] : slot_id;
                     size_t d_cs_off = (size_t)s_id * 3 * D * 2;
@@ -3909,6 +3940,7 @@ struct Inkling2Model::Impl {
                         [enc setBytes:&sp length:sizeof(sp) atIndex:5];
                         [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
+                }
                 }
 
                 uint32_t td_n = (uint32_t)T * D;
@@ -5231,6 +5263,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->pso_ctrl_gf_prefill64 = impl_->make_pso_optional("ctrl_gf_blend_prefill64_kernel");
         impl_->pso_fp32_rmsnorm = impl_->make_pso("fp32_rmsnorm_to_bf16_kernel");
         impl_->pso_sconv_static = impl_->make_pso("sconv_static_kernel");
+        impl_->pso_sconv_static_batched_t1 = impl_->make_pso("sconv_static_batched_t1_kernel");
         impl_->pso_sconv_static_prefill = impl_->make_pso("sconv_static_prefill_kernel");
         impl_->pso_sconv_static_prefill_vec4 = impl_->make_pso("sconv_static_prefill_vec4_kernel");
         impl_->pso_sconv_dynamic = impl_->make_pso("sconv_dynamic_kernel");

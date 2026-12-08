@@ -1203,6 +1203,40 @@ kernel void sconv_static_kernel(
     state[2 * long(p.C) + long(c)] = bfloat(s2);
 }
 
+struct SconvStaticBatchedT1Params {
+    uint n_seq;
+    uint C;
+    uint slots[64];
+};
+
+kernel void sconv_static_batched_t1_kernel(
+    device const bfloat* x                  [[buffer(0)]],
+    device const bfloat* weight             [[buffer(1)]],
+    device bfloat* state                    [[buffer(2)]],
+    device bfloat* out                      [[buffer(3)]],
+    constant SconvStaticBatchedT1Params& p  [[buffer(4)]],
+    uint2 gid                               [[thread_position_in_grid]])
+{
+    uint c = gid.x;
+    uint b = gid.y;
+    if (c >= p.C || b >= p.n_seq) return;
+    long C = long(p.C);
+    long s_base = long(p.slots[b]) * 3L * C + long(c);
+    float w0 = float(weight[long(c) * 4L + 0L]);
+    float w1 = float(weight[long(c) * 4L + 1L]);
+    float w2 = float(weight[long(c) * 4L + 2L]);
+    float w3 = float(weight[long(c) * 4L + 3L]);
+    float s0 = float(state[s_base]);
+    float s1 = float(state[s_base + C]);
+    float s2 = float(state[s_base + 2L * C]);
+    float xt = float(x[long(b) * C + long(c)]);
+    float y = (w0 * s0 + w1 * s1 + w2 * s2 + w3 * xt + xt) * 0.44721359549995793f;
+    out[long(b) * C + long(c)] = bfloat(y);
+    state[s_base] = bfloat(s1);
+    state[s_base + C] = bfloat(s2);
+    state[s_base + 2L * C] = bfloat(xt);
+}
+
 struct SconvDynamicParams {
     uint T;
     uint num_kv_heads;
@@ -12427,8 +12461,8 @@ struct AttnBatchSplitKParams {
     uint n_seq;
     uint max_blocks_per_seq;
     uint _pad;
-    uint slots[8];
-    uint positions[8];
+    uint slots[64];
+    uint positions[64];
 };
 
 kernel void attention_fp8_reduce_batched_kernel(

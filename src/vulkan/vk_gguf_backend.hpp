@@ -134,31 +134,38 @@ inline uint64_t resident_kv_cap_bytes(bool shares_ram, uint64_t budget, uint64_t
     return taken < budget ? std::max<uint64_t>(quarter, budget - taken) : quarter;
 }
 
-/** Resident KV layout: full-context length and bytes per element (4 = FP32, 2 = FP16); seq 0 = not resident. */
-struct ResidentKvPlan {
-    int seq = 0;
-    uint32_t elem_bytes = 0;
-};
+/**
+ * Resident KV formats to try, widest first. want_q4 / want_q8 (--kv-int4 / --kv-q8) ask for that compression;
+ * otherwise F32, then F16 (needs an even kv_dim), then Q8 and Q4 when kv_dim is a multiple of the 32-element
+ * block. force_f16 (--vulkan-kv-fp16) skips F32. Never empty: F32 is the last resort.
+ */
+inline std::vector<warpgrid::vulkan::VkKvFmt> resident_kv_candidates(bool can_quant, bool want_q4, bool want_q8,
+                                                                      bool force_f16, bool even_kvd) {
+    using F = warpgrid::vulkan::VkKvFmt;
+    if (can_quant && want_q4) return {F::Q4};
+    if (can_quant && want_q8) return {F::Q8, F::Q4};
+    std::vector<F> out;
+    if (!force_f16) out.push_back(F::F32);
+    if (even_kvd) out.push_back(F::F16);
+    if (can_quant) {
+        out.push_back(F::Q8);
+        out.push_back(F::Q4);
+    }
+    if (out.empty()) out.push_back(F::F32);
+    return out;
+}
 
 /**
- * Picks the widest KV element that holds req_seq positions for every layer (K and V) within kv_cap, with each
- * per-layer buffer inside max_range (maxStorageBufferRange). FP32 is preferred unless force_fp16; FP16 halves
- * the footprint.
+ * Bytes the resident KV of format fmt may take: a share of the budget (a quarter for F32 and F16, a third for
+ * Q8, two fifths for Q4) on a discrete GPU; on a device that shares host RAM, also whatever
+ * resident_kv_cap_bytes leaves after weight_bytes. Never more than headroom.
  */
-inline ResidentKvPlan plan_resident_kv(uint64_t kv_cap, uint64_t max_range, uint64_t n_layers, uint64_t kvd, int req_seq,
-                                       bool force_fp16 = false) {
-    ResidentKvPlan p;
-    if (req_seq <= 0 || n_layers == 0 || kvd == 0) return p;
-    for (uint32_t eb : {4u, 2u}) {
-        if (force_fp16 && eb == 4u) continue;
-        const uint64_t one = static_cast<uint64_t>(req_seq) * kvd * eb;
-        if (one <= max_range && n_layers * 2ull * one <= kv_cap) {
-            p.seq = req_seq;
-            p.elem_bytes = eb;
-            return p;
-        }
-    }
-    return p;
+inline uint64_t resident_kv_budget(warpgrid::vulkan::VkKvFmt fmt, bool shares_ram, uint64_t budget, uint64_t headroom,
+                                   uint64_t weight_bytes) {
+    using F = warpgrid::vulkan::VkKvFmt;
+    uint64_t cap = fmt == F::Q4 ? (budget * 2ull) / 5ull : (fmt == F::Q8 ? budget / 3ull : budget / 4ull);
+    if (shares_ram) cap = std::max<uint64_t>(cap, resident_kv_cap_bytes(true, budget, weight_bytes));
+    return std::min<uint64_t>(cap, headroom);
 }
 
 inline uint64_t host_ram_bytes() {
@@ -223,8 +230,8 @@ public:
         batch_ = std::make_unique<wv::VkBatch>(*ctx_, 16);
         const uint64_t env = host_envelope_bytes > 0 ? host_envelope_bytes : (vkb::host_available_ram_bytes() * 7 / 10);
         budget_ = vkb::weight_budget_bytes(di, budget_gb, env);
-        // Scratch for activations comes out of the same pool; keep a small reserve for it.
-        reserve_ = std::min<uint64_t>(budget_ / 16, 256ull << 20);
+        // Scratch for activations comes out of the same pool (<= ~32 MiB at tmax=128); keep a 96 MiB reserve.
+        reserve_ = std::min<uint64_t>(budget_ / 32, 96ull << 20);
         used_ = 0;
         mats_.clear();
     }
@@ -261,7 +268,7 @@ public:
     const std::string& device_name() const { return ctx_->info().name; }
     const warpgrid::vulkan::DeviceInfo& device_info() const { return ctx_->info(); }
     uint64_t budget_bytes() const { return budget_; }
-    bool resident_kv_fp16() const { return res_cfg_.kv_f16; }
+    bool resident_kv_fp16() const { return res_cfg_.kv_fmt == warpgrid::vulkan::VkKvFmt::F16; }
     uint64_t reserve_bytes() const { return reserve_; }
     uint64_t resident_bytes() const { return used_; }
     uint64_t remaining_bytes() const { return budget_ > used_ + reserve_ ? (budget_ - used_ - reserve_) : 0; }
@@ -269,60 +276,90 @@ public:
     int resident_layers() const { return resident_layers_; }
     bool resident_has_head() const { return resident_layers_ > 0 && out_norm_id_ >= 0 && out_mat_id_ >= 0; }
     int resident_max_seq() const { return res_cfg_.max_kv_seq; }
+    warpgrid::vulkan::VkKvFmt resident_kv_fmt() const { return res_cfg_.kv_fmt; }
     uint64_t resident_submits() const { return resident_submits_.load(std::memory_order_relaxed); }
     void reset_resident_submits() { resident_submits_.store(0, std::memory_order_relaxed); }
 
     /**
      * Sync a contiguous token range [start_pos, start_pos + count) for resident layer `layer` between host
-     * FP32 buffers (layout [count, num_kv_heads * head_dim]) and the GPU KV pool (converted when it is FP16).
-     * Used to hydrate GPU KV on RadixPrefixCache / SSD hits and mirror completed 64-token blocks back for
-     * OpenAIServer sharing.
+     * FP32 buffers (layout [count, num_kv_heads * head_dim]) and the GPU KV pool (F32, F16, Q8 or Q4). Used to
+     * hydrate GPU KV on RadixPrefixCache / SSD hits and mirror completed 64-token blocks back for OpenAIServer sharing.
      */
     void upload_kv_range(int layer, int start_pos, int count, const float* k_src, const float* v_src) {
+        namespace wv = warpgrid::vulkan;
         std::lock_guard<std::mutex> lk(mu_);
         if (!ctx_ || layer < 0 || layer >= resident_layers_ || count <= 0 ||
-            start_pos < 0 || start_pos + count > res_cfg_.max_kv_seq)
+            start_pos < 0 || start_pos > res_cfg_.max_kv_seq || count > res_cfg_.max_kv_seq - start_pos)
             throw std::invalid_argument("VkGgufBackend::upload_kv_range: invalid range");
         const uint64_t kvd = static_cast<uint64_t>(res_cfg_.num_kv_heads) * static_cast<uint64_t>(res_cfg_.head_dim);
-        const uint64_t n = static_cast<uint64_t>(count) * kvd;
-        if (res_cfg_.kv_f16) {
+        const uint64_t tok_bytes = wv::kv_token_bytes(res_cfg_.kv_fmt, kvd);
+        const uint64_t off = static_cast<uint64_t>(start_pos) * tok_bytes;
+        const uint64_t bytes = static_cast<uint64_t>(count) * tok_bytes;
+        if (res_cfg_.kv_fmt == wv::VkKvFmt::F16) {
+            const uint64_t n = static_cast<uint64_t>(count) * kvd;
             std::vector<uint16_t> kh(n), vh(n);
             for (uint64_t i = 0; i < n; ++i) {
                 kh[i] = gguf::f32_to_fp16(k_src[i]);
                 vh[i] = gguf::f32_to_fp16(v_src[i]);
             }
-            const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 2ull;
-            kv_k_[static_cast<size_t>(layer)].upload(kh.data(), n * 2ull, off);
-            kv_v_[static_cast<size_t>(layer)].upload(vh.data(), n * 2ull, off);
+            kv_k_[static_cast<size_t>(layer)].upload(kh.data(), bytes, off);
+            kv_v_[static_cast<size_t>(layer)].upload(vh.data(), bytes, off);
             return;
         }
-        const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 4ull;
-        const uint64_t bytes = n * 4ull;
-        kv_k_[static_cast<size_t>(layer)].upload(k_src, bytes, off);
-        kv_v_[static_cast<size_t>(layer)].upload(v_src, bytes, off);
+        if (res_cfg_.kv_fmt == wv::VkKvFmt::F32) {
+            kv_k_[static_cast<size_t>(layer)].upload(k_src, bytes, off);
+            kv_v_[static_cast<size_t>(layer)].upload(v_src, bytes, off);
+            return;
+        }
+        const uint64_t elems = static_cast<uint64_t>(count) * kvd;
+        std::vector<uint32_t> qk(bytes / 4), qv(bytes / 4);
+        if (res_cfg_.kv_fmt == wv::VkKvFmt::Q8) {
+            wv::quantize_kv_q8(k_src, elems, qk.data());
+            wv::quantize_kv_q8(v_src, elems, qv.data());
+        } else {
+            wv::quantize_kv_q4(k_src, elems, qk.data());
+            wv::quantize_kv_q4(v_src, elems, qv.data());
+        }
+        kv_k_[static_cast<size_t>(layer)].upload(qk.data(), bytes, off);
+        kv_v_[static_cast<size_t>(layer)].upload(qv.data(), bytes, off);
     }
     void download_kv_range(int layer, int start_pos, int count, float* k_dst, float* v_dst) {
+        namespace wv = warpgrid::vulkan;
         std::lock_guard<std::mutex> lk(mu_);
         if (!ctx_ || layer < 0 || layer >= resident_layers_ || count <= 0 ||
-            start_pos < 0 || start_pos + count > res_cfg_.max_kv_seq)
+            start_pos < 0 || start_pos > res_cfg_.max_kv_seq || count > res_cfg_.max_kv_seq - start_pos)
             throw std::invalid_argument("VkGgufBackend::download_kv_range: invalid range");
         const uint64_t kvd = static_cast<uint64_t>(res_cfg_.num_kv_heads) * static_cast<uint64_t>(res_cfg_.head_dim);
-        const uint64_t n = static_cast<uint64_t>(count) * kvd;
-        if (res_cfg_.kv_f16) {
+        const uint64_t tok_bytes = wv::kv_token_bytes(res_cfg_.kv_fmt, kvd);
+        const uint64_t off = static_cast<uint64_t>(start_pos) * tok_bytes;
+        const uint64_t bytes = static_cast<uint64_t>(count) * tok_bytes;
+        if (res_cfg_.kv_fmt == wv::VkKvFmt::F16) {
+            const uint64_t n = static_cast<uint64_t>(count) * kvd;
             std::vector<uint16_t> kh(n), vh(n);
-            const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 2ull;
-            kv_k_[static_cast<size_t>(layer)].download(kh.data(), n * 2ull, off);
-            kv_v_[static_cast<size_t>(layer)].download(vh.data(), n * 2ull, off);
+            kv_k_[static_cast<size_t>(layer)].download(kh.data(), bytes, off);
+            kv_v_[static_cast<size_t>(layer)].download(vh.data(), bytes, off);
             for (uint64_t i = 0; i < n; ++i) {
                 k_dst[i] = gguf::fp16_to_f32(kh[i]);
                 v_dst[i] = gguf::fp16_to_f32(vh[i]);
             }
             return;
         }
-        const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 4ull;
-        const uint64_t bytes = n * 4ull;
-        kv_k_[static_cast<size_t>(layer)].download(k_dst, bytes, off);
-        kv_v_[static_cast<size_t>(layer)].download(v_dst, bytes, off);
+        if (res_cfg_.kv_fmt == wv::VkKvFmt::F32) {
+            kv_k_[static_cast<size_t>(layer)].download(k_dst, bytes, off);
+            kv_v_[static_cast<size_t>(layer)].download(v_dst, bytes, off);
+            return;
+        }
+        const uint64_t elems = static_cast<uint64_t>(count) * kvd;
+        std::vector<uint32_t> qk(bytes / 4), qv(bytes / 4);
+        kv_k_[static_cast<size_t>(layer)].download(qk.data(), bytes, off);
+        kv_v_[static_cast<size_t>(layer)].download(qv.data(), bytes, off);
+        if (res_cfg_.kv_fmt == wv::VkKvFmt::Q8) {
+            wv::dequantize_kv_q8(qk.data(), elems, k_dst);
+            wv::dequantize_kv_q8(qv.data(), elems, v_dst);
+        } else {
+            wv::dequantize_kv_q4(qk.data(), elems, k_dst);
+            wv::dequantize_kv_q4(qv.data(), elems, v_dst);
+        }
     }
 
     // Upload a 1D fp32 vector (norm weights, biases, RoPE freq pairs). Returns vec id >= 0 or -1.
@@ -354,7 +391,7 @@ public:
         float rms_eps = 1e-6f;
         int vocab_size = 0;
         int max_kv_seq = 0;
-        bool kv_f16 = false;
+        warpgrid::vulkan::VkKvFmt kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
     };
     struct ResidentLayerDesc {
         int wq = -1, wk = -1, wv = -1, wo = -1, wg = -1, wu = -1, wd = -1;
@@ -365,7 +402,7 @@ public:
 
     /**
      * Configure full-layer GPU residency for the longest contiguous prefix [0 .. resident_layers) whose
-     * weights, norms AND KV cache (FP32, or FP16 with rc.kv_f16) fit inside the remaining Vulkan budget.
+     * weights, norms AND KV cache (rc.kv_fmt: F32, F16, Q8 or Q4) fit inside the remaining Vulkan budget.
      * Returns resident_layers.
      */
     int setup_resident(const ResidentConfig& rc, const std::vector<ResidentLayerDesc>& descs,
@@ -380,6 +417,7 @@ public:
         out_mat_id_ = -1;
         if (!ctx_ || descs.empty() || rc.max_kv_seq <= 0) return 0;
         if (rc.head_dim % 4 != 0 || rc.head_dim > (int)wv::spirv::kAttnMaxHeadDim) return 0;
+        if (rc.kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
         if (rc.num_kv_heads <= 0 || rc.num_heads % rc.num_kv_heads != 0) return 0;
 
         // Upload double-split (hi, lo) RoPE frequency table (preserves YaRN/linear/Llama-3 scaling).
@@ -396,7 +434,7 @@ public:
         }
 
         const uint64_t kv_dim = static_cast<uint64_t>(rc.num_kv_heads) * static_cast<uint64_t>(rc.head_dim);
-        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * kv_dim * (rc.kv_f16 ? 2ull : 4ull);
+        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(rc.kv_fmt, kv_dim);
         if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) return 0;
 
         for (size_t l = 0; l < descs.size(); ++l) {
@@ -455,7 +493,7 @@ public:
         const wv::DeviceInfo& di = ctx_->info();
         const uint64_t max_tok_bytes = std::max<uint64_t>({uint64_t(D), uint64_t(I), uint64_t(qd)}) * 4ull;
         const int tmax = static_cast<int>(std::max<uint64_t>(
-            1, std::min<uint64_t>({64ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
+            1, std::min<uint64_t>({128ull, uint64_t(di.max_wg_count[1]), uint64_t(di.max_wg_count[2]),
                                    di.max_storage_buffer_range / std::max<uint64_t>(1, max_tok_bytes)})));
 
         auto dispatch_gemv = [&](int mat_id, wv::BufView xv, wv::BufView yv, bool acc, uint32_t tc) {
@@ -540,12 +578,12 @@ public:
                 }
 
                 k_->kv_write(*res_batch_, vk, vv, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)],
-                             chunk_pos, kvd, tc, res_cfg_.kv_f16);
+                             chunk_pos, kvd, tc, res_cfg_.kv_fmt);
                 res_batch_->barrier();
 
                 k_->attn_causal(*res_batch_, vq, kv_k_[static_cast<size_t>(l)], kv_v_[static_cast<size_t>(l)], vatt,
                                 chunk_pos, Hq, Hkv, hd, static_cast<uint32_t>(res_cfg_.sliding_window), attn_scale, tc,
-                                res_cfg_.kv_f16);
+                                res_cfg_.kv_fmt);
                 res_batch_->barrier();
 
                 dispatch_gemv(ld.wo, vatt, vx, true, tc);

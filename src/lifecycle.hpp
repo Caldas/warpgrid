@@ -144,7 +144,7 @@ inline void remove_file_quiet(const std::string& path) {
 // RAII lock on <instance>.lock; serializes lifecycle operations per instance.
 inline int acquire_instance_lock(const std::string& dir, const std::string& instance) {
     const std::string lock_path = dir + "/" + instance + ".lock";
-    int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (::flock(fd, LOCK_EX) != 0) { ::close(fd); return -1; }
     return fd;
@@ -350,6 +350,64 @@ inline bool wait_for_confirmed_exit(int pid, long long expected_start_epoch, int
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     return !pid_alive(pid);
+}
+
+struct InstanceSummary {
+    std::string name;
+    bool running = false;
+    int pid = 0;
+    std::string port;
+    std::string model;
+};
+
+inline std::vector<std::string> list_instances(const std::string& dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
+        return names;
+    }
+    const std::string state_suffix = ".state.json";
+    const std::string pid_suffix = ".pid";
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string fname = entry.path().filename().string();
+        std::string inst;
+        if (fname.size() > state_suffix.size() &&
+            fname.compare(fname.size() - state_suffix.size(), state_suffix.size(), state_suffix) == 0) {
+            inst = fname.substr(0, fname.size() - state_suffix.size());
+        } else if (fname.size() > pid_suffix.size() &&
+                   fname.compare(fname.size() - pid_suffix.size(), pid_suffix.size(), pid_suffix) == 0) {
+            inst = fname.substr(0, fname.size() - pid_suffix.size());
+        }
+        if (!inst.empty()) names.push_back(inst);
+    }
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
+
+inline InstanceSummary inspect_instance(const std::string& dir, const std::string& name) {
+    InstanceSummary out;
+    out.name = sanitize_instance(name);
+    LifecyclePaths paths(dir, out.name);
+    int pid = 0;
+    long long start_epoch = 0;
+    std::vector<std::string> argv_state;
+    std::string model_dir;
+    bool has_state = read_state(paths.state_file(), argv_state, model_dir, nullptr, &start_epoch);
+    if (has_state) {
+        out.model = model_dir;
+        for (size_t i = 0; i < argv_state.size(); ++i) {
+            if (argv_state[i] == "--port" && i + 1 < argv_state.size()) out.port = argv_state[i + 1];
+            if (argv_state[i] == "--model" && i + 1 < argv_state.size() && out.model.empty()) out.model = argv_state[i + 1];
+        }
+    }
+    if (read_pid_file(paths.pid_file(), pid) && pid > 0 && start_epoch > 0 &&
+        pid_alive(pid) && !is_zombie(pid) && process_matches(pid, start_epoch)) {
+        out.running = true;
+        out.pid = pid;
+    }
+    return out;
 }
 
 }

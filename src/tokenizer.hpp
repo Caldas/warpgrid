@@ -808,7 +808,7 @@ private:
 public:
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
-    enum class ChatTemplate { Inkling, Qwen4, ChatML, DeepSeekR1, Llama3 };
+    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
     // ChatML thinking style: 0 = none (Qwen2/2.5), 1 = Qwen3 (model opens <think>), 2 = Qwen3.5 (prompt opens <think>)
     int chatml_think_mode = 0;
@@ -909,6 +909,21 @@ public:
             content_text_id = -1;
             invoke_tool_id = find_sp("<tool_call>", -1);
             tool_call_end_id = find_sp("</tool_call>", -1);
+            message_model_id = -1;
+            return;
+        }
+        if (tpl == ChatTemplate::Ergo) {
+            auto find_sp = [&](const std::string& s, int32_t fallback) -> int32_t {
+                return find_special_or_vocab(s, fallback);
+            };
+            eos_id = find_sp("<ctrl100>", 248);
+            eos_alt_id = find_sp("<eos>", 1);
+            end_message_id = eos_id;
+            thinking_id = find_sp("<ctrl1>", -1);
+            thinking_end_id = find_sp("<ctrl2>", -1);
+            content_text_id = -1;
+            invoke_tool_id = find_sp("<ctrl3>", -1);
+            tool_call_end_id = find_sp("<ctrl4>", -1);
             message_model_id = -1;
         }
     }
@@ -1585,9 +1600,46 @@ public:
         return segs;
     }
 
+    std::vector<ChatSegment> render_ergo_chat_segments(const json::Value& req) const {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        bool started = false;
+        if (req.contains("messages") && req["messages"].is_array()) {
+            for (const auto& m : req["messages"].arr) {
+                std::string role = m.contains("role") ? m["role"].as_str() : "user";
+                std::string label = "User";
+                if (role == "system" || role == "developer") label = "System";
+                else if (role == "assistant") label = "Assistant";
+                else if (role == "tool" || role == "function") label = "CodeExecutor";
+                if (started) lit("\n");
+                started = true;
+                lit(label);
+                sp("<ctrl0>");
+                std::string content = m.contains("content") ? chat_extract_text(m["content"]) : std::string();
+                if (role == "assistant") {
+                    std::string reasoning = m.contains("reasoning_content") ? chat_extract_text(m["reasoning_content"]) : std::string();
+                    sp("<ctrl1>");
+                    lit(reasoning);
+                    sp("<ctrl2>");
+                    lit(content);
+                } else {
+                    lit(content);
+                }
+                sp("<ctrl100>");
+            }
+        }
+        if (started) lit("\n");
+        lit("Assistant");
+        sp("<ctrl0>");
+        sp("<ctrl1>");
+        return segs;
+    }
+
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
         const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req)
+            : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)

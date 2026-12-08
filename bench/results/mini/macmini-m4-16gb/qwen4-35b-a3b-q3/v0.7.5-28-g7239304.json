@@ -1,0 +1,213 @@
+{
+  "box": "macmini-m4-16gb",
+  "build": "qwen4-35b-a3b-q3",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Server: Q3_G32 + --fast-fp8 + Cold-MoE MTLIOCommandQueue, --max-seq-len 262144 --max-slots 1, temp=0, thinking off, idx_comp_k 0.16 GiB, 7,202 hot experts (8.57 GiB).",
+    "Incremental multi-turn coding session 25.8K → 153.4K tokens on slot 0: exact assistant replies plus ~9K–19K-token C++/Metal tool-output chunks per turn; slot-0 prefix cache hit on turns 2–10.",
+    "QSA sparse KV NVMe offload active from turn 1 (dense attention for pos <= 2,048); zero swap growth (788.6 → 775.8 MB). Turn 10 recalled the turn-1 needle (RETRY_BACKOFF_SEED = 0x7A4F) at 153,406 tokens."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 25800,
+        "decode_tok_s": 12.02,
+        "peak_rss_gib": 8.67,
+        "prefill_tok_s": 75.9,
+        "ttft_s": 340.01
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 0,
+        "new_tokens": 25800,
+        "output_tokens": 64,
+        "swap_used_mb": 783.8
+      },
+      "workload": "session-turn-01"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 34854,
+        "decode_tok_s": 11.59,
+        "peak_rss_gib": 8.66,
+        "prefill_tok_s": 52.6,
+        "ttft_s": 170.81
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 25863,
+        "new_tokens": 8991,
+        "output_tokens": 64,
+        "swap_used_mb": 783.8
+      },
+      "workload": "session-turn-02"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 48303,
+        "decode_tok_s": 11.05,
+        "peak_rss_gib": 8.69,
+        "prefill_tok_s": 53.8,
+        "ttft_s": 248.81
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 34917,
+        "new_tokens": 13386,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-03"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 61756,
+        "decode_tok_s": 11.44,
+        "peak_rss_gib": 8.69,
+        "prefill_tok_s": 46.4,
+        "ttft_s": 288.48
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 48366,
+        "new_tokens": 13390,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-04"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 77619,
+        "decode_tok_s": 9.51,
+        "peak_rss_gib": 8.71,
+        "prefill_tok_s": 53.3,
+        "ttft_s": 296.64
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 61819,
+        "new_tokens": 15800,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-05"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 93801,
+        "decode_tok_s": 8.84,
+        "peak_rss_gib": 8.73,
+        "prefill_tok_s": 55.1,
+        "ttft_s": 292.52
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 77682,
+        "new_tokens": 16119,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-06"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 112815,
+        "decode_tok_s": 9.36,
+        "peak_rss_gib": 8.74,
+        "prefill_tok_s": 54.5,
+        "ttft_s": 347.66
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 93864,
+        "new_tokens": 18951,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-07"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 126440,
+        "decode_tok_s": 9.31,
+        "peak_rss_gib": 8.77,
+        "prefill_tok_s": 52.6,
+        "ttft_s": 257.98
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 112878,
+        "new_tokens": 13562,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-08"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 141842,
+        "decode_tok_s": 8.13,
+        "peak_rss_gib": 8.76,
+        "prefill_tok_s": 49.6,
+        "ttft_s": 309.38
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 126503,
+        "new_tokens": 15339,
+        "output_tokens": 64,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-09"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 153406,
+        "decode_tok_s": 6.44,
+        "niah_pass": 1,
+        "niah_total": 1,
+        "peak_rss_gib": 8.76,
+        "prefill_tok_s": 41.4,
+        "ttft_s": 277.65
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 141905,
+        "new_tokens": 11501,
+        "output_tokens": 24,
+        "swap_used_mb": 775.8
+      },
+      "workload": "session-turn-10"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), small-box 10-turn coding session",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "7239304",
+    "version": "v0.7.5-28-g7239304"
+  }
+}

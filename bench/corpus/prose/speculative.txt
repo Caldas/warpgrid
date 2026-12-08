@@ -1,0 +1,1 @@
+Describe how speculative decoding with a small draft model speeds up autoregressive text generation, including what happens when the target model rejects a drafted token.

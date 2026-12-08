@@ -1,0 +1,157 @@
+{
+  "box": "dgx-spark-128gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "1× DGX Spark (sm_121a)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 40.6
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 51.7
+      },
+      "mode": "dflash2",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 94.4
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 84.3
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 196.7,
+        "sse_wall_tok_s": 162.7
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 405.1,
+        "sse_wall_tok_s": 284.9
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 8169.4,
+        "pure_decode_tok_s": 529.7,
+        "sse_wall_tok_s": 346.6
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 298.1,
+        "sse_wall_tok_s": 233.7
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 492.6,
+        "sse_wall_tok_s": 343.7
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 7174.5,
+        "pure_decode_tok_s": 638.7,
+        "sse_wall_tok_s": 409.6
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": "~60–86"
+      },
+      "workload": "prose"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), cross-platform table",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "e7174d7",
+    "version": "v0.7.5"
+  }
+}

@@ -1,0 +1,1 @@
+Write a complete, self-contained Python 3 module that implements an asyncio HTTP client function with exponential backoff and jitter on retries, using only the standard library, plus a main guard that calls it. Reply with the code only, in a single fenced code block.

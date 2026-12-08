@@ -14,6 +14,7 @@
 #include "../src/vulkan/vulkan_kernels.hpp"
 #include "../src/gguf_loader.hpp"
 #include "../src/generic_model.hpp"
+#include "../src/vulkan/vk_device_pool.hpp"
 #include "../src/vulkan/vk_gguf_backend.hpp"
 
 #include <algorithm>
@@ -96,7 +97,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 19 && shaders.size() == 19;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 30 && shaders.size() == 30;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -105,7 +106,7 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "19 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "30 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -304,21 +305,125 @@ void host_tests() {
                  ink::vkb::resident_kv_cap_bytes(true, 0, 0) == 0;
         report(c, "resident KV cap: discrete 25% of budget; shared RAM gets the budget the dense weights leave");
 
-        const uint64_t kvd = 1024, layers = 28, big_range = 1ull << 32;
-        const uint64_t fp32_16k = layers * 2 * 16384 * kvd * 4;
-        auto p32 = ink::vkb::plan_resident_kv(fp32_16k, big_range, layers, kvd, 16384);
-        auto p16 = ink::vkb::plan_resident_kv(fp32_16k - 1, big_range, layers, kvd, 16384);
-        auto p16e = ink::vkb::plan_resident_kv(fp32_16k / 2, big_range, layers, kvd, 16384);
-        auto none = ink::vkb::plan_resident_kv(fp32_16k / 2 - 1, big_range, layers, kvd, 16384);
-        auto rng16 = ink::vkb::plan_resident_kv(fp32_16k, 16384 * kvd * 2, layers, kvd, 16384);
-        auto rng0 = ink::vkb::plan_resident_kv(fp32_16k, 16384 * kvd * 2 - 1, layers, kvd, 16384);
-        auto zero = ink::vkb::plan_resident_kv(fp32_16k, big_range, layers, kvd, 0);
-        auto forced = ink::vkb::plan_resident_kv(fp32_16k, big_range, layers, kvd, 16384, true);
-        bool pk = p32.seq == 16384 && p32.elem_bytes == 4 && p16.seq == 16384 && p16.elem_bytes == 2 &&
-                  p16e.seq == 16384 && p16e.elem_bytes == 2 && none.seq == 0 && none.elem_bytes == 0 &&
-                  rng16.seq == 16384 && rng16.elem_bytes == 2 && rng0.seq == 0 && zero.seq == 0 &&
-                  forced.seq == 16384 && forced.elem_bytes == 2;
-        report(pk, "resident KV plan: FP32 when the whole context fits, FP16 when only half does or forced, else none");
+        using F = warpgrid::vulkan::VkKvFmt;
+        using FV = std::vector<F>;
+        bool kc = ink::vkb::resident_kv_candidates(true, false, false, false, true) == FV{F::F32, F::F16, F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(true, false, false, true, true) == FV{F::F16, F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(true, true, false, false, true) == FV{F::Q4} &&
+                  ink::vkb::resident_kv_candidates(true, false, true, true, true) == FV{F::Q8, F::Q4} &&
+                  ink::vkb::resident_kv_candidates(false, true, false, false, true) == FV{F::F32, F::F16} &&
+                  ink::vkb::resident_kv_candidates(false, false, false, false, false) == FV{F::F32} &&
+                  ink::vkb::resident_kv_candidates(false, false, false, true, false) == FV{F::F32};
+        report(kc, "resident KV candidates: F32, F16, Q8, Q4 by default; --kv-int4/--kv-q8 and --vulkan-kv-fp16 narrow them");
+
+        const uint64_t big = 1ull << 40;
+        bool kb = ink::vkb::resident_kv_budget(F::F32, false, 4000 * MiB, big, 1000 * MiB) == 1000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::F16, false, 4000 * MiB, big, 1000 * MiB) == 1000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::Q8, false, 3000 * MiB, big, 1000 * MiB) == 1000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::Q4, false, 5000 * MiB, big, 1000 * MiB) == 2000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::F16, true, 4000 * MiB, big, 1000 * MiB) ==
+                      4000 * MiB - 1000 * MiB - 4000 * MiB / 16 &&
+                  ink::vkb::resident_kv_budget(F::Q4, true, 5000 * MiB, big, 4000 * MiB) == 2000 * MiB &&
+                  ink::vkb::resident_kv_budget(F::F16, true, 4000 * MiB, 700 * MiB, 1000 * MiB) == 700 * MiB;
+        report(kb, "resident KV budget: format share of the budget, more on shared RAM, never past the headroom");
+    }
+
+    // SPEC-04 Marco PC-1: partition_units, resolve_vulkan_devices, and heterogeneous TP anti-straggler planner
+    {
+        // 1) Proportional sharding (50/50, 42/58, 90/10, K-quant align=256, minimal units)
+        auto s50 = partition_units(4096, {0.5, 0.5}, 1);
+        auto s42 = partition_units(1000, {456.0, 640.0}, 1);
+        auto skq = partition_units(4096, {0.88, 0.12}, 256);
+        auto s1u = partition_units(256, {0.88, 0.12}, 256);
+        auto s2u = partition_units(512, {0.95, 0.05}, 256);
+        // Regression test (H2): zero-bumped shards must NOT receive a second unit over higher-quota shards
+        auto sh2 = partition_units(7, {0.46, 0.26, 0.14, 0.14}, 1);
+        bool ok_part = s50.size() == 2 && s50[0].offset == 0 && s50[0].count == 2048 && s50[1].offset == 2048 && s50[1].count == 2048 &&
+                       s42.size() == 2 && s42[0].count + s42[1].count == 1000 && s42[0].count == 416 && s42[1].count == 584 &&
+                       skq.size() == 2 && skq[0].count % 256 == 0 && skq[1].count % 256 == 0 && skq[0].count + skq[1].count == 4096 &&
+                       skq[0].count == 3584 && skq[1].count == 512 &&
+                       s1u[0].count == 256 && s1u[1].count == 0 &&
+                       s2u[0].count == 256 && s2u[1].count == 256 &&
+                       sh2[0].count == 3 && sh2[1].count == 2 && sh2[2].count == 1 && sh2[3].count == 1;
+        report(ok_part, "PC-1 partition_units: 50/50, 42/58, K-quant 256-align, zero-bump remainder guard");
+
+        // 2) resolve_vulkan_devices
+        std::vector<DeviceInfo> devs(4);
+        devs[0].index = 0; devs[0].vendor = Vendor::Intel; devs[0].type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        devs[0].name = "Intel UHD"; devs[0].device_local_bytes = 16ull << 30; devs[0].unified_memory = true;
+        devs[1].index = 1; devs[1].vendor = Vendor::NVIDIA; devs[1].type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        devs[1].name = "NVIDIA RTX 4050"; devs[1].device_local_bytes = 6ull << 30;
+        devs[2].index = 2; devs[2].vendor = Vendor::AMD; devs[2].type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        devs[2].name = "AMD Radeon RX 9070"; devs[2].device_local_bytes = 16ull << 30;
+        devs[3].index = 3; devs[3].vendor = Vendor::Software; devs[3].type = VK_PHYSICAL_DEVICE_TYPE_CPU;
+        devs[3].name = "llvmpipe"; devs[3].device_local_bytes = 32ull << 30;
+        bool ok_res = resolve_vulkan_devices(devs, "auto") == std::vector<uint32_t>{2, 1, 0} &&
+                      resolve_vulkan_devices(devs, "all") == std::vector<uint32_t>{2, 1, 0} &&
+                      resolve_vulkan_devices(devs, "nvidia,intel") == std::vector<uint32_t>{1, 0} &&
+                      resolve_vulkan_devices(devs, "2,1,2") == std::vector<uint32_t>{2, 1};
+        bool bad_threw = false;
+        try { resolve_vulkan_devices(devs, "99"); } catch (const std::invalid_argument&) { bad_threw = true; }
+        report(ok_res && bad_threw, "PC-1 resolve_vulkan_devices: auto/all excludes sw, discrete-first, dedup");
+
+        // 3) plan_heterogeneous_tp: symmetric 2x Arc B580 (50/50), asymmetric Arc B580 + RX 9070 (42/58),
+        //    anti-straggler RTX 4050 + Intel UHD UMA (auto vs --tp-force), and slow chipset dGPU guard
+        auto mk = [](uint32_t idx, const char* name, Vendor v, bool uma, double bw, double link, double lat_us, uint64_t vram) {
+            GpuTopologyEntry e;
+            e.info.index = idx; e.info.name = name; e.info.vendor = v;
+            e.info.type = uma ? VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU : VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            e.info.device_local_bytes = vram;
+            e.is_uma = uma;
+            e.has_rebar = !uma;
+            e.bw_vram_gbps = bw;
+            e.bw_h2d_gbps = link;
+            e.bw_d2h_gbps = link;
+            e.sync_lat_us = lat_us;
+            return e;
+        };
+        // Case A: 2x Intel Arc B580 (12 GB, 456 GB/s each) -> 50/50 TP
+        std::vector<GpuTopologyEntry> pair_b580 = {
+            mk(0, "Intel Arc B580 #0", Vendor::Intel, false, 456.0, 24.0, 12.0, 12ull << 30),
+            mk(1, "Intel Arc B580 #1", Vendor::Intel, false, 456.0, 24.0, 12.0, 12ull << 30),
+        };
+        auto plan_a = plan_heterogeneous_tp(pair_b580, false, 16'000'000'000ull, 32, 4096);
+        bool ok_a = plan_a.tp_entry_indices.size() == 2 && !plan_a.anti_straggler_triggered &&
+                    std::fabs(plan_a.tp_weights[0] - 0.5) < 1e-6 && std::fabs(plan_a.tp_weights[1] - 0.5) < 1e-6 &&
+                    plan_a.tp_est_step_ms < plan_a.single_best_step_ms;
+
+        // Case B: Intel Arc B580 (456 GB/s) + AMD RX 9070 (640 GB/s) -> 41.6%/58.4% heterogeneous TP
+        std::vector<GpuTopologyEntry> het_amd_intel = {
+            mk(0, "Intel Arc B580", Vendor::Intel, false, 456.0, 24.0, 14.0, 12ull << 30),
+            mk(1, "AMD RX 9070", Vendor::AMD, false, 640.0, 26.0, 14.0, 16ull << 30),
+        };
+        auto plan_b = plan_heterogeneous_tp(het_amd_intel, false, 16'000'000'000ull, 32, 4096);
+        bool ok_b = plan_b.tp_entry_indices.size() == 2 && !plan_b.anti_straggler_triggered &&
+                    std::fabs(plan_b.tp_weights[0] - 640.0 / (640.0 + 456.0)) < 1e-3 &&
+                    std::fabs(plan_b.tp_weights[1] - 456.0 / (640.0 + 456.0)) < 1e-3 &&
+                    plan_b.tp_est_step_ms < plan_b.single_best_step_ms;
+
+        // Case C: RTX 4050 (192 GB/s) + Intel UHD iGPU (25 GB/s UMA) -> auto excludes iGPU; --tp-force enables 2-GPU TP
+        std::vector<GpuTopologyEntry> rtx_uhd = {
+            mk(0, "NVIDIA RTX 4050", Vendor::NVIDIA, false, 192.0, 12.0, 18.0, 6ull << 30),
+            mk(1, "Intel UHD UMA", Vendor::Intel, true, 25.0, 20.0, 40.0, 16ull << 30),
+        };
+        auto plan_c_auto = plan_heterogeneous_tp(rtx_uhd, false, 5'000'000'000ull, 32, 4096);
+        bool ok_c_auto = plan_c_auto.tp_entry_indices.size() == 1 && plan_c_auto.tp_entry_indices[0] == 0 &&
+                         plan_c_auto.anti_straggler_triggered && rtx_uhd[1].role == GpuRole::Auxiliary;
+        auto plan_c_force = plan_heterogeneous_tp(rtx_uhd, true, 5'000'000'000ull, 32, 4096);
+        bool ok_c_force = plan_c_force.tp_entry_indices.size() == 2 && plan_c_force.forced &&
+                          plan_c_force.tp_weights[0] > 0.85 && plan_c_force.tp_weights[1] > 0.10;
+
+        // Case D: Fast dGPU + very slow high-latency chipset dGPU -> anti-straggler holds slow dGPU as ExpertOrPipeline
+        std::vector<GpuTopologyEntry> fast_slow = {
+            mk(0, "AMD RX 9070", Vendor::AMD, false, 640.0, 26.0, 12.0, 16ull << 30),
+            mk(1, "Slow Chipset GPU", Vendor::Intel, false, 35.0, 2.0, 450.0, 4ull << 30),
+        };
+        auto plan_d = plan_heterogeneous_tp(fast_slow, false, 5'000'000'000ull, 32, 4096);
+        bool ok_d = plan_d.tp_entry_indices.size() == 1 && plan_d.anti_straggler_triggered &&
+                    fast_slow[1].role == GpuRole::ExpertOrPipeline;
+
+        report(ok_a && ok_b && ok_c_auto && ok_c_force && ok_d,
+               "PC-1 plan_heterogeneous_tp: 2xB580 (50/50), B580+RX9070 (42/58), RTX+UHD anti-straggler + --tp-force");
     }
 }
 
@@ -412,21 +517,140 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                    by.download_vec<float>(y0.size()), want);
         }
     }
-    // T = 1 and T = 4 must agree bit for bit on token 0 (z only offsets x / y)
+    // T < kPrefillMinT uses batched GEMV (bit-exact with T=1); T >= kPrefillMinT uses 2D 64x64x16 tiled GEMM
     {
-        const uint32_t M = 37, K = 512;
-        auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(4) * K, -1.0f, 1.0f);
+        const uint32_t M = 67, K = 512;
+        const uint32_t t_min = spirv::kPrefillMinT;
+        const uint32_t t_big = 67;  // crosses BN=64 tile boundary (2 token tiles) and BM=64 row boundary (2 row tiles)
+        auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(t_big) * K, -1.0f, 1.0f);
         std::vector<uint8_t> q(pad4(gguf_fmt_bytes(GgufFmt::Q6_K, M, K)), 0);
         const size_t rb = ink::gguf::row_bytes(ink::gguf::GGML_Q6_K, K);
         for (uint32_t r = 0; r < M; ++r) ink::gguf::quantize_row(ink::gguf::GGML_Q6_K, W.data() + size_t(r) * K, q.data() + r * rb, K);
-        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb), bx(ctx, x.size() * 4), b1(ctx, M * 4), b4(ctx, 4 * M * 4);
+        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb), bx(ctx, x.size() * 4);
+        VkBuf b1(ctx, M * 4), b3(ctx, 3 * M * 4), btmin(ctx, size_t(t_min) * M * 4), bbig(ctx, size_t(t_big) * M * 4);
         bx.upload(x);
         run_one(ctx, [&](VkBatch& b) {
             k.gemv_q6_k_gguf(b, bW, bx, b1, M, K, false, 1);
-            k.gemv_q6_k_gguf(b, bW, bx, b4, M, K, false, 4);
+            k.gemv_q6_k_gguf(b, bW, bx, b3, M, K, false, 3);
+            k.gemv_q6_k_gguf(b, bW, bx, btmin, M, K, false, t_min);
+            k.gemv_q6_k_gguf(b, bW, bx, bbig, M, K, false, t_big);
         });
-        const auto y1 = b1.download_vec<float>(M), y4 = b4.download_vec<float>(4 * M);
-        report(std::memcmp(y1.data(), y4.data(), M * 4) == 0, "gemv_q6_k_gguf T=1 == token 0 of T=4 (bit-exact)");
+        const auto y1 = b1.download_vec<float>(M), y3 = b3.download_vec<float>(3 * M);
+        const auto ytmin = btmin.download_vec<float>(size_t(t_min) * M), ybig = bbig.download_vec<float>(size_t(t_big) * M);
+        report(std::memcmp(y1.data(), y3.data(), M * 4) == 0, "gemv_q6_k_gguf T=1 == token 0 of T=3 (bit-exact)");
+        report(std::memcmp(ytmin.data(), ybig.data(), size_t(t_min) * M * 4) == 0,
+               "gemm_q6_k_gguf T=kPrefillMinT == tokens 0..kPrefillMinT-1 of T=67 (bit-exact)");
+        std::vector<float> ybig_tok0(ybig.begin(), ybig.begin() + M);
+        parity("gemm_q6_k_gguf T=67 tok 0 vs T=1 GEMV", ybig_tok0, y1, 1e-4);
+    }
+    // 2D 64x64x16 tiled prefill GEMM parity across ALL 7 formats (non-multiple M=137, T=67, acc=false/true)
+    {
+        const uint32_t M = 137, K = 512, T = 67;  // > 2*BM, > BN, exercises full + partial row & token tiles
+        auto x = rand_vec(rng, size_t(T) * K, -1.0f, 1.0f);
+        auto y0 = rand_vec(rng, size_t(T) * M, -1.0f, 1.0f);
+        VkBuf bx(ctx, x.size() * 4), by(ctx, y0.size() * 4);
+        bx.upload(x);
+        // F32 tiled GEMM (including K=48 which is multiple of 16 but not 32)
+        for (uint32_t Kf : {48u, 512u}) {
+            auto Wf = rand_vec(rng, size_t(M) * Kf, -1.0f, 1.0f);
+            auto xf = rand_vec(rng, size_t(T) * Kf, -1.0f, 1.0f);
+            VkBuf bWf(ctx, Wf.size() * 4), bxf(ctx, xf.size() * 4);
+            bWf.upload(Wf);
+            bxf.upload(xf);
+            for (bool acc : {false, true}) {
+                std::vector<float> want = y0;
+                for (uint32_t t = 0; t < T; ++t)
+                    ref::gemv(Wf.data(), xf.data() + size_t(t) * Kf, want.data() + size_t(t) * M, M, Kf, acc);
+                by.upload(y0);
+                run_one(ctx, [&](VkBatch& b) { k.gemv_f32(b, bWf, bxf, by, M, Kf, acc, T); });
+                parity("gemm_f32 2D M=137 K=" + std::to_string(Kf) + " T=67" + (acc ? " +=" : ""),
+                       by.download_vec<float>(y0.size()), want);
+            }
+        }
+        // All 6 native GGUF formats on 2D tiled GEMM
+        for (GgufFmt fmt : {GgufFmt::Q4_0, GgufFmt::Q4_1, GgufFmt::Q8_0, GgufFmt::Q4_K, GgufFmt::Q5_K, GgufFmt::Q6_K}) {
+            const uint32_t gtype = ggml_type_of(fmt);
+            auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f);
+            const size_t rb = ink::gguf::row_bytes(gtype, K);
+            std::vector<uint8_t> q(pad4(size_t(M) * rb), 0);
+            std::vector<float> Wdq(size_t(M) * K);
+            for (uint32_t r = 0; r < M; ++r) {
+                ink::gguf::quantize_row(gtype, W.data() + size_t(r) * K, q.data() + r * rb, K);
+                ink::gguf::dequant_row(gtype, q.data() + r * rb, Wdq.data() + size_t(r) * K, K);
+            }
+            VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb);
+            for (bool acc : {false, true}) {
+                std::vector<float> want = y0;
+                for (uint32_t t = 0; t < T; ++t)
+                    ref::gemv(Wdq.data(), x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K, acc);
+                by.upload(y0);
+                run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, fmt, bW, bx, by, M, K, acc, T); });
+                parity(std::string("gemm_") + gguf_fmt_name(fmt) + "_gguf 2D M=137 K=512 T=67" + (acc ? " +=" : ""),
+                       by.download_vec<float>(y0.size()), want, 1e-4);
+            }
+        }
+        // Boundary shapes: M=1 (heavy row clamping), exact tile M=64 T=64, and M=0 safe no-op
+        for (auto [Mb, Tb] : {std::pair<uint32_t, uint32_t>{1u, spirv::kPrefillMinT}, {64u, 64u}}) {
+            const uint32_t Kb = 256;
+            auto Wb = rand_vec(rng, size_t(Mb) * Kb, -1.0f, 1.0f);
+            auto xb = rand_vec(rng, size_t(Tb) * Kb, -1.0f, 1.0f);
+            const size_t rb = ink::gguf::row_bytes(ink::gguf::GGML_Q4_K, Kb);
+            std::vector<uint8_t> qb(pad4(size_t(Mb) * rb), 0);
+            std::vector<float> Wdq(size_t(Mb) * Kb);
+            for (uint32_t r = 0; r < Mb; ++r) {
+                ink::gguf::quantize_row(ink::gguf::GGML_Q4_K, Wb.data() + size_t(r) * Kb, qb.data() + r * rb, Kb);
+                ink::gguf::dequant_row(ink::gguf::GGML_Q4_K, qb.data() + r * rb, Wdq.data() + size_t(r) * Kb, Kb);
+            }
+            VkBuf bWb = make_gguf_weight_buffer(ctx, qb.data(), size_t(Mb) * rb);
+            VkBuf bxb(ctx, xb.size() * 4), byb(ctx, size_t(Tb) * Mb * 4);
+            bxb.upload(xb);
+            std::vector<float> want(size_t(Tb) * Mb, 0.0f);
+            for (uint32_t t = 0; t < Tb; ++t)
+                ref::gemv(Wdq.data(), xb.data() + size_t(t) * Kb, want.data() + size_t(t) * Mb, Mb, Kb, false);
+            run_one(ctx, [&](VkBatch& b) {
+                k.gemv_q4_k_gguf(b, bWb, bxb, byb, 0, Kb, false, Tb);  // M=0 no-op
+                k.gemv_q4_k_gguf(b, bWb, bxb, byb, Mb, Kb, false, Tb);
+            });
+            parity("gemm_Q4_K_gguf 2D boundary M=" + std::to_string(Mb) + " K=256 T=" + std::to_string(Tb),
+                   byb.download_vec<float>(want.size()), want, 1e-4);
+        }
+        // Odd total block count G (2-byte pad4 tail) on half-word-aligned formats + NaN overwrite (acc=false)
+        for (auto [fmt, Ko] : {std::pair<GgufFmt, uint32_t>{GgufFmt::Q4_0, 32u}, {GgufFmt::Q8_0, 32u}, {GgufFmt::Q6_K, 256u}}) {
+            const uint32_t Mo = 1, To = spirv::kPrefillMinT;
+            const uint32_t gtype = ggml_type_of(fmt);
+            auto Wo = rand_vec(rng, Ko, -1.0f, 1.0f);
+            auto xo = rand_vec(rng, size_t(To) * Ko, -1.0f, 1.0f);
+            const size_t rb = ink::gguf::row_bytes(gtype, Ko);
+            std::vector<uint8_t> qo(pad4(rb), 0);
+            std::vector<float> Wdq(Ko);
+            ink::gguf::quantize_row(gtype, Wo.data(), qo.data(), Ko);
+            ink::gguf::dequant_row(gtype, qo.data(), Wdq.data(), Ko);
+            VkBuf bWo = make_gguf_weight_buffer(ctx, qo.data(), rb);
+            VkBuf bxo(ctx, xo.size() * 4), byo(ctx, size_t(To) * Mo * 4);
+            bxo.upload(xo);
+            std::vector<float> nans(size_t(To) * Mo, std::numeric_limits<float>::quiet_NaN());
+            byo.upload(nans);
+            std::vector<float> want(size_t(To) * Mo, 0.0f);
+            for (uint32_t t = 0; t < To; ++t)
+                ref::gemv(Wdq.data(), xo.data() + size_t(t) * Ko, want.data() + size_t(t) * Mo, Mo, Ko, false);
+            run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, fmt, bWo, bxo, byo, Mo, Ko, false, To); });
+            parity(std::string("gemm_") + gguf_fmt_name(fmt) + "_gguf 2D odd-G M=1 K=" + std::to_string(Ko) + " NaN-safe",
+                   byo.download_vec<float>(want.size()), want, 1e-4);
+        }
+        // gemv_f32 fallback when T >= kPrefillMinT but K % 16 != 0
+        {
+            const uint32_t Mf = 7, Kf = 20, Tf = spirv::kPrefillMinT;
+            auto Wf = rand_vec(rng, size_t(Mf) * Kf, -1.0f, 1.0f);
+            auto xf = rand_vec(rng, size_t(Tf) * Kf, -1.0f, 1.0f);
+            VkBuf bWf(ctx, Wf.size() * 4), bxf(ctx, xf.size() * 4), byf(ctx, size_t(Tf) * Mf * 4);
+            bWf.upload(Wf);
+            bxf.upload(xf);
+            std::vector<float> want(size_t(Tf) * Mf, 0.0f);
+            for (uint32_t t = 0; t < Tf; ++t)
+                ref::gemv(Wf.data(), xf.data() + size_t(t) * Kf, want.data() + size_t(t) * Mf, Mf, Kf, false);
+            run_one(ctx, [&](VkBatch& b) { k.gemv_f32(b, bWf, bxf, byf, Mf, Kf, false, Tf); });
+            parity("gemv_f32 fallback K=20 (K%16!=0) T=16", byf.download_vec<float>(want.size()), want);
+        }
     }
     // argument checks
     {
@@ -826,7 +1050,7 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
     try {
         VkContext ctx(inst, di);
         VkKernels k(ctx);
-        report(true, "19 compute pipelines created from runtime-built SPIR-V");
+        report(true, std::to_string(spirv::shaders().size()) + " compute pipelines created from runtime-built SPIR-V");
         kernel_parity(ctx, k);
         // Marco A1 full-layer resident kernels parity: rope_batch (NeoX + Llama norm), add_bias, kv_write, attn_causal.
         {
@@ -938,9 +1162,9 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                 for (uint32_t win : {0u, 6u}) {
                     VkBatch b(ctx, 8);
                     b.begin();
-                    k.kv_write(b, bKn, bVn, bK, bV, S0, kvd, T, true);
+                    k.kv_write(b, bKn, bVn, bK, bV, S0, kvd, T, VkKvFmt::F16);
                     b.barrier();
-                    k.attn_causal(b, bQ, bK, bV, bO, S0, Hq, Hkv, D, win, scale, T, true);
+                    k.attn_causal(b, bQ, bK, bV, bO, S0, Hq, Hkv, D, win, scale, T, VkKvFmt::F16);
                     b.end();
                     b.submit_wait();
                     std::vector<float> want(size_t(T) * qd);
@@ -971,12 +1195,97 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                 try {
                     VkBatch b(ctx, 4);
                     b.begin();
-                    k.kv_write(b, bKn, bVn, bK, bV, S0 + 1, kvd, T, true);
+                    k.kv_write(b, bKn, bVn, bK, bV, S0 + 1, kvd, T, VkKvFmt::F16);
                     b.end();
                 } catch (const std::invalid_argument&) {
                     threw = true;
                 }
                 report(threw, "kv_write_f16 rejects a range past the end of the fp16 cache");
+            }
+            // Compressed Vulkan KV cache parity: Q8 (3.56x) and asymmetric Q4 (5.33x) across D=64 & D=256,
+            // multi-tile seq (S0=135 > 128), sliding window, zero/constant blocks, exact dequant golden + cosine vs FP32.
+            for (VkKvFmt kfmt : {VkKvFmt::Q8, VkKvFmt::Q4}) {
+                for (auto [Dc, S0c, win] : {std::tuple<uint32_t, uint32_t, uint32_t>{64u, 135u, 0u},
+                                            std::tuple<uint32_t, uint32_t, uint32_t>{256u, 12u, 0u},
+                                            std::tuple<uint32_t, uint32_t, uint32_t>{128u, 20u, 6u}}) {
+                    const uint32_t Tc = 4, Hqc = 4, Hkvc = 2;
+                    const uint32_t kvdc = Hkvc * Dc, qdc = Hqc * Dc;
+                    auto Kfull = rand_vec(rrng, size_t(S0c + Tc) * kvdc, -1.5f, 1.5f);
+                    auto Vfull = rand_vec(rrng, size_t(S0c + Tc) * kvdc, -1.5f, 1.5f);
+                    auto Qc = rand_vec(rrng, size_t(Tc) * qdc, -1.0f, 1.0f);
+                    // Inject all-zero and constant non-zero blocks in BOTH pre-filled CPU KV (pos 0)
+                    // AND GPU-written KV (pos S0c) so both host and GPU kv_write amax==0 / span==0 paths are exercised.
+                    for (uint32_t i = 0; i < 32; ++i) {
+                        Kfull[i] = 0.0f;
+                        Vfull[i] = 0.75f;
+                        Kfull[size_t(S0c) * kvdc + i] = 0.0f;
+                        Vfull[size_t(S0c) * kvdc + i] = -0.625f;
+                    }
+                    const uint64_t tok_b = kv_token_bytes(kfmt, kvdc);
+                    std::vector<uint32_t> Kq_init((size_t(S0c + Tc) * tok_b) / 4, 0);
+                    std::vector<uint32_t> Vq_init((size_t(S0c + Tc) * tok_b) / 4, 0);
+                    if (kfmt == VkKvFmt::Q8) {
+                        quantize_kv_q8(Kfull.data(), size_t(S0c) * kvdc, Kq_init.data());
+                        quantize_kv_q8(Vfull.data(), size_t(S0c) * kvdc, Vq_init.data());
+                    } else {
+                        quantize_kv_q4(Kfull.data(), size_t(S0c) * kvdc, Kq_init.data());
+                        quantize_kv_q4(Vfull.data(), size_t(S0c) * kvdc, Vq_init.data());
+                    }
+                    std::vector<float> Knew(Kfull.begin() + size_t(S0c) * kvdc, Kfull.end());
+                    std::vector<float> Vnew(Vfull.begin() + size_t(S0c) * kvdc, Vfull.end());
+                    VkBuf bK(ctx, Kq_init.size() * 4), bV(ctx, Vq_init.size() * 4);
+                    VkBuf bKn(ctx, Knew.size() * 4), bVn(ctx, Vnew.size() * 4);
+                    VkBuf bQ(ctx, Qc.size() * 4), bO(ctx, Qc.size() * 4);
+                    bK.upload(Kq_init); bV.upload(Vq_init); bKn.upload(Knew); bVn.upload(Vnew); bQ.upload(Qc);
+                    const float scale = 1.0f / std::sqrt(float(Dc));
+                    VkBatch b(ctx, 8);
+                    b.begin();
+                    k.kv_write(b, bKn, bVn, bK, bV, S0c, kvdc, Tc, kfmt);
+                    b.barrier();
+                    k.attn_causal(b, bQ, bK, bV, bO, S0c, Hqc, Hkvc, Dc, win, scale, Tc, kfmt);
+                    b.end();
+                    b.submit_wait();
+                    // Verify GPU kv_write + attn_causal matches CPU dequant golden exactly (<= 1e-4)
+                    std::vector<uint32_t> Kq_all((size_t(S0c + Tc) * tok_b) / 4);
+                    std::vector<uint32_t> Vq_all((size_t(S0c + Tc) * tok_b) / 4);
+                    std::vector<float> Kdq(Kfull.size()), Vdq(Vfull.size());
+                    if (kfmt == VkKvFmt::Q8) {
+                        quantize_kv_q8(Kfull.data(), Kfull.size(), Kq_all.data());
+                        quantize_kv_q8(Vfull.data(), Vfull.size(), Vq_all.data());
+                        dequantize_kv_q8(Kq_all.data(), Kfull.size(), Kdq.data());
+                        dequantize_kv_q8(Vq_all.data(), Vfull.size(), Vdq.data());
+                    } else {
+                        quantize_kv_q4(Kfull.data(), Kfull.size(), Kq_all.data());
+                        quantize_kv_q4(Vfull.data(), Vfull.size(), Vq_all.data());
+                        dequantize_kv_q4(Kq_all.data(), Kfull.size(), Kdq.data());
+                        dequantize_kv_q4(Vq_all.data(), Vfull.size(), Vdq.data());
+                    }
+                    std::vector<float> want_q(size_t(Tc) * qdc), want_f32(size_t(Tc) * qdc);
+                    for (uint32_t t = 0; t < Tc; ++t) {
+                        const uint32_t end_p = S0c + t + 1;
+                        const uint32_t lo = (win > 0 && end_p > win) ? (end_p - win) : 0;
+                        ref::attn_decode(Qc.data() + size_t(t) * qdc, Kdq.data() + size_t(lo) * kvdc,
+                                         Vdq.data() + size_t(lo) * kvdc, want_q.data() + size_t(t) * qdc,
+                                         end_p - lo, Hqc, Hkvc, Dc, scale);
+                        ref::attn_decode(Qc.data() + size_t(t) * qdc, Kfull.data() + size_t(lo) * kvdc,
+                                         Vfull.data() + size_t(lo) * kvdc, want_f32.data() + size_t(t) * qdc,
+                                         end_p - lo, Hqc, Hkvc, Dc, scale);
+                    }
+                    const auto got = bO.download_vec<float>(want_q.size());
+                    double dot_p = 0, na = 0, nb = 0;
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        dot_p += double(got[i]) * want_f32[i];
+                        na += double(got[i]) * got[i];
+                        nb += double(want_f32[i]) * want_f32[i];
+                    }
+                    const double cos_sim = dot_p / std::sqrt(std::max(1e-30, na * nb));
+                    const double cos_floor = (kfmt == VkKvFmt::Q8) ? 0.9999 : 0.995;
+                    char nm[160];
+                    std::snprintf(nm, sizeof(nm), "kv_write + attn_causal_%s D=%u S0=%u win=%u (cos=%.5f >= %.4f)",
+                                  kv_fmt_name(kfmt), Dc, S0c, win, cos_sim, cos_floor);
+                    parity(nm, got, want_q, kfmt == VkKvFmt::Q8 ? 2e-4 : 1e-3);
+                    report(cos_sim >= cos_floor, std::string(nm) + " cosine quality");
+                }
             }
         }
         concurrency_test(ctx, k);
@@ -1119,6 +1428,128 @@ int main(int argc, char** argv) {
             report(!opt.require_device, "--device " + opt.device + " matched at least one device");
         }
         for (uint32_t idx : sel) sums.push_back(run_device(*inst, inst->devices()[idx], opt));
+
+        // SPEC-04 Marco PC-1: Real heterogeneous multi-GPU hardware verification when >= 2 hardware GPUs are present
+        if (opt.device == "all" || opt.device.find(',') != std::string::npos) {
+            std::vector<uint32_t> hw_gpus;
+            try {
+                hw_gpus = resolve_vulkan_devices(inst->devices(), "all");
+            } catch (...) {}
+            if (hw_gpus.size() >= 2) {
+                std::printf("\n== SPEC-04 PC-1: Heterogeneous Multi-GPU Port Channel (%zu HW GPUs) ==\n", hw_gpus.size());
+                try {
+                    auto tp0 = std::chrono::steady_clock::now();
+                    auto probed = probe_gpu_topology(*inst, hw_gpus);
+                    auto tp1 = std::chrono::steady_clock::now();
+                    const double probe_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                    bool probe_ok = probed.size() == hw_gpus.size() && probe_ms < 500.0;
+                    for (const auto& e : probed) {
+                        std::printf("  [probe] #%u %s: BW_vram=%.1f GB/s H2D=%.1f D2H=%.1f sync=%.1f us rebar=%d uma=%d dmabuf=%d\n",
+                                    e.info.index, e.info.name.c_str(), e.bw_vram_gbps, e.bw_h2d_gbps, e.bw_d2h_gbps,
+                                    e.sync_lat_us, e.has_rebar, e.is_uma, e.has_dma_buf);
+                        probe_ok = probe_ok && e.bw_vram_gbps > 0.5 && e.bw_h2d_gbps > 0.1 && e.bw_d2h_gbps > 0.1 && e.sync_lat_us > 0.0;
+                    }
+                    char pmsg[160];
+                    std::snprintf(pmsg, sizeof(pmsg), "PC-1 TopologyProbe (%zu GPUs) completed in %.1f ms", probed.size(), probe_ms);
+                    report(probe_ok, pmsg);
+
+                    // Verify --vulkan-devices auto anti-straggler when discrete + UMA are both present
+                    bool has_disc = false, has_uma = false;
+                    for (const auto& e : probed) {
+                        if (e.is_uma) has_uma = true; else has_disc = true;
+                    }
+                    if (has_disc && has_uma) {
+                        ink::VkDevicePool pool_auto;
+                        pool_auto.init("auto", 0.0, 0, /*tp_force=*/false);
+                        bool no_uma_in_tp = true;
+                        for (uint32_t pi : pool_auto.plan().tp_entry_indices) {
+                            if (pool_auto.probed_topology()[pi].is_uma) no_uma_in_tp = false;
+                        }
+                        report(pool_auto.num_tp_gpus() >= 1 && pool_auto.plan().anti_straggler_triggered && no_uma_in_tp,
+                               "PC-1 auto anti-straggler excludes UMA iGPU when discrete GPU(s) are present");
+                    }
+
+                    // Activate heterogeneous multi-GPU TP across first 2 HW GPUs via tp_force=true
+                    std::string spec2 = std::to_string(hw_gpus[0]) + "," + std::to_string(hw_gpus[1]);
+                    ink::VkDevicePool pool;
+                    pool.init(spec2, 0.0, 0, /*tp_force=*/true);
+                    report(pool.num_tp_gpus() == 2, "PC-1 VkDevicePool initialized 2 heterogeneous HW GPUs: " + pool.plan().summary);
+
+                    Rng mrng(40501);
+                    const uint32_t M = 384, K = 512;
+                    std::vector<float> w_f32(size_t(M) * K), bias(M);
+                    mrng.fill(w_f32, -1.0f, 1.0f);
+                    mrng.fill(bias, -0.5f, 0.5f);
+                    // Build valid Q4_K & Q6_K raw GGUF buffers via ink::gguf::quantize_row
+                    auto make_gguf_mat = [&](uint32_t gtype) {
+                        const size_t rb = ink::gguf::row_bytes(gtype, static_cast<int>(K));
+                        std::vector<uint8_t> raw(size_t(M) * rb);
+                        std::vector<float> deq(size_t(M) * K);
+                        for (uint32_t r = 0; r < M; ++r) {
+                            ink::gguf::quantize_row(gtype, w_f32.data() + size_t(r) * K, raw.data() + size_t(r) * rb, static_cast<int>(K));
+                            ink::gguf::dequant_row(gtype, raw.data() + size_t(r) * rb, deq.data() + size_t(r) * K, static_cast<int>(K));
+                        }
+                        return std::make_pair(std::move(raw), std::move(deq));
+                    };
+                    auto [q4k_raw, q4k_deq] = make_gguf_mat(ink::gguf::GGML_Q4_K);
+                    auto [q6k_raw, q6k_deq] = make_gguf_mat(ink::gguf::GGML_Q6_K);
+
+                    int id_f32_r = pool.upload_row_sharded(ink::gguf::GGML_F32, w_f32.data(), K, M);
+                    int id_f32_c = pool.upload_col_sharded(ink::gguf::GGML_F32, w_f32.data(), K, M);
+                    int id_q4k_r = pool.upload_row_sharded(ink::gguf::GGML_Q4_K, q4k_raw.data(), K, M);
+                    int id_q4k_c = pool.upload_col_sharded(ink::gguf::GGML_Q4_K, q4k_raw.data(), K, M);
+                    int id_q6k_r = pool.upload_row_sharded(ink::gguf::GGML_Q6_K, q6k_raw.data(), K, M);
+                    int id_q6k_c = pool.upload_col_sharded(ink::gguf::GGML_Q6_K, q6k_raw.data(), K, M);
+                    report(id_f32_r >= 0 && id_f32_c >= 0 && id_q4k_r >= 0 && id_q4k_c >= 0 && id_q6k_r >= 0 && id_q6k_c >= 0,
+                           "PC-1 zero-requant RowSharded & ColSharded uploads (F32, Q4_K, Q6_K) across 2 HW GPUs");
+
+                    auto check_mat = [&](const std::string& label, int mid, const std::vector<float>& ref_w, uint32_t T, bool use_bias) {
+                        auto x = rand_vec(mrng, size_t(T) * K, -1.0f, 1.0f);
+                        std::vector<float> got(size_t(T) * M, 0.0f), want(size_t(T) * M, 0.0f);
+                        for (uint32_t t = 0; t < T; ++t) {
+                            ref::gemv(ref_w.data(), x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K);
+                            if (use_bias)
+                                for (uint32_t r = 0; r < M; ++r) want[size_t(t) * M + r] += bias[r];
+                        }
+                        pool.matmul(mid, x.data(), static_cast<int>(T), got.data(), use_bias ? &bias : nullptr);
+                        parity(label, got, want, 1e-4);
+                    };
+                    for (uint32_t T : {1u, 20u}) {
+                        const std::string ts = " T=" + std::to_string(T);
+                        check_mat("PC-1 2-GPU RowSharded F32" + ts, id_f32_r, w_f32, T, true);
+                        check_mat("PC-1 2-GPU ColSharded F32 AllReduce" + ts, id_f32_c, w_f32, T, true);
+                        check_mat("PC-1 2-GPU RowSharded Q4_K" + ts, id_q4k_r, q4k_deq, T, false);
+                        check_mat("PC-1 2-GPU ColSharded Q4_K AllReduce" + ts, id_q4k_c, q4k_deq, T, true);
+                        check_mat("PC-1 2-GPU RowSharded Q6_K" + ts, id_q6k_r, q6k_deq, T, false);
+                        check_mat("PC-1 2-GPU ColSharded Q6_K AllReduce" + ts, id_q6k_c, q6k_deq, T, true);
+                    }
+
+                    // Per-GPU --vram-budget rejection check (10 KiB budget refuses a 768 KiB upload cleanly)
+                    {
+                        ink::VkDevicePool tiny_pool;
+                        tiny_pool.init(spec2, 0.00001, 0, /*tp_force=*/true);
+                        int rej = tiny_pool.upload_row_sharded(ink::gguf::GGML_F32, w_f32.data(), K, M);
+                        report(rej < 0 && tiny_pool.total_resident_bytes() == 0,
+                               "PC-1 per-GPU --vram-budget rejects oversubscribed shard cleanly with 0 leaked bytes");
+                    }
+
+                    // AllReduce 10 KiB microbenchmark (SPEC-04 PC-1: ring reduce+ReBAR WC bcast < 35 us + full GPU barrier reported)
+                    const auto ar = pool.bench_allreduce_10kib_us(100);
+                    char armsg[220];
+                    std::snprintf(armsg, sizeof(armsg),
+                                  "PC-1 AllReduce 10 KiB across 2 HW GPUs: ring=%.2f us (< 35 us), full GPU fence=%.1f us",
+                                  ar.ring_reduce_bcast_us, ar.full_gpu_barrier_us);
+                    report(ar.ring_reduce_bcast_us > 0.0 && ar.ring_reduce_bcast_us < 35.0 && ar.full_gpu_barrier_us > 0.0, armsg);
+
+                    // Regression test (C1): safe re-init() destroys old mats -> slots -> instance in reverse order
+                    pool.init(spec2, 0.0, 0, /*tp_force=*/true);
+                    report(pool.num_tp_gpus() == 2 && pool.total_resident_bytes() == 0,
+                           "PC-1 VkDevicePool safe re-init() teardown without UAF");
+                } catch (const std::exception& e) {
+                    report(false, std::string("PC-1 multi-GPU test error: ") + e.what());
+                }
+            }
+        }
     } else {
         report(!opt.require_device, "at least one Vulkan device present (--require-device)");
     }

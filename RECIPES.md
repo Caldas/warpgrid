@@ -17,6 +17,8 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 | **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) |
 | **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) |
 
+To benchmark a recipe with the standard suite (it launches these scripts with `MODE`, `PORT`, `MAX_SLOTS` and `MAX_SEQ_LEN` set per run), see [bench/README.md](bench/README.md).
+
 ---
 
 ## Lossless Defaults vs Opt-In Speed & Sampling Flags
@@ -183,9 +185,16 @@ Best balance of quality, context length, and speed for 16 GB Apple Silicon Macs:
 hf download cglab-org/Qwen4-35B-A3B-Q3-warpgrid --local-dir ./Qwen4-35B-A3B-Q3
 # OR: uv run --with numpy python3 scripts/qwen4/quantize_q3.py --src ./Qwen4-35B-A3B-NVFP4 --dst ./Qwen4-35B-A3B-Q3
 
-# Serve at 131K context (zero swap thrashing; pass MAX_SEQ_LEN=16384 for 7,113 hot experts)
+# Serve at 131K context (zero swap thrashing; pass MAX_SEQ_LEN=16384 for 7,113 hot experts,
+# or MAX_SEQ_LEN=524288 / 1048576 to auto-enable QSA Sparse KV NVMe offload)
 ./recipes/qwen4/macmini-16gb-q3.sh
 ```
+
+> **Faster Startup & Initial Context Prefill (`pi`):** On 16 GB Macs where initial prefill scales with system prompt size, launching `pi` with fewer auto-loaded extensions/context files keeps turn-1 TTFT snappy:
+> ```bash
+> pi -ne --no-mcp --no-skills --no-context-files
+> ```
+> Adjust the flags depending on which MCP servers, skills, or project context files you actually need for the session.
 
 ### Option B: `Qwen4-35B-A3B-Q2` (100% RAM-Resident, `30.3 tok/s`, chat/prose)
 

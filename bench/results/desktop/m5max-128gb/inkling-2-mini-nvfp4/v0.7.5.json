@@ -1,0 +1,75 @@
+{
+  "box": "m5max-128gb",
+  "build": "inkling-2-mini-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Server: --max-slots 64 --max-seq-len 2048, temp=0, cached=0."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 82.8,
+        "sse_wall_tok_s": 72.9
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 74
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 193.9,
+        "sse_wall_tok_s": 149.7
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 74
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 222.5,
+        "sse_wall_tok_s": 166.5
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 74
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 226.4,
+        "sse_wall_tok_s": 167.8
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 74
+      },
+      "workload": "prose"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), M5 Max Inkling hill-climb baseline column",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "e7174d7",
+    "version": "v0.7.5"
+  }
+}

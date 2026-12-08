@@ -1,0 +1,415 @@
+{
+  "box": "m5max-128gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Prose server: --max-slots 64 --max-seq-len 2048. Code generation (C++20 lock-free SPSC ring buffer): --dflash2 --draft-k 7, --max-slots 16 --max-seq-len 2048. temp=0, cached=0, enable_thinking=false.",
+    "fast-fp8 ranges at c=32 and c=64 span repeated runs at 141566b and d36dced.",
+    "nvfp4-head = WARPGRID_Q4_NVFP4_HEAD=1; nvfp4-dense = WARPGRID_Q4_NVFP4_DENSE=1 (opt-in, reaches 121.3–124.2 tok/s pure decode at c=1).",
+    "fast-fp8 is not always faster on M5 Max: it wins at c=1..8 (memory-bandwidth bound), while lossless wins at c=32..64 because encode_linear_bf16 feeds BF16 into a 128×64 tiled matmul (pso_bf16_gemm_tiled128x64) with no dequantization, whereas encode_linear_fp8 uses a 32×64 tile (pso_fp8_gemm_mpp64) plus per-element kE4M3Lut dequantization and a row-scale epilogue.",
+    "Wave-3: ragged batched prefill (forward_ragged_prefill_greedy, up to 2,048 prompt tokens per CB), batched DFlash 2 verify in one CB, opt-in streaming BF16→NVFP4 head/dense quantization, Metal 4 MPP 32×64×64 tiled NVFP4 GEMM for M >= 4, NVFP4 stack_linears QKVZ/QKV+Idx fusion."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 78.69
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 127,
+        "prompt_tokens": 61
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 96.99
+      },
+      "mode": "dflash2",
+      "shape": {
+        "output_tokens": 127,
+        "prompt_tokens": 61
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 106.22
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 127,
+        "prompt_tokens": 61
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 123.35
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 127,
+        "prompt_tokens": 61
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 621.0,
+        "pure_decode_tok_s": 80.3,
+        "sse_wall_tok_s": 57.8
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 535.8,
+        "pure_decode_tok_s": 331.2,
+        "sse_wall_tok_s": 282.2
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 1299.2,
+        "pure_decode_tok_s": 436.2,
+        "sse_wall_tok_s": 383.2
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 2098.4,
+        "pure_decode_tok_s": 600.9,
+        "sse_wall_tok_s": 520.8
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 274.4,
+        "pure_decode_tok_s": 107.8,
+        "sse_wall_tok_s": 87.6
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 509.0,
+        "pure_decode_tok_s": 416.3,
+        "sse_wall_tok_s": 344.9
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": [
+          1415.9,
+          1976.4
+        ],
+        "pure_decode_tok_s": [
+          402.1,
+          403.3
+        ],
+        "sse_wall_tok_s": [
+          337.6,
+          353.0
+        ]
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": [
+          2099.8,
+          2388.3
+        ],
+        "pure_decode_tok_s": [
+          523.6,
+          534.6
+        ],
+        "sse_wall_tok_s": [
+          454.3,
+          470.2
+        ]
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 264.8,
+        "pure_decode_tok_s": 112.0,
+        "sse_wall_tok_s": 90.9
+      },
+      "mode": "fast-fp8+nvfp4-head",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 501.9,
+        "pure_decode_tok_s": 413.1,
+        "sse_wall_tok_s": 343.5
+      },
+      "mode": "fast-fp8+nvfp4-head",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 2548.7,
+        "pure_decode_tok_s": 505.7,
+        "sse_wall_tok_s": 437.0
+      },
+      "mode": "fast-fp8+nvfp4-head",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 360.2,
+        "pure_decode_tok_s": 121.3,
+        "sse_wall_tok_s": 90.5
+      },
+      "mode": "fast-fp8+nvfp4-dense",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 32,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 1453.3,
+        "pure_decode_tok_s": 437.5,
+        "sse_wall_tok_s": 378.7
+      },
+      "mode": "fast-fp8+nvfp4-dense",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 64,
+      "method": "sse",
+      "metrics": {
+        "median_ttft_ms": 2077.7,
+        "pure_decode_tok_s": 581.4,
+        "sse_wall_tok_s": 506.7
+      },
+      "mode": "fast-fp8+nvfp4-dense",
+      "shape": {
+        "output_tokens": 128,
+        "prompt_tokens": 86
+      },
+      "workload": "prose"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 80.5,
+        "sse_wall_tok_s": 76.2
+      },
+      "mode": "lossless",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 107.1,
+        "sse_wall_tok_s": 98.8
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 153.8,
+        "sse_wall_tok_s": 138.8
+      },
+      "mode": "dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 4,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 148.6,
+        "sse_wall_tok_s": 142.5
+      },
+      "mode": "dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 193.5,
+        "sse_wall_tok_s": 180.2
+      },
+      "mode": "dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 182.0,
+        "sse_wall_tok_s": 159.4
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 4,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 135.4,
+        "sse_wall_tok_s": 128.3
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    },
+    {
+      "concurrency": 8,
+      "method": "sse",
+      "metrics": {
+        "pure_decode_tok_s": 207.0,
+        "sse_wall_tok_s": 191.8
+      },
+      "mode": "fast-fp8+dflash2",
+      "shape": {
+        "output_tokens": 256,
+        "prompt_tokens": 127
+      },
+      "workload": "code-cpp-spsc"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), M5 Max Qwen4 Wave-3 column, CLI line and C++20 code-generation table",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "141566b",
+    "version": "v0.7.5-16-g141566b"
+  }
+}

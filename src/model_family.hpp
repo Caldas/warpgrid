@@ -17,12 +17,13 @@ namespace ink {
 
 enum class ModelFamily {
     Unknown,
-    Inkling2,        // inkling2 / inkling2_loop (CUDA/Metal/ROCm Inkling2Model)
-    Qwen4,           // qwen4_moe NVFP4 MoE + Gated DeltaNet (CUDA Qwen4Model)
-    QwenDense,       // qwen2 / qwen2.5 / qwen3 / qwen3.5 (hybrid DeltaNet) / qwen3_moe (MoE: metadata only)
-    DeepSeekDistill, // DeepSeek-R1-Distill-{Qwen,Llama}: qwen2/llama body + DeepSeek-R1 chat template, 128K
-    DeepSeekV2MLA,   // deepseek_v2 / deepseek_v3 (MLA + MoE)
-    LlamaGeneric,    // llama / mistral / smollm3 (NoPE every 4th layer) / gemma2
+    Inkling2,        // inkling2 / inkling2_loop (first-class CUDA/Metal/ROCm Inkling2Model)
+    Qwen4,           // qwen4_moe NVFP4 MoE + Gated DeltaNet (first-class CUDA/Metal/ROCm Qwen4Model)
+    Ergo,            // Amazon-FMR/Ergo 1.1T/55B active MoE (first-class CUDA ErgoModel)
+    QwenDense,       // Qwen 3.7+ (qwen3_7 / qwen3_7_moe; Qwen < 3.7 retired)
+    DeepSeekDistill, // (retired: DeepSeek < 4.1 Flash blocked at detection time)
+    DeepSeekV2MLA,   // DeepSeek 4.1 Flash+ / Kimi-K2 MLA + MoE (DeepSeek < 4.1 Flash retired)
+    LlamaGeneric,    // llama / mistral / smollm3 / gemma3+ (Gemma < 3 retired)
 };
 
 enum class ModelSource { None, ConfigJson, Gguf };
@@ -31,6 +32,7 @@ inline const char* model_family_name(ModelFamily f) {
     switch (f) {
         case ModelFamily::Inkling2: return "Inkling2";
         case ModelFamily::Qwen4: return "Qwen4";
+        case ModelFamily::Ergo: return "Ergo";
         case ModelFamily::QwenDense: return "QwenDense";
         case ModelFamily::DeepSeekDistill: return "DeepSeekDistill";
         case ModelFamily::DeepSeekV2MLA: return "DeepSeekV2MLA";
@@ -115,7 +117,7 @@ inline void finalize_runnable(ModelFamilyInfo& info) {
                 info.runnable_generic = false;
                 info.note = "hybrid Gated-DeltaNet linear attention (" + info.arch +
                             ") is detected but not yet executed by the generic CPU engine";
-            } else if (info.arch == "gemma2" || info.arch == "gemma3") {
+            } else if (info.arch == "gemma3") {
                 info.runnable_generic = false;
                 info.note = info.arch + " needs logit soft-capping + sandwich norms (not yet in the generic engine)";
             } else if (info.is_moe) {
@@ -124,7 +126,7 @@ inline void finalize_runnable(ModelFamilyInfo& info) {
             break;
         case ModelFamily::DeepSeekV2MLA:
             info.runnable_generic = true;
-            info.note = "DeepSeek-V2/V3 MLA + MoE";
+            info.note = "MLA + MoE (" + info.arch + ")";
             break;
         default:
             break;
@@ -133,26 +135,75 @@ inline void finalize_runnable(ModelFamilyInfo& info) {
 
 } // namespace detail
 
+// Explicitly block retired legacy architectures:
+//   - No Qwen before 3.7 (use Qwen4 or Qwen 3.7+)
+//   - No DeepSeek before 4.1 Flash (use DeepSeek 4.1 Flash+)
+//   - No Gemma before 3 (use Gemma 3+)
+// Returns empty string if the architecture is allowed.
+inline std::string retired_model_reason(const std::string& arch_raw,
+                                        const std::string& archs = "",
+                                        const std::string& name = "") {
+    std::string a = arch_raw;
+    for (auto& c : a) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+
+    // Qwen < 3.7
+    if (a == "qwen" || a == "qwen1" || a == "qwen1_5" || a == "qwen15" ||
+        a == "qwen2" || a == "qwen2_5" || a == "qwen25" ||
+        a == "qwen2_moe" || a == "qwen2moe" || a == "qwen2_vl" || a == "qwen2_5_vl" ||
+        a == "qwen3" || a == "qwen3_moe" || a == "qwen3moe" ||
+        a == "qwen3_5" || a == "qwen35" || a == "qwen3_5_text" ||
+        a == "qwen3_5_moe" || a == "qwen35moe" ||
+        a == "qwen3_next" || a == "qwen3next" || a == "qwen3_6" || a == "qwen36" ||
+        detail::icontains(archs, "Qwen2") ||
+        (detail::icontains(archs, "Qwen3") && !detail::icontains(archs, "Qwen3_7") && !detail::icontains(archs, "Qwen37"))) {
+        return "retired architecture '" + (arch_raw.empty() ? archs : arch_raw) +
+               "': Qwen < 3.7 is no longer supported (use Qwen4 or Qwen 3.7+)";
+    }
+
+    // DeepSeek < 4.1 Flash
+    if (a == "deepseek" || a == "deepseek_v2" || a == "deepseek2" ||
+        a == "deepseek_v3" || a == "deepseek3" || a == "deepseek_v3_2" ||
+        a == "deepseek_r1" || a == "deepseek_r2" ||
+        detail::icontains(archs, "DeepseekForCausalLM") ||
+        detail::icontains(archs, "DeepseekV2") ||
+        detail::icontains(archs, "DeepseekV3") ||
+        detail::icontains(name, "DeepSeek-R1") ||
+        detail::icontains(name, "DeepSeek-V2") ||
+        detail::icontains(name, "DeepSeek-V3")) {
+        return "retired architecture '" + (arch_raw.empty() ? name : arch_raw) +
+               "': DeepSeek < 4.1 Flash is no longer supported (use DeepSeek 4.1 Flash+)";
+    }
+
+    // Gemma < 3
+    if (a == "gemma" || a == "gemma1" || a == "gemma2" ||
+        detail::icontains(archs, "GemmaForCausalLM") ||
+        detail::icontains(archs, "Gemma2ForCausalLM")) {
+        return "retired architecture '" + (arch_raw.empty() ? archs : arch_raw) +
+               "': Gemma < 3 is no longer supported (use Gemma 3+)";
+    }
+
+    return "";
+}
+
 // Classify a HF architecture string (config.json model_type or GGUF general.architecture).
 inline ModelFamily classify_arch(const std::string& arch) {
+    if (!retired_model_reason(arch).empty()) return ModelFamily::Unknown;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling") return ModelFamily::Inkling2;
     if (arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4") return ModelFamily::Qwen4;
-    if (arch == "qwen2" || arch == "qwen3" || arch == "qwen3_5" || arch == "qwen35" || arch == "qwen3_5_text" ||
-        arch == "qwen3_moe" || arch == "qwen3moe" || arch == "qwen2_moe" || arch == "qwen2moe" ||
-        arch == "qwen3_next" || arch == "qwen3next" || arch == "qwen35moe" || arch == "qwen3_5_moe")
+    if (arch == "ergo") return ModelFamily::Ergo;
+    if (arch == "qwen3_7" || arch == "qwen37" || arch == "qwen3_7_moe" || arch == "qwen37moe")
         return ModelFamily::QwenDense;
-    if (arch == "deepseek_v2" || arch == "deepseek_v3" || arch == "deepseek2" || arch == "deepseek3" ||
+    if (arch == "deepseek4_flash" || arch == "deepseek41_flash" ||
+        arch == "deepseek_v4_flash" || arch == "deepseek_v4_1_flash" ||
         arch == "kimi_k2")
         return ModelFamily::DeepSeekV2MLA;
-    if (arch == "deepseek") return ModelFamily::DeepSeekDistill;
-    if (arch == "llama" || arch == "mistral" || arch == "smollm3" || arch == "gemma2" || arch == "gemma3")
+    if (arch == "llama" || arch == "mistral" || arch == "smollm3" || arch == "gemma3" || arch == "gemma4")
         return ModelFamily::LlamaGeneric;
     return ModelFamily::Unknown;
 }
 
 inline bool arch_is_moe(const std::string& arch) {
-    return arch == "qwen3_moe" || arch == "qwen3moe" || arch == "qwen2_moe" || arch == "qwen2moe" ||
-           arch == "qwen3_next" || arch == "qwen3next" || arch == "qwen35moe" || arch == "qwen3_5_moe";
+    return arch == "qwen3_7_moe" || arch == "qwen37moe";
 }
 
 // ---- config.json ----
@@ -178,13 +229,23 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
         return info;
     }
 
+    // Explicitly reject retired legacy architectures (Qwen < 3.7, DeepSeek < 4.1 Flash, Gemma < 3).
+    if (std::string retired = retired_model_reason(mt, archs, info.name); !retired.empty()) {
+        info.family = ModelFamily::Unknown;
+        info.runnable_generic = false;
+        info.note = std::move(retired);
+        return info;
+    }
+
     info.family = classify_arch(mt);
     if (info.family == ModelFamily::Unknown) {
         if (detail::icontains(archs, "Inkling2")) info.family = ModelFamily::Inkling2;
         else if (detail::icontains(archs, "Qwen4Moe")) info.family = ModelFamily::Qwen4;
-        else if (detail::icontains(archs, "DeepseekV2") || detail::icontains(archs, "DeepseekV3")) info.family = ModelFamily::DeepSeekV2MLA;
-        else if (detail::icontains(archs, "Qwen2") || detail::icontains(archs, "Qwen3")) info.family = ModelFamily::QwenDense;
-        else if (detail::icontains(archs, "Llama") || detail::icontains(archs, "Mistral") ||
+        else if (detail::icontains(archs, "ErgoForCausalLM")) info.family = ModelFamily::Ergo;
+        else if (detail::icontains(archs, "DeepseekV4") || detail::icontains(archs, "Deepseek4")) info.family = ModelFamily::DeepSeekV2MLA;
+        else if (detail::icontains(archs, "Qwen3_7") || detail::icontains(archs, "Qwen37")) info.family = ModelFamily::QwenDense;
+        else if (detail::icontains(archs, "Gemma3") || detail::icontains(archs, "Gemma4") ||
+                 detail::icontains(archs, "Llama") || detail::icontains(archs, "Mistral") ||
                  detail::icontains(archs, "SmolLM3")) info.family = ModelFamily::LlamaGeneric;
     }
 
@@ -193,11 +254,10 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
     info.hidden_size = tc["hidden_size"].as_int(0);
     info.is_moe = arch_is_moe(mt) || (tc.contains("num_experts") && tc["num_experts"].as_int(0) > 0 &&
                                       info.family == ModelFamily::QwenDense);
-    info.hybrid_linear_attention = (mt == "qwen3_5" || mt == "qwen3_5_text" || mt == "qwen3_next" ||
-                                    (tc.contains("layer_types") && tc["layer_types"].is_array() &&
-                                     tc["layer_types"].arr.size() > 0 &&
-                                     tc["layer_types"].arr[0].is_string() &&
-                                     tc["layer_types"].arr[0].as_str() == "linear_attention"));
+    info.hybrid_linear_attention = (tc.contains("layer_types") && tc["layer_types"].is_array() &&
+                                    tc["layer_types"].arr.size() > 0 &&
+                                    tc["layer_types"].arr[0].is_string() &&
+                                    tc["layer_types"].arr[0].as_str() == "linear_attention");
     const json::Value* rs = nullptr;
     if (tc.contains("rope_scaling") && tc["rope_scaling"].is_object()) rs = &tc["rope_scaling"];
     if (rs) {
@@ -228,13 +288,7 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
         info.is_moe = m.n_routed_experts > 0;
     }
 
-    // DeepSeek-R1-Distill: qwen2/llama body + R1 tokenizer/chat template.
-    info.deepseek_r1_template = detail::has_deepseek_r1_markers(tokenizer_text) ||
-                                detail::icontains(info.name, "DeepSeek-R1");
-    if (info.deepseek_r1_template &&
-        (info.family == ModelFamily::QwenDense || info.family == ModelFamily::LlamaGeneric) && !info.is_moe) {
-        info.family = ModelFamily::DeepSeekDistill;
-    }
+    info.deepseek_r1_template = detail::has_deepseek_r1_markers(tokenizer_text);
     detail::finalize_runnable(info);
     return info;
 }
@@ -249,6 +303,12 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     info.source = ModelSource::Gguf;
     info.arch = g.arch();
     info.name = g.get_str("general.name", g.get_str("general.basename"));
+    if (std::string retired = retired_model_reason(info.arch, "", info.name); !retired.empty()) {
+        info.family = ModelFamily::Unknown;
+        info.runnable_generic = false;
+        info.note = std::move(retired);
+        return info;
+    }
     info.family = classify_arch(info.arch);
     info.context_length = g.arch_int("context_length", 0);
     info.num_layers = (int)g.arch_int("block_count", 0);
@@ -279,13 +339,7 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     }
 
     std::string tmpl = g.get_str("tokenizer.chat_template");
-    std::string pre = g.get_str("tokenizer.ggml.pre");
-    info.deepseek_r1_template = detail::has_deepseek_r1_markers(tmpl) || pre == "deepseek-r1-qwen" ||
-                                detail::icontains(info.name, "DeepSeek-R1");
-    if (info.deepseek_r1_template &&
-        (info.family == ModelFamily::QwenDense || info.family == ModelFamily::LlamaGeneric) && !info.is_moe) {
-        info.family = ModelFamily::DeepSeekDistill;
-    }
+    info.deepseek_r1_template = detail::has_deepseek_r1_markers(tmpl);
     detail::finalize_runnable(info);
     // The weights may be runnable while the tokenizer is not (e.g. Mistral/Llama-2 SentencePiece GGUFs):
     // refuse at detection time instead of failing later in configure_tokenizer_from_gguf.

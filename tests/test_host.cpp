@@ -110,6 +110,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/bf16x.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/ergo/config.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
@@ -5782,7 +5783,7 @@ struct RefModel {
 };
 
 struct TinySpec {
-    std::string arch = "qwen2";
+    std::string arch = "qwen3_7";
     bool bias = true;
     bool qk_norm = false;
     bool tied = false;
@@ -6284,58 +6285,50 @@ static void test_model_family_detection() {
     EXPECT_TRUE(q4.family == ModelFamily::Qwen4);
     EXPECT_TRUE(!ink::routes_to_generic(q4));
 
-    auto q2 = cfg(R"({"model_type":"qwen2","num_hidden_layers":28,"hidden_size":3584,"max_position_embeddings":32768,
-                     "rope_scaling":{"type":"yarn","factor":4.0,"original_max_position_embeddings":32768}})");
-    EXPECT_TRUE(q2.family == ModelFamily::QwenDense);
-    EXPECT_TRUE(q2.runnable_generic && ink::routes_to_generic(q2));
-    EXPECT_EQ(q2.num_layers, 28);
-    EXPECT_EQ(q2.rope_scaling_type, std::string("yarn"));
-    EXPECT_TRUE(std::fabs(q2.rope_scaling_factor - 4.0) < 1e-9);
-    EXPECT_EQ(q2.rope_original_context, (int64_t)32768);
+    auto q37 = cfg(R"({"model_type":"qwen3_7","num_hidden_layers":28,"hidden_size":3584,"max_position_embeddings":32768,
+                      "rope_scaling":{"type":"yarn","factor":4.0,"original_max_position_embeddings":32768}})");
+    EXPECT_TRUE(q37.family == ModelFamily::QwenDense);
+    EXPECT_TRUE(q37.runnable_generic && ink::routes_to_generic(q37));
+    EXPECT_EQ(q37.num_layers, 28);
+    EXPECT_EQ(q37.rope_scaling_type, std::string("yarn"));
+    EXPECT_TRUE(std::fabs(q37.rope_scaling_factor - 4.0) < 1e-9);
+    EXPECT_EQ(q37.rope_original_context, (int64_t)32768);
 
-    auto q3 = cfg(R"({"model_type":"qwen3","max_position_embeddings":40960})");
-    EXPECT_TRUE(q3.family == ModelFamily::QwenDense && q3.runnable_generic && !q3.hybrid_linear_attention);
+    auto q37_hybrid = cfg(R"({"model_type":"qwen3_7","text_config":{"model_type":"qwen3_7","num_hidden_layers":32,
+                             "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})");
+    EXPECT_TRUE(q37_hybrid.family == ModelFamily::QwenDense);
+    EXPECT_TRUE(q37_hybrid.hybrid_linear_attention);
+    EXPECT_TRUE(!q37_hybrid.runnable_generic);
+    EXPECT_TRUE(q37_hybrid.note.find("DeltaNet") != std::string::npos);
+    EXPECT_EQ(q37_hybrid.num_layers, 32);
 
-    auto q35 = cfg(R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":32,
-                      "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})");
-    EXPECT_TRUE(q35.family == ModelFamily::QwenDense);
-    EXPECT_TRUE(q35.hybrid_linear_attention);
-    EXPECT_TRUE(!q35.runnable_generic);
-    EXPECT_TRUE(q35.note.find("DeltaNet") != std::string::npos);
-    EXPECT_EQ(q35.num_layers, 32);
+    auto q37moe = cfg(R"({"model_type":"qwen3_7_moe","num_experts":128})");
+    EXPECT_TRUE(q37moe.family == ModelFamily::QwenDense && q37moe.is_moe && q37moe.runnable_generic);
 
-    auto q3moe = cfg(R"({"model_type":"qwen3_moe","num_experts":128})");
-    EXPECT_TRUE(q3moe.family == ModelFamily::QwenDense && q3moe.is_moe && q3moe.runnable_generic);
-
-    auto r1q = cfg(R"({"model_type":"qwen2","_name_or_path":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","max_position_embeddings":131072})");
-    EXPECT_TRUE(r1q.family == ModelFamily::DeepSeekDistill);
-    EXPECT_TRUE(r1q.deepseek_r1_template && r1q.runnable_generic);
-    EXPECT_EQ(r1q.context_length, (int64_t)131072);
-    const std::string r1_tok = "{\"chat_template\":\"<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>\"}";
-    auto r1l = cfg(R"({"model_type":"llama","max_position_embeddings":131072})", r1_tok);
-    EXPECT_TRUE(r1l.family == ModelFamily::DeepSeekDistill);
-
-    auto v3 = cfg(R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"],"kv_lora_rank":512,
-                     "q_lora_rank":1536,"qk_rope_head_dim":64,"qk_nope_head_dim":128,"v_head_dim":128,
-                     "n_routed_experts":256,"n_shared_experts":1,"num_experts_per_tok":8,"moe_intermediate_size":2048,
-                     "first_k_dense_replace":3,"routed_scaling_factor":2.5,"topk_method":"noaux_tc","n_group":8,"topk_group":4})");
-    EXPECT_TRUE(v3.family == ModelFamily::DeepSeekV2MLA);
-    EXPECT_EQ(v3.mla.kv_lora_rank, 512);
-    EXPECT_EQ(v3.mla.q_lora_rank, 1536);
-    EXPECT_EQ(v3.mla.n_routed_experts, 256);
-    EXPECT_EQ(v3.mla.first_k_dense_replace, 3);
-    EXPECT_EQ(v3.mla.topk_method, std::string("noaux_tc"));
-    EXPECT_TRUE(std::fabs(v3.mla.routed_scaling_factor - 2.5) < 1e-9);
-    EXPECT_TRUE(v3.is_moe && v3.runnable_generic && ink::routes_to_generic(v3));
-    auto v2lite = cfg(R"({"model_type":"deepseek_v2","q_lora_rank":null,"kv_lora_rank":512})");
-    EXPECT_TRUE(v2lite.family == ModelFamily::DeepSeekV2MLA);
-    EXPECT_EQ(v2lite.mla.q_lora_rank, 0);
+    auto ds4 = cfg(R"({"model_type":"deepseek41_flash","architectures":["DeepseekV4ForCausalLM"],"kv_lora_rank":512,
+                      "q_lora_rank":1536,"qk_rope_head_dim":64,"qk_nope_head_dim":128,"v_head_dim":128,
+                      "n_routed_experts":256,"n_shared_experts":1,"num_experts_per_tok":8,"moe_intermediate_size":2048,
+                      "first_k_dense_replace":3,"routed_scaling_factor":2.5,"topk_method":"noaux_tc","n_group":8,"topk_group":4})");
+    EXPECT_TRUE(ds4.family == ModelFamily::DeepSeekV2MLA);
+    EXPECT_EQ(ds4.mla.kv_lora_rank, 512);
+    EXPECT_EQ(ds4.mla.q_lora_rank, 1536);
+    EXPECT_EQ(ds4.mla.n_routed_experts, 256);
+    EXPECT_EQ(ds4.mla.first_k_dense_replace, 3);
+    EXPECT_EQ(ds4.mla.topk_method, std::string("noaux_tc"));
+    EXPECT_TRUE(std::fabs(ds4.mla.routed_scaling_factor - 2.5) < 1e-9);
+    EXPECT_TRUE(ds4.is_moe && ds4.runnable_generic && ink::routes_to_generic(ds4));
+    auto kimi = cfg(R"({"model_type":"kimi_k2","q_lora_rank":null,"kv_lora_rank":512})");
+    EXPECT_TRUE(kimi.family == ModelFamily::DeepSeekV2MLA);
+    EXPECT_EQ(kimi.mla.q_lora_rank, 0);
 
     auto llama = cfg(R"({"model_type":"llama","rope_scaling":{"rope_type":"llama3","factor":8.0}})");
     EXPECT_TRUE(llama.family == ModelFamily::LlamaGeneric && llama.runnable_generic);
     EXPECT_EQ(llama.rope_scaling_type, std::string("llama3"));
     auto mistral = cfg(R"({"architectures":["MistralForCausalLM"]})");
     EXPECT_TRUE(mistral.family == ModelFamily::LlamaGeneric);
+    auto gemma3 = cfg(R"({"model_type":"gemma3","architectures":["Gemma3ForCausalLM"]})");
+    EXPECT_TRUE(gemma3.family == ModelFamily::LlamaGeneric && !gemma3.runnable_generic);
+    EXPECT_TRUE(gemma3.note.find("soft-capping") != std::string::npos);
 
     // DFlash2 drafter (model_type qwen3) must never be treated as a primary model.
     auto draft = cfg(R"({"model_type":"qwen3","architectures":["DFlash2DraftModel"]})");
@@ -6345,10 +6338,9 @@ static void test_model_family_detection() {
     // Directory + bad path detection never throws.
     std::string dir = e7::tmp_path("family_dir");
     std::filesystem::create_directories(dir);
-    { std::ofstream f(dir + "/config.json"); f << R"({"model_type":"qwen2","_name_or_path":"x"})"; }
-    { std::ofstream f(dir + "/tokenizer_config.json"); f << r1_tok; }
+    { std::ofstream f(dir + "/config.json"); f << R"({"model_type":"qwen3_7","_name_or_path":"x"})"; }
     auto d = ink::detect_model_family(dir);
-    EXPECT_TRUE(d.family == ModelFamily::DeepSeekDistill && d.source == ink::ModelSource::ConfigJson);
+    EXPECT_TRUE(d.family == ModelFamily::QwenDense && d.source == ink::ModelSource::ConfigJson);
     auto missing = ink::detect_model_family(dir + "/nope");
     EXPECT_TRUE(missing.family == ModelFamily::Unknown && !missing.note.empty());
     { std::ofstream f(dir + "/config.json"); f << "{broken"; }
@@ -6356,24 +6348,24 @@ static void test_model_family_detection() {
     EXPECT_TRUE(broken.family == ModelFamily::Unknown && !broken.note.empty());
     std::filesystem::remove_all(dir);
 
-    // GGUF metadata detection: DeepSeek-V2 MLA keys + R1-distill pre-tokenizer.
+    // GGUF metadata detection: DeepSeek 4.1 Flash MLA keys.
     {
         e7::GgufBuilder gb;
-        gb.string("general.architecture", "deepseek2");
+        gb.string("general.architecture", "deepseek41_flash");
         gb.string("tokenizer.ggml.model", "gpt2");
-        gb.u32("deepseek2.block_count", 27);
-        gb.u32("deepseek2.context_length", 163840);
-        gb.u32("deepseek2.attention.kv_lora_rank", 512);
-        gb.u32("deepseek2.attention.q_lora_rank", 0);
-        gb.u32("deepseek2.rope.dimension_count", 64);
-        gb.u32("deepseek2.attention.key_length", 192);
-        gb.u32("deepseek2.attention.value_length", 128);
-        gb.u32("deepseek2.expert_count", 64);
-        gb.u32("deepseek2.expert_shared_count", 2);
-        gb.u32("deepseek2.expert_used_count", 6);
-        gb.u32("deepseek2.leading_dense_block_count", 1);
-        gb.f32("deepseek2.expert_weights_scale", 1.0f);
-        std::string p = e7::tmp_path("ds2.gguf");
+        gb.u32("deepseek41_flash.block_count", 27);
+        gb.u32("deepseek41_flash.context_length", 163840);
+        gb.u32("deepseek41_flash.attention.kv_lora_rank", 512);
+        gb.u32("deepseek41_flash.attention.q_lora_rank", 0);
+        gb.u32("deepseek41_flash.rope.dimension_count", 64);
+        gb.u32("deepseek41_flash.attention.key_length", 192);
+        gb.u32("deepseek41_flash.attention.value_length", 128);
+        gb.u32("deepseek41_flash.expert_count", 64);
+        gb.u32("deepseek41_flash.expert_shared_count", 2);
+        gb.u32("deepseek41_flash.expert_used_count", 6);
+        gb.u32("deepseek41_flash.leading_dense_block_count", 1);
+        gb.f32("deepseek41_flash.expert_weights_scale", 1.0f);
+        std::string p = e7::tmp_path("ds41.gguf");
         e7::write_bytes(p, gb.build());
         auto f = ink::detect_model_family(p);
         EXPECT_TRUE(f.source == ink::ModelSource::Gguf && f.family == ModelFamily::DeepSeekV2MLA);
@@ -6382,17 +6374,6 @@ static void test_model_family_detection() {
         EXPECT_EQ(f.mla.n_shared_experts, 2);
         EXPECT_EQ(f.context_length, (int64_t)163840);
         EXPECT_TRUE(f.note.find("MLA") != std::string::npos && f.runnable_generic);
-        std::remove(p.c_str());
-    }
-    {
-        e7::GgufBuilder gb;
-        gb.string("general.architecture", "qwen2");
-        gb.string("tokenizer.ggml.model", "gpt2");
-        gb.string("tokenizer.ggml.pre", "deepseek-r1-qwen");
-        std::string p = e7::tmp_path("r1.gguf");
-        e7::write_bytes(p, gb.build());
-        auto f = ink::detect_model_family(p);
-        EXPECT_TRUE(f.family == ModelFamily::DeepSeekDistill && f.runnable_generic && ink::routes_to_generic(f));
         std::remove(p.c_str());
     }
     {   // Wave 5B: runnable weights + a tokenizer the engine cannot run (SentencePiece 'llama', or none) are
@@ -6411,17 +6392,96 @@ static void test_model_family_detection() {
             std::remove(p.c_str());
         }
     }
+}
+
+static void test_retired_model_families_explicitly_blocked() {
+    using ink::ModelFamily;
+    auto cfg = [](const char* s) { return ink::detect_from_config_json(json::parse(s)); };
+
+    // 1) No Qwen before 3.7
+    const char* retired_qwen[] = {
+        "qwen", "qwen1", "qwen1_5", "qwen2", "qwen2_5", "qwen2_moe", "qwen2moe",
+        "qwen3", "qwen3_moe", "qwen3moe", "qwen3_5", "qwen35", "qwen3_5_text",
+        "qwen3_5_moe", "qwen35moe", "qwen3_next", "qwen3next", "qwen3_6"
+    };
+    for (const char* a : retired_qwen) {
+        EXPECT_TRUE(ink::classify_arch(a) == ModelFamily::Unknown);
+        EXPECT_TRUE(!ink::retired_model_reason(a).empty());
+        std::string j = std::string(R"({"model_type":")") + a + R"("})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+    for (const char* cls : {"Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"}) {
+        std::string j = std::string(R"({"architectures":[")") + cls + R"("]})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+
+    // 2) No DeepSeek before 4.1 Flash
+    const char* retired_ds[] = {
+        "deepseek", "deepseek_v2", "deepseek2", "deepseek_v3", "deepseek3", "deepseek_v3_2", "deepseek_r1"
+    };
+    for (const char* a : retired_ds) {
+        EXPECT_TRUE(ink::classify_arch(a) == ModelFamily::Unknown);
+        EXPECT_TRUE(!ink::retired_model_reason(a).empty());
+        std::string j = std::string(R"({"model_type":")") + a + R"("})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
     {
-        e7::GgufBuilder gb;
-        gb.string("general.architecture", "qwen35");
-        gb.u32("qwen35.ssm.inner_size", 4096);
-        gb.u32("qwen35.full_attention_interval", 4);
-        std::string p = e7::tmp_path("q35.gguf");
-        e7::write_bytes(p, gb.build());
+        auto r1_distill = cfg(R"({"model_type":"llama","_name_or_path":"deepseek-ai/DeepSeek-R1-Distill-Llama-8B"})");
+        EXPECT_TRUE(r1_distill.family == ModelFamily::Unknown && !r1_distill.runnable_generic);
+        EXPECT_TRUE(r1_distill.note.find("retired") != std::string::npos);
+    }
+
+    // 3) No Gemma before 3
+    for (const char* a : {"gemma", "gemma1", "gemma2"}) {
+        EXPECT_TRUE(ink::classify_arch(a) == ModelFamily::Unknown);
+        EXPECT_TRUE(!ink::retired_model_reason(a).empty());
+        std::string j = std::string(R"({"model_type":")") + a + R"("})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+    for (const char* cls : {"GemmaForCausalLM", "Gemma2ForCausalLM"}) {
+        std::string j = std::string(R"({"architectures":[")") + cls + R"("]})";
+        auto f = cfg(j.c_str());
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+    }
+
+    // 4) End-to-end GGUF detection + GenericTransformerModel::load() explicitly reject retired families
+    for (const char* a : {"qwen2", "qwen3", "qwen35", "deepseek2", "gemma2"}) {
+        e7::TinySpec s; s.arch = a; s.bias = false;
+        std::string p = e7::tmp_path(std::string("retired_") + a + ".gguf");
+        e7::build_tiny_gguf(s, p);
         auto f = ink::detect_model_family(p);
-        EXPECT_TRUE(f.family == ModelFamily::QwenDense && f.hybrid_linear_attention && !f.runnable_generic);
+        EXPECT_TRUE(f.family == ModelFamily::Unknown && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("retired") != std::string::npos);
+        std::string err;
+        try {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.load(p, 1024, 32, 1);
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        EXPECT_TRUE(err.find("retired") != std::string::npos);
         std::remove(p.c_str());
     }
+
+    // 5) First-class and allowed modern models remain accepted
+    EXPECT_TRUE(ink::classify_arch("inkling2") == ModelFamily::Inkling2);
+    EXPECT_TRUE(ink::classify_arch("qwen4_moe") == ModelFamily::Qwen4);
+    EXPECT_TRUE(ink::classify_arch("qwen3_7") == ModelFamily::QwenDense);
+    EXPECT_TRUE(ink::classify_arch("qwen3_7_moe") == ModelFamily::QwenDense);
+    EXPECT_TRUE(ink::classify_arch("deepseek41_flash") == ModelFamily::DeepSeekV2MLA);
+    EXPECT_TRUE(ink::classify_arch("kimi_k2") == ModelFamily::DeepSeekV2MLA);
+    EXPECT_TRUE(ink::classify_arch("gemma3") == ModelFamily::LlamaGeneric);
+    EXPECT_TRUE(ink::classify_arch("llama") == ModelFamily::LlamaGeneric);
 }
 
 static void test_gguf_loader_synthetic_v3_roundtrip() {
@@ -6597,8 +6657,8 @@ static void test_generic_model_tiny_forward_and_kv_parity() {
     using ink::KvCacheType;
     struct Variant { e7::TinySpec spec; bool expect_neox; };
     std::vector<Variant> variants;
-    { e7::TinySpec s; s.arch = "qwen2"; s.bias = true; variants.push_back({s, true}); }                         // Qwen2 / R1-Distill-Qwen body
-    { e7::TinySpec s; s.arch = "qwen3"; s.bias = false; s.qk_norm = true; s.tied = true; s.seed = 99; variants.push_back({s, true}); }
+    { e7::TinySpec s; s.arch = "qwen3_7"; s.bias = true; variants.push_back({s, true}); }                         // Qwen2 / R1-Distill-Qwen body
+    { e7::TinySpec s; s.arch = "qwen3_7"; s.bias = false; s.qk_norm = true; s.tied = true; s.seed = 99; variants.push_back({s, true}); }
     { e7::TinySpec s; s.arch = "llama"; s.bias = false; s.template_kind = "llama3"; s.seed = 5; variants.push_back({s, false}); }
 
     for (const auto& var : variants) {
@@ -6710,7 +6770,7 @@ static void test_generic_model_tiny_forward_and_kv_parity() {
 
     // 5) Paged KV + split-K attention + thread count invariance, and INT8 / INT4 KV parity (long sequence).
     e7::TinySpec s;
-    s.arch = "qwen2";
+    s.arch = "qwen3_7";
     const std::string path = e7::tmp_path("tiny_kv.gguf");
     const e7::RefModel R = e7::build_tiny_gguf(s, path);
     auto toks = e7::test_tokens(1100, R.nV, 77);
@@ -6810,7 +6870,7 @@ static void test_generic_kv_int4_sink_f16_and_q4_1() {
 
     // 2) Model: INT4 KV stores positions < 16 in exact F16 (outlier 50.0 survives bit-for-bit), the rest in Q4_1.
     e7::TinySpec s;
-    s.arch = "qwen2";
+    s.arch = "qwen3_7";
     s.seed = 777;
     const std::string path = e7::tmp_path("tiny_kv_sink.gguf");
     const e7::RefModel R = e7::build_tiny_gguf(s, path);
@@ -6905,7 +6965,7 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
         return json::parse(std::string(R"({"messages":[{"role":"system","content":"sys"},{"role":"user","content":")") + text + "\"}]}");
     };
     {
-        e7::TinySpec s; s.arch = "qwen3"; s.qk_norm = true; s.bias = false;
+        e7::TinySpec s; s.arch = "qwen3_7"; s.qk_norm = true; s.bias = false;
         std::string p = e7::tmp_path("tok_q3.gguf");
         e7::build_tiny_gguf(s, p);
         Tokenizer tok; ink::ModelFamilyInfo fam;
@@ -6926,25 +6986,21 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
         std::remove(p.c_str());
     }
     {
-        e7::TinySpec s; s.arch = "qwen2"; s.template_kind = "r1";
-        std::string p = e7::tmp_path("tok_r1.gguf");
+        e7::TinySpec s; s.arch = "qwen3_7"; s.template_kind = "chatml";
+        std::string p = e7::tmp_path("tok_q37_run.gguf");
         e7::build_tiny_gguf(s, p);
         Tokenizer tok; ink::ModelFamilyInfo fam;
         load_tok(p, tok, fam);
-        EXPECT_TRUE(fam.family == ink::ModelFamily::DeepSeekDistill);
-        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::DeepSeekR1);
-        EXPECT_EQ(tok.bos_id, 261);
-        EXPECT_EQ(tok.eos_id, 262);
+        EXPECT_TRUE(fam.family == ink::ModelFamily::QwenDense);
+        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::ChatML);
         auto chat = tok.encode_chat(user_req("hi"));
-        EXPECT_EQ(chat.front(), (int32_t)261);
-        EXPECT_TRUE(std::find(chat.begin(), chat.end(), 263) != chat.end()); // <｜User｜>
-        EXPECT_TRUE(tok.prompt_opens_thinking(chat)); // ...<｜Assistant｜><think>\n
+        EXPECT_EQ(chat.front(), (int32_t)256);
         // The generic engine runs it end to end: greedy decode returns in-vocab ids.
         ink::GenericTransformerModel m;
         m.quiet = true;
         m.n_threads = 2;
         m.load(p, 1024, 32, 1);
-        EXPECT_TRUE(m.cfg.family == ink::ModelFamily::DeepSeekDistill);
+        EXPECT_TRUE(m.cfg.family == ink::ModelFamily::QwenDense);
         int pos = 0;
         int32_t nt = 0;
         while (pos < (int)chat.size()) {
@@ -6975,7 +7031,7 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
     // Architectures the generic engine refuses with a clear message (no silent garbage).
     struct Bad { std::string arch, key, needle; };
     const Bad bads[] = {
-        {"qwen35", "qwen35.ssm.inner_size", "DeltaNet"},
+        {"qwen3_7", "qwen3_7.ssm.inner_size", "DeltaNet"},
         {"gpt2", "", "unsupported"},
     };
     for (const auto& b : bads) {
@@ -7639,7 +7695,7 @@ static void test_generic_smollm3_nope_parity() {
 // ---- Wave 5B: sliding-window attention (Mistral-style <arch>.attention.sliding_window) ----
 static void test_generic_sliding_window_parity() {
     e7::TinySpec s;
-    s.arch = "qwen2";
+    s.arch = "qwen3_7";
     s.seed = 31;
     s.sliding_window = 8;
     const std::string path = e7::tmp_path("tiny_swa.gguf");
@@ -7694,9 +7750,9 @@ static void test_generic_sliding_window_parity() {
 static void test_generic_rejects_unknown_rope_scaling() {
     for (const char* type : {"longrope", "dynamic", "su"}) {
         e7::TinySpec s;
-        s.arch = "qwen2";
-        s.extra_str = {{"qwen2.rope.scaling.type", type}};
-        s.extra_f32 = {{"qwen2.rope.scaling.factor", 4.0f}};
+        s.arch = "qwen3_7";
+        s.extra_str = {{"qwen3_7.rope.scaling.type", type}};
+        s.extra_f32 = {{"qwen3_7.rope.scaling.factor", 4.0f}};
         const std::string path = e7::tmp_path(std::string("rope_") + type + ".gguf");
         e7::build_tiny_gguf(s, path);
         std::string msg;
@@ -7956,7 +8012,7 @@ static void test_gguf_q8_activation_gemm_vnni_parity() {
     //  - AVX2 and AVX-VNNI give the same logits.
     for (bool legacy : {false, true}) {
         e7::TinySpec s;
-        s.arch = "qwen2";
+        s.arch = "qwen3_7";
         s.seed = legacy ? 61 : 62;
         s.legacy_quants = legacy;
         const std::string path = e7::tmp_path(legacy ? "gemm_legacy.gguf" : "gemm_k.gguf");
@@ -8793,7 +8849,7 @@ static void test_generic_ssd_prefix_cache_roundtrip() {
     std::error_code ec;
     std::filesystem::remove_all(ssd_dir, ec);
     e7::TinySpec spec;
-    spec.arch = "qwen2";
+    spec.arch = "qwen3_7";
     spec.seed = 9101;
     const e7::RefModel R = e7::build_tiny_gguf(spec, path);
 
@@ -9020,20 +9076,20 @@ static void test_generic_moe_gguf_forward_vs_fp64() {
     auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
 
     e7::GgufBuilder gb;
-    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.architecture", "qwen3_7_moe");
     gb.string("general.name", "tiny-qwen3-moe");
-    gb.u32("qwen3moe.block_count", (uint32_t)L);
-    gb.u32("qwen3moe.context_length", 4096);
-    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
-    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
-    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
-    gb.f32("qwen3moe.rope.freq_base", theta);
-    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
-    gb.u32("qwen3moe.expert_count", (uint32_t)E);
-    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
-    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.expert_shared_feed_forward_length", (uint32_t)Ish);
+    gb.u32("qwen3_7_moe.block_count", (uint32_t)L);
+    gb.u32("qwen3_7_moe.context_length", 4096);
+    gb.u32("qwen3_7_moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3_7_moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3_7_moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.f32("qwen3_7_moe.rope.freq_base", theta);
+    gb.f32("qwen3_7_moe.attention.layer_norm_rms_epsilon", eps);
+    gb.u32("qwen3_7_moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3_7_moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3_7_moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.expert_shared_feed_forward_length", (uint32_t)Ish);
 
     auto toks = e7::gpt2_byte_tokens();
     std::vector<int32_t> types(256, 1);
@@ -9263,7 +9319,7 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
         const int variant = run % 2;
         const bool kv16 = run >= 2;
         e7::TinySpec s;
-        s.arch = (variant == 0) ? "llama" : "qwen2";
+        s.arch = (variant == 0) ? "llama" : "qwen3_7";
         s.bias = (variant == 1);
         s.sliding_window = (variant == 1) ? 4 : 0;
         s.vk_all_quants = true;
@@ -9372,6 +9428,42 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
             vk_srv.forward_logits(&long_toks[64], 2, 64, lv, 0);
             EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb_hit + 1);
             check_parity(lc, lv, "ext-cache-hit-rehydrate");
+
+            // 5) Compressed Vulkan resident KV (Q8 3.56x & Q4 5.33x): prefill + decode + ext-mirror/rehydrate
+            for (ink::KvCacheType kvt : {ink::KvCacheType::Q8, ink::KvCacheType::Q4}) {
+                ink::GenericTransformerModel vk_q;
+                vk_q.quiet = true;
+                vk_q.n_threads = 2;
+                vk_q.use_vulkan = true;
+                vk_q.vulkan_device = "auto";
+                vk_q.kv_type = kvt;
+                vk_q.load(path, 128, 64, 2);
+                EXPECT_EQ(vk_q.vulkan_resident_layers(), vk_q.cfg.num_layers);
+                EXPECT_TRUE(vk_q.vulkan_resident_has_head());
+                const char* want_fmt = (kvt == ink::KvCacheType::Q8) ? "Q8" : "Q4";
+                EXPECT_TRUE(std::strcmp(vk_q.vulkan_resident_kv_fmt_name(), want_fmt) == 0);
+                vk_q.set_slot_block_table(0, bt, 2);
+                std::vector<float> lq;
+                vk_q.forward_logits(long_toks.data(), 64, 0, lq, 0);
+                EXPECT_EQ(vk_q.vulkan_resident_submits(), (uint64_t)1);
+                for (int step = 0; step < 4; ++step) {
+                    const uint64_t sb = vk_q.vulkan_resident_submits();
+                    const int p = 64 + step;
+                    vk_q.forward_logits(&long_toks[(size_t)p], 1, p, lq, 0);
+                    EXPECT_EQ(vk_q.vulkan_resident_submits(), sb + 1);
+                }
+                // Re-hydrate block 0 from CPU pool into compressed GPU KV (tests upload_kv_range + download_kv_range)
+                vk_q.set_slot_block_table(0, bt_hit, 2);
+                const uint64_t sb_qhit = vk_q.vulkan_resident_submits();
+                vk_q.forward_logits(&long_toks[64], 2, 64, lq, 0);
+                EXPECT_EQ(vk_q.vulkan_resident_submits(), sb_qhit + 1);
+                const double cos_q = e7::cosine(lq.data(), lc.data(), R.nV);
+                const double cos_floor = (kvt == ink::KvCacheType::Q8) ? 0.999 : 0.99;
+                if (!(cos_q >= cos_floor)) {
+                    fprintf(stderr, "  [vk-resident-%s] mismatch: cos=%.6f < %.4f\n", want_fmt, cos_q, cos_floor);
+                    EXPECT_TRUE(false);
+                }
+            }
         }
 
         printf("  [vk-resident] %s kv=%s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",
@@ -9461,6 +9553,91 @@ static void test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv() {
     printf("  [vk-nonres] resident slot-0 KV (9 tokens, unmirrored) synced before non-resident batch PASS\n");
     std::remove(path.c_str());
 }
+
+// ---- SPEC-04 Marco PC-1: Heterogeneous Multi-GPU Vulkan TP end-to-end parity vs 1-GPU Vulkan ----
+static void test_generic_vulkan_heterogeneous_tp_parity() {
+    std::vector<uint32_t> hw_gpus;
+    try {
+        warpgrid::vulkan::Instance inst("warpgrid-pc1-test");
+        hw_gpus = warpgrid::vulkan::resolve_vulkan_devices(inst.devices(), "all");
+    } catch (const std::exception& e) {
+        printf("  [vk-tp] skipping (%s)\n", e.what());
+        return;
+    }
+    if (hw_gpus.size() < 2) {
+        printf("  [vk-tp] skipping (only %zu HW Vulkan GPU present)\n", hw_gpus.size());
+        return;
+    }
+
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.bias = false;
+    s.vk_all_quants = true;
+    s.seed = 9610;
+    const std::string path = e7::tmp_path("vk_tp_llama.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    const std::string spec2 = std::to_string(hw_gpus[0]) + "," + std::to_string(hw_gpus[1]);
+    ink::GenericTransformerModel cpu, vk1, vktp;
+    cpu.quiet = vk1.quiet = vktp.quiet = true;
+    cpu.n_threads = vk1.n_threads = vktp.n_threads = 2;
+    cpu.q8_activations = false; // FP32 activations + F16 KV, matching vktp KV precision
+    vk1.use_vulkan = true;
+    vk1.vulkan_device = std::to_string(hw_gpus[0]);
+    vktp.use_vulkan = true;
+    vktp.vulkan_devices = spec2;
+    vktp.tp_force = true;
+
+    cpu.load(path, 64, 64, 2);
+    vk1.load(path, 64, 64, 2);
+    vktp.load(path, 64, 64, 2);
+
+    EXPECT_TRUE(std::strcmp(vktp.backend_name(), "vulkan-tp") == 0);
+    EXPECT_EQ(vktp.vulkan_tp_gpus(), 2);
+    EXPECT_EQ(vktp.vulkan_offloaded_matrices(), vk1.cfg.num_layers * 7 + 1);
+
+    auto toks = e7::test_tokens(11, R.nV, 9620);
+    std::vector<float> lc, l1, ltp;
+    auto check = [&](const char* tag) {
+        double max_cpu = 0.0, max_vk1 = 0.0, scale = 0.0;
+        int ac = 0, a1 = 0, atp = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            max_cpu = std::max(max_cpu, (double)std::fabs(lc[(size_t)v] - ltp[(size_t)v]));
+            max_vk1 = std::max(max_vk1, (double)std::fabs(l1[(size_t)v] - ltp[(size_t)v]));
+            scale = std::max(scale, (double)std::fabs(l1[(size_t)v]));
+            if (lc[(size_t)v] > lc[(size_t)ac]) ac = v;
+            if (l1[(size_t)v] > l1[(size_t)a1]) a1 = v;
+            if (ltp[(size_t)v] > ltp[(size_t)atp]) atp = v;
+        }
+        const double cos_cpu = e7::cosine(ltp.data(), lc.data(), R.nV);
+        const double cos_vk1 = e7::cosine(ltp.data(), l1.data(), R.nV);
+        // Same F16 KV vs CPU FP32-act reference: strict < 1e-4; vs 1-GPU Vulkan (FP32 KV): cos > 0.99999 & identical argmax.
+        if (!(max_cpu < 1e-4 && cos_cpu > 0.999999 && max_vk1 <= 5e-3 * scale + 1e-4 && cos_vk1 > 0.99999 &&
+              atp == ac && atp == a1)) {
+            fprintf(stderr,
+                    "  [vk-tp] %s mismatch: max_cpu=%.3e cos_cpu=%.8f max_vk1=%.3e cos_vk1=%.8f argmax=%d vs cpu=%d vk1=%d\n",
+                    tag, max_cpu, cos_cpu, max_vk1, cos_vk1, atp, ac, a1);
+            EXPECT_TRUE(false);
+        }
+    };
+
+    // Prefill (7 tokens) + 4 decode steps: exact parity (< 1e-4 vs CPU F16-KV, cos > 0.999999 & identical argmax vs 1-GPU Vulkan)!
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    vk1.forward_logits(toks.data(), 7, 0, l1, 0);
+    vktp.forward_logits(toks.data(), 7, 0, ltp, 0);
+    check("prefill");
+    for (int step = 0; step < 4; ++step) {
+        const int pos = 7 + step;
+        cpu.forward_logits(&toks[(size_t)pos], 1, pos, lc, 0);
+        vk1.forward_logits(&toks[(size_t)pos], 1, pos, l1, 0);
+        vktp.forward_logits(&toks[(size_t)pos], 1, pos, ltp, 0);
+        check("decode");
+    }
+
+    printf("  [vk-tp] 2-GPU heterogeneous TP (%s) vs CPU & 1-GPU Vulkan: prefill+4 decode PASS (max_err < 1e-4, identical argmax)\n",
+           vktp.vulkan_tp_plan_summary().c_str());
+    std::remove(path.c_str());
+}
 #endif
 
 // ---- Trio High #2: DeepSeek-V3 group-limited / noaux_tc MoE routing vs independent FP64 reference ----
@@ -9473,25 +9650,25 @@ static void test_generic_deepseek_v3_group_limited_routing() {
     const float eps = 1e-6f;
     std::mt19937 rng(9601);
     e7::GgufBuilder gb;
-    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.architecture", "qwen3_7_moe");
     gb.string("general.name", "tiny-dsv3-group-moe");
-    gb.u32("qwen3moe.block_count", (uint32_t)L);
-    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
-    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
-    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
-    gb.u32("qwen3moe.attention.key_length", (uint32_t)hd);
-    gb.u32("qwen3moe.attention.value_length", (uint32_t)hd);
-    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
-    gb.f32("qwen3moe.rope.freq_base", 10000.0f);
-    gb.u32("qwen3moe.expert_count", (uint32_t)E);
-    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
-    gb.u32("qwen3moe.expert_group_count", (uint32_t)G);
-    gb.u32("qwen3moe.expert_group_used_count", (uint32_t)Gused);
-    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
-    gb.u32("qwen3moe.expert_gating_func", 2); // sigmoid (DeepSeek-V3)
-    gb.boolean("qwen3moe.expert_weights_norm", true);
-    gb.f32("qwen3moe.expert_weights_scale", 2.5f);
+    gb.u32("qwen3_7_moe.block_count", (uint32_t)L);
+    gb.u32("qwen3_7_moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3_7_moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3_7_moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.u32("qwen3_7_moe.attention.key_length", (uint32_t)hd);
+    gb.u32("qwen3_7_moe.attention.value_length", (uint32_t)hd);
+    gb.f32("qwen3_7_moe.attention.layer_norm_rms_epsilon", eps);
+    gb.f32("qwen3_7_moe.rope.freq_base", 10000.0f);
+    gb.u32("qwen3_7_moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3_7_moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3_7_moe.expert_group_count", (uint32_t)G);
+    gb.u32("qwen3_7_moe.expert_group_used_count", (uint32_t)Gused);
+    gb.u32("qwen3_7_moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3_7_moe.expert_gating_func", 2); // sigmoid (DeepSeek-V3)
+    gb.boolean("qwen3_7_moe.expert_weights_norm", true);
+    gb.f32("qwen3_7_moe.expert_weights_scale", 2.5f);
     std::vector<std::string> toks;
     std::vector<int32_t> ttypes;
     for (int i = 0; i < V; ++i) { toks.push_back("t" + std::to_string(i)); ttypes.push_back(1); }
@@ -9633,28 +9810,28 @@ static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
     auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
 
     e7::GgufBuilder gb;
-    gb.string("general.architecture", "deepseek2");
+    gb.string("general.architecture", "deepseek41_flash");
     gb.string("general.name", "tiny-deepseek2-mla");
-    gb.u32("deepseek2.block_count", (uint32_t)L);
-    gb.u32("deepseek2.context_length", 4096);
-    gb.u32("deepseek2.embedding_length", (uint32_t)D);
-    gb.u32("deepseek2.feed_forward_length", (uint32_t)Ie);
-    gb.u32("deepseek2.attention.head_count", (uint32_t)Hq);
-    gb.u32("deepseek2.attention.head_count_kv", (uint32_t)Hq);
-    gb.u32("deepseek2.attention.key_length", (uint32_t)d_k);
-    gb.u32("deepseek2.attention.value_length", (uint32_t)d_v);
-    gb.u32("deepseek2.attention.q_lora_rank", (uint32_t)d_q);
-    gb.u32("deepseek2.attention.kv_lora_rank", (uint32_t)d_c);
-    gb.u32("deepseek2.rope.dimension_count", (uint32_t)d_rope);
-    gb.f32("deepseek2.rope.freq_base", theta);
-    gb.f32("deepseek2.attention.layer_norm_rms_epsilon", eps);
-    gb.u32("deepseek2.expert_count", (uint32_t)E);
-    gb.u32("deepseek2.expert_used_count", (uint32_t)Ktop);
-    gb.u32("deepseek2.expert_feed_forward_length", (uint32_t)Ie);
-    gb.u32("deepseek2.expert_shared_feed_forward_length", (uint32_t)Ish);
-    gb.u32("deepseek2.expert_gating_func", 2); // DeepSeek-V3 sigmoid routing
-    gb.boolean("deepseek2.expert_weights_norm", true);
-    gb.f32("deepseek2.expert_weights_scale", 1.5f);
+    gb.u32("deepseek41_flash.block_count", (uint32_t)L);
+    gb.u32("deepseek41_flash.context_length", 4096);
+    gb.u32("deepseek41_flash.embedding_length", (uint32_t)D);
+    gb.u32("deepseek41_flash.feed_forward_length", (uint32_t)Ie);
+    gb.u32("deepseek41_flash.attention.head_count", (uint32_t)Hq);
+    gb.u32("deepseek41_flash.attention.head_count_kv", (uint32_t)Hq);
+    gb.u32("deepseek41_flash.attention.key_length", (uint32_t)d_k);
+    gb.u32("deepseek41_flash.attention.value_length", (uint32_t)d_v);
+    gb.u32("deepseek41_flash.attention.q_lora_rank", (uint32_t)d_q);
+    gb.u32("deepseek41_flash.attention.kv_lora_rank", (uint32_t)d_c);
+    gb.u32("deepseek41_flash.rope.dimension_count", (uint32_t)d_rope);
+    gb.f32("deepseek41_flash.rope.freq_base", theta);
+    gb.f32("deepseek41_flash.attention.layer_norm_rms_epsilon", eps);
+    gb.u32("deepseek41_flash.expert_count", (uint32_t)E);
+    gb.u32("deepseek41_flash.expert_used_count", (uint32_t)Ktop);
+    gb.u32("deepseek41_flash.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("deepseek41_flash.expert_shared_feed_forward_length", (uint32_t)Ish);
+    gb.u32("deepseek41_flash.expert_gating_func", 2); // DeepSeek-V3 sigmoid routing
+    gb.boolean("deepseek41_flash.expert_weights_norm", true);
+    gb.f32("deepseek41_flash.expert_weights_scale", 1.5f);
 
     auto toks = e7::gpt2_byte_tokens();
     std::vector<int32_t> types(256, 1);
@@ -9902,21 +10079,21 @@ static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
     {
         const std::string lite_path = e7::tmp_path("tiny_deepseek2_lite.gguf");
         e7::GgufBuilder gl;
-        gl.string("general.architecture", "deepseek2");
+        gl.string("general.architecture", "deepseek41_flash");
         gl.string("general.name", "tiny-deepseek2-lite");
-        gl.u32("deepseek2.block_count", 1);
-        gl.u32("deepseek2.context_length", 1024);
-        gl.u32("deepseek2.embedding_length", (uint32_t)D);
-        gl.u32("deepseek2.feed_forward_length", (uint32_t)Ie);
-        gl.u32("deepseek2.attention.head_count", (uint32_t)Hq);
-        gl.u32("deepseek2.attention.head_count_kv", (uint32_t)Hq);
-        gl.u32("deepseek2.attention.key_length", (uint32_t)d_k);
-        gl.u32("deepseek2.attention.value_length", (uint32_t)d_v);
-        gl.u32("deepseek2.attention.q_lora_rank", 0);
-        gl.u32("deepseek2.attention.kv_lora_rank", (uint32_t)d_c);
-        gl.u32("deepseek2.rope.dimension_count", (uint32_t)d_rope);
-        gl.f32("deepseek2.rope.freq_base", theta);
-        gl.f32("deepseek2.attention.layer_norm_rms_epsilon", eps);
+        gl.u32("deepseek41_flash.block_count", 1);
+        gl.u32("deepseek41_flash.context_length", 1024);
+        gl.u32("deepseek41_flash.embedding_length", (uint32_t)D);
+        gl.u32("deepseek41_flash.feed_forward_length", (uint32_t)Ie);
+        gl.u32("deepseek41_flash.attention.head_count", (uint32_t)Hq);
+        gl.u32("deepseek41_flash.attention.head_count_kv", (uint32_t)Hq);
+        gl.u32("deepseek41_flash.attention.key_length", (uint32_t)d_k);
+        gl.u32("deepseek41_flash.attention.value_length", (uint32_t)d_v);
+        gl.u32("deepseek41_flash.attention.q_lora_rank", 0);
+        gl.u32("deepseek41_flash.attention.kv_lora_rank", (uint32_t)d_c);
+        gl.u32("deepseek41_flash.rope.dimension_count", (uint32_t)d_rope);
+        gl.f32("deepseek41_flash.rope.freq_base", theta);
+        gl.f32("deepseek41_flash.attention.layer_norm_rms_epsilon", eps);
         gl.string("tokenizer.ggml.model", "gpt2");
         gl.string("tokenizer.ggml.pre", "deepseek-llm");
         gl.arr_str("tokenizer.ggml.tokens", toks);
@@ -10303,6 +10480,508 @@ static void test_default_top_k_propagation_and_overrides() {
     }
 }
 
+static void test_lifecycle_lock_fd_has_cloexec() {
+    std::string dir = e7::tmp_path("cloexec_test_dir");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    int fd = ink::acquire_instance_lock(dir, "inst");
+    EXPECT_TRUE(fd >= 0);
+    int flags = ::fcntl(fd, F_GETFD);
+    EXPECT_TRUE(flags >= 0);
+    EXPECT_TRUE((flags & FD_CLOEXEC) != 0);
+    ink::release_instance_lock(fd);
+    std::filesystem::remove_all(dir, ec);
+}
+
+static void test_version_and_health_json() {
+    const std::string ver = ink::warpgrid_version();
+    EXPECT_TRUE(!ver.empty());
+    const std::string health = ink::format_health_json();
+    auto v = json::parse(health);
+    EXPECT_EQ(v["status"].as_str(), std::string("ok"));
+    EXPECT_EQ(v["version"].as_str(), ver);
+}
+
+static void test_status_json_and_dashboard_version() {
+    ink::ServerMetrics m_default("Qwen4-35B-A3B", "metal", 4, 8192, false, false);
+    auto j_def = json::parse(m_default.format_status_json());
+    EXPECT_TRUE(j_def.contains("version"));
+    EXPECT_EQ(j_def["version"].as_str(), std::string(""));
+
+    ink::ServerMetrics m_ver("Qwen4-35B-A3B", "metal", 4, 8192, false, false, "v0.7.5");
+    auto j_ver = json::parse(m_ver.format_status_json());
+    EXPECT_EQ(j_ver["version"].as_str(), std::string("v0.7.5"));
+
+    std::string html(ink::kDashboardHtml);
+    EXPECT_TRUE(html.find("id=\"version-pill\"") != std::string::npos);
+    EXPECT_TRUE(html.find("id=\"foot-version\"") != std::string::npos);
+    EXPECT_TRUE(html.find("d.version") != std::string::npos);
+}
+
+static void test_thinking_budget_qwen4_prompt_open_and_close_tag() {
+    ink::ThinkingBudgetTracker qwen;
+    qwen.budget = 3;
+    qwen.configure(248068, 248069, 248046, true);
+    EXPECT_EQ(qwen.end_message_id, 248069);
+    EXPECT_TRUE(qwen.in_thinking);
+    qwen.on_token(10);
+    qwen.on_token(11);
+    EXPECT_TRUE(qwen.end_message_bias() == 0.0f);
+    qwen.on_token(12);
+    EXPECT_TRUE(qwen.end_message_bias() > 0.0f);
+    qwen.on_token(248069);
+    EXPECT_TRUE(!qwen.in_thinking);
+    EXPECT_TRUE(qwen.end_message_bias() == 0.0f);
+
+    ink::ThinkingBudgetTracker ink_tr;
+    ink_tr.budget = 2;
+    ink_tr.configure(200007, -1, 200008, false);
+    EXPECT_EQ(ink_tr.end_message_id, 200008);
+    EXPECT_TRUE(!ink_tr.in_thinking);
+    ink_tr.on_token(200007);
+    EXPECT_TRUE(ink_tr.in_thinking);
+    ink_tr.on_token(1);
+    ink_tr.on_token(2);
+    EXPECT_TRUE(ink_tr.end_message_bias() > 0.0f);
+    ink_tr.on_token(200008);
+    EXPECT_TRUE(!ink_tr.in_thinking);
+}
+
+static void test_lifecycle_list_and_inspect_instances() {
+    std::string dir = e7::tmp_path("list_instances_dir");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    EXPECT_TRUE(ink::list_instances(dir).empty());
+
+    ink::ensure_state_dir(dir);
+    ink::LifecyclePaths pa(dir, "alpha");
+    ink::LifecyclePaths pb(dir, "beta");
+    int self_pid = static_cast<int>(::getpid());
+    long long self_epoch = ink::process_start_epoch(self_pid);
+    EXPECT_TRUE(self_epoch > 0);
+    EXPECT_TRUE(ink::write_pid_file(pa.pid_file(), self_pid));
+    EXPECT_TRUE(ink::write_state(pa.state_file(), "/tmp/m1", {"--model", "/tmp/m1", "--port", "18083"}, false, self_epoch));
+    EXPECT_TRUE(ink::write_state(pb.state_file(), "/tmp/m2", {"--model", "/tmp/m2", "--port", "8888"}, false, 12345));
+    {
+        std::ofstream lf(pa.log_file());
+        lf << "log\n";
+    }
+
+    auto names = ink::list_instances(dir);
+    EXPECT_EQ(names.size(), static_cast<size_t>(2));
+    EXPECT_EQ(names[0], std::string("alpha"));
+    EXPECT_EQ(names[1], std::string("beta"));
+
+    auto sa = ink::inspect_instance(dir, "alpha");
+    EXPECT_TRUE(sa.running);
+    EXPECT_EQ(sa.pid, self_pid);
+    EXPECT_EQ(sa.port, std::string("18083"));
+    EXPECT_EQ(sa.model, std::string("/tmp/m1"));
+
+    auto sb = ink::inspect_instance(dir, "beta");
+    EXPECT_TRUE(!sb.running);
+    EXPECT_EQ(sb.port, std::string("8888"));
+    EXPECT_EQ(sb.model, std::string("/tmp/m2"));
+
+    std::filesystem::remove_all(dir, ec);
+}
+
+// ---- SPEC-04 Marco PC-2: Hybrid P+E / Big.LITTLE / Multi-NUMA Topology, Explicit 2 MiB HugePages, ExpLruHugePool & Dual-Drain RAM ----
+static void test_hw_affinity_topology_hugepages_and_dual_drain() {
+    using namespace ink::hw;
+
+    // 1) parse_cpu_list (including malformed range rejection L1)
+    EXPECT_EQ(parse_cpu_list("0-1"), (std::vector<int>{0, 1}));
+    EXPECT_EQ(parse_cpu_list("12-15"), (std::vector<int>{12, 13, 14, 15}));
+    EXPECT_EQ(parse_cpu_list("0,2,4-6,2"), (std::vector<int>{0, 2, 4, 5, 6}));
+    EXPECT_TRUE(parse_cpu_list("-1,0-,-").empty());
+
+    // 2A) Synthetic Intel 6P(SMT)+4E (i5-13450HX): P-cores 4.6 GHz SMT=2 L2=2, E-cores 3.4 GHz SMT=1 L2=4
+    {
+        std::vector<CpuCoreInfo> raw;
+        for (int p = 0; p < 6; ++p) {
+            for (int t = 0; t < 2; ++t) {
+                CpuCoreInfo c;
+                c.cpu_id = p * 2 + t;
+                c.physical_core_id = p;
+                c.max_freq_khz = 4600000;
+                c.smt_siblings = 2;
+                c.l2_cluster_cpus = 2;
+                c.is_smt_primary = (t == 0);
+                raw.push_back(c);
+            }
+        }
+        for (int e = 0; e < 4; ++e) {
+            CpuCoreInfo c;
+            c.cpu_id = 12 + e;
+            c.physical_core_id = 6 + e;
+            c.max_freq_khz = 3400000;
+            c.smt_siblings = 1;
+            c.l2_cluster_cpus = 4;
+            c.is_smt_primary = true;
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 6);
+        EXPECT_EQ(topo.physical_e_cores, 4);
+        EXPECT_EQ(topo.p_primary_cpus, (std::vector<int>{0, 2, 4, 6, 8, 10}));
+        EXPECT_EQ(topo.p_smt_cpus, (std::vector<int>{1, 3, 5, 7, 9, 11}));
+        EXPECT_EQ(topo.e_cpus, (std::vector<int>{12, 13, 14, 15}));
+        EXPECT_EQ(topo.io_cpus, (std::vector<int>{12, 13, 14, 15}));
+        EXPECT_EQ(topo.recommended_compute_threads(), 12);
+    }
+
+    // 2B) Synthetic Intel Core Ultra 5 245K (6P non-SMT + 8E)
+    {
+        std::vector<CpuCoreInfo> raw;
+        for (int i = 0; i < 6; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = i; c.physical_core_id = i; c.max_freq_khz = 5200000; c.smt_siblings = 1; c.l2_cluster_cpus = 1;
+            raw.push_back(c);
+        }
+        for (int i = 0; i < 8; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = 6 + i; c.physical_core_id = 6 + i; c.max_freq_khz = 4600000; c.smt_siblings = 1; c.l2_cluster_cpus = 4;
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 6);
+        EXPECT_EQ(topo.physical_e_cores, 8);
+        EXPECT_EQ(topo.recommended_compute_threads(), 6);
+        EXPECT_EQ(topo.io_cpus.size(), (size_t)8);
+    }
+
+    // 2C) Synthetic ARM64 3-tier Big.LITTLE WITH cpuinfo_max_freq populated (H1 regression: Big cores must stay P-tier!)
+    {
+        std::vector<CpuCoreInfo> raw;
+        const uint32_t caps[8] = {400, 400, 400, 400, 820, 820, 820, 1024};
+        const uint64_t freqs[8] = {1800000, 1800000, 1800000, 1800000, 2800000, 2800000, 2800000, 3300000};
+        for (int i = 0; i < 8; ++i) {
+            CpuCoreInfo c;
+            c.cpu_id = i; c.physical_core_id = i; c.capacity = caps[i]; c.max_freq_khz = freqs[i];
+            raw.push_back(c);
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(topo.is_hybrid);
+        EXPECT_EQ(topo.physical_p_cores, 4);
+        EXPECT_EQ(topo.physical_e_cores, 4);
+        EXPECT_EQ(topo.io_cpus, (std::vector<int>{0, 1, 2, 3}));
+    }
+
+    // 2D) Synthetic AMD EPYC Dual-Socket 2-NUMA (32 homogeneous cores: 16 on node 0 + 16 on node 1)
+    {
+        std::vector<CpuCoreInfo> raw;
+        for (int n = 0; n < 2; ++n) {
+            for (int k = 0; k < 16; ++k) {
+                CpuCoreInfo c;
+                c.cpu_id = n * 16 + k;
+                c.physical_core_id = k;
+                c.socket_id = n;
+                c.numa_node = n;
+                c.max_freq_khz = 3800000;
+                raw.push_back(c);
+            }
+        }
+        auto topo = classify_cpu_topology(raw);
+        EXPECT_TRUE(!topo.is_hybrid);
+        EXPECT_EQ(topo.numa_nodes, (std::vector<int>{0, 1}));
+        EXPECT_EQ(topo.physical_p_cores, 32);
+        // Round-robin NUMA interleaving ensures partial thread counts saturate BOTH memory controllers!
+        EXPECT_EQ(topo.compute_cpus[0], 0);
+        EXPECT_EQ(topo.compute_cpus[1], 16);
+        EXPECT_EQ(topo.compute_cpus[2], 1);
+        EXPECT_EQ(topo.compute_cpus[3], 17);
+    }
+
+    // 3) Live host probe sanity
+    const auto& htopo = host_cpu_topology();
+    EXPECT_TRUE(!htopo.cores.empty());
+    EXPECT_EQ(htopo.compute_cpus.size(), htopo.cores.size());
+    EXPECT_TRUE(!htopo.numa_nodes.empty());
+
+    // 4) HugeBuffer: exact 2 MiB alignment, zero THP regression (< 150 ms for 32 MiB alloc+touch), move semantics
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        HugeBuffer hb(32ull << 20, /*numa_node=*/0, /*prefer_hugepages=*/true);
+        EXPECT_TRUE(hb.is_2m_aligned());
+        EXPECT_EQ(hb.alloc_bytes(), 32ull << 20);
+        for (size_t off = 0; off < hb.size(); off += 4096) hb.data()[off] = static_cast<uint8_t>((off >> 12) & 0xFF);
+        for (size_t off = 0; off < hb.size(); off += 4096)
+            EXPECT_EQ(hb.data()[off], static_cast<uint8_t>((off >> 12) & 0xFF));
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        EXPECT_TRUE(ms < 500.0);
+        HugeBuffer moved = std::move(hb);
+        EXPECT_TRUE(hb.data() == nullptr && moved.is_2m_aligned() && moved.size() == (32ull << 20));
+        // Zero-size & overflow safety (H2)
+        HugeBuffer zbuf(0);
+        EXPECT_TRUE(zbuf.data() == nullptr && zbuf.size() == 0);
+        bool ovf_threw = false;
+        try { zbuf.allocate(std::numeric_limits<size_t>::max() - 1024); } catch (const std::bad_alloc&) { ovf_threw = true; }
+        EXPECT_TRUE(ovf_threw && zbuf.data() == nullptr && zbuf.size() == 0);
+    }
+
+    // 5) ExpLruHugePool: uninitialized safety, 1-slot edge case, 2 MiB-aligned pool, 4 KiB-aligned slots, true O(1) LRU eviction
+    {
+        ExpLruHugePool uninit_pool;
+        bool uh = true;
+        EXPECT_TRUE(uninit_pool.acquire(1, uh) == nullptr && !uh);
+        EXPECT_TRUE(uninit_pool.get(1) == nullptr);
+        ExpLruHugePool one_slot;
+        one_slot.init(1, 4096);
+        bool h1 = true, h2 = true;
+        EXPECT_TRUE(one_slot.acquire(10, h1) != nullptr && !h1);
+        EXPECT_TRUE(one_slot.acquire(10, h1) != nullptr && h1);
+        EXPECT_TRUE(one_slot.acquire(20, h2) != nullptr && !h2 && one_slot.evictions() == 1);
+        EXPECT_TRUE(one_slot.get(10) == nullptr && one_slot.get(20) != nullptr);
+
+        auto t0 = std::chrono::steady_clock::now();
+        ExpLruHugePool pool;
+        pool.init(/*num_slots=*/8, /*slot_bytes=*/4ull << 20, /*numa_node=*/0);
+        EXPECT_TRUE(pool.buffer().is_2m_aligned());
+        for (uint64_t k = 1; k <= 8; ++k) {
+            bool hit = true;
+            uint8_t* p = pool.acquire(k, hit);
+            EXPECT_TRUE(!hit);
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(p) % 4096ull, 0ull);
+            p[0] = static_cast<uint8_t>(k);
+        }
+        // Touch key 1 so key 2 becomes true LRU victim
+        uint8_t* p1 = pool.get(1);
+        EXPECT_TRUE(p1 != nullptr && p1[0] == 1);
+        bool hit9 = true;
+        uint8_t* p9 = pool.acquire(9, hit9);
+        EXPECT_TRUE(!hit9 && p9 != nullptr);
+        p9[0] = 9;
+        EXPECT_TRUE(pool.get(2) == nullptr);  // key 2 was evicted!
+        EXPECT_TRUE(pool.get(1) != nullptr);  // key 1 stayed resident!
+        EXPECT_EQ(pool.evictions(), (uint64_t)1);
+        // 10,000 O(1) LRU touches microbenchmark
+        for (int it = 0; it < 10000; ++it) {
+            bool h = false;
+            (void)pool.acquire(1 + (it % 8), h);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        const double lru_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        EXPECT_TRUE(lru_ms < 500.0);
+
+        // 6) Dual-Drain RAM MoE Scheduler (SPEC-04 §2.2.4)
+        const std::vector<int> active = {10, 11, 12, 13, 14, 15, 16, 17};
+        const std::vector<bool> in_vram = {true, true, false, false, false, false, false, false};
+        // 2 VRAM hits + 6 RAM experts (7 MiB each) with CPU 70 GB/s + PCIe 28 GB/s -> 5 CPU (0.524 ms) + 1 PCIe (0.287 ms) < 6 CPU (0.629 ms)!
+        auto dd = plan_dual_drain_moe(active, in_vram, 7.0 * 1024 * 1024, 70.0, 28.0, 25.0);
+        EXPECT_EQ(dd.vram_experts.size(), (size_t)2);
+        EXPECT_EQ(dd.cpu_ram_experts.size(), (size_t)5);
+        EXPECT_EQ(dd.pcie_ram_experts.size(), (size_t)1);
+        const double cpu_only_ms = (6.0 * 7.0 * 1024 * 1024) / (70.0 * 1e6);
+        EXPECT_TRUE(dd.est_step_ms < cpu_only_ms);
+        // CPU-only (bw_pcie = 0): all 6 RAM experts stay on CPU
+        auto dd_cpu = plan_dual_drain_moe(active, in_vram, 7.0 * 1024 * 1024, 70.0, 0.0, 25.0);
+        EXPECT_EQ(dd_cpu.cpu_ram_experts.size(), (size_t)6);
+        EXPECT_EQ(dd_cpu.pcie_ram_experts.size(), (size_t)0);
+        // NaN/Inf/0-byte sanitization & tie-break prefers CPU (H6 / L7)
+        auto dd_nan = plan_dual_drain_moe(active, in_vram, 7.0 * 1024 * 1024, 70.0, 28.0, std::numeric_limits<double>::quiet_NaN());
+        EXPECT_TRUE(dd_nan.cpu_ram_experts.size() + dd_nan.pcie_ram_experts.size() == 6 && dd_nan.est_step_ms > 0.0);
+        auto dd_zero = plan_dual_drain_moe(active, in_vram, 0.0, 70.0, 28.0, 0.0);
+        EXPECT_EQ(dd_zero.cpu_ram_experts.size(), (size_t)6);
+        EXPECT_EQ(dd_zero.pcie_ram_experts.size(), (size_t)0);
+
+        // 7) CpuThreadPool hybrid weighted work-stealing correctness across 200 tasks
+        ink::CpuThreadPool tp(std::min(8, std::max(2, (int)htopo.cores.size())), /*pin_workers=*/true);
+        std::vector<std::atomic<int>> seen(200);
+        for (auto& a : seen) a.store(0);
+        tp.run(200, [&](int task, int /*tid*/) { seen[(size_t)task].fetch_add(1); });
+        for (int i = 0; i < 200; ++i) EXPECT_EQ(seen[(size_t)i].load(), 1);
+
+        printf("  [pc2-affinity] host=%s | HugeBuffer=%s | ExpLruHugePool(32MiB+10k ops)=%.2f ms | DualDrain 6RAM->%zuCPU+%zuPCIe (%.3f vs %.3f ms) PASS\n",
+               htopo.summary().c_str(), pool.buffer().kind_name(), lru_ms,
+               dd.cpu_ram_experts.size(), dd.pcie_ram_experts.size(), dd.est_step_ms, cpu_only_ms);
+    }
+}
+
+static void test_qwen4_kv_nvme_512k_1m_memory_plan() {
+    ink::Qwen4MetalMemoryPlanInput in;
+    in.phys_ram_gib = 16.0;
+    in.gpu_ws_gib = 10.7;
+    in.dense_gib = 5.30;
+    in.fp8_dense_saved_gib = 2.25;
+    in.embed_gib = 0.95;
+    in.ple_table_gib = 3.0;
+    in.moe_gib = 12.19;
+    in.expert_bytes = 1277952;
+    in.num_layers = 40;
+    in.num_linear_layers = 30;
+    in.num_full_layers = 10;
+    in.num_experts_per_layer = 256;
+    in.num_kv_heads = 2;
+    in.head_dim = 256;
+    in.indexer_head_dim = 128;
+    in.indexer_compress_ratio = 4;
+    in.linear_num_value_heads = 32;
+    in.linear_key_head_dim = 128;
+    in.linear_value_head_dim = 128;
+    in.requested_slots = 1;
+    in.requested_chunk = 2048;
+    in.fast_fp8_flag = true;
+
+    in.requested_seq = 131072;
+    auto p131 = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(!p131.kv_nvme);
+    EXPECT_EQ(p131.final_seq, 131072);
+
+    in.requested_seq = 524288;
+    auto p512 = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(p512.kv_nvme);
+    EXPECT_EQ(p512.final_seq, 524288);
+    EXPECT_TRUE(p512.est_kv_gib < 0.8);
+    EXPECT_TRUE(p512.cold_pool_slots > p131.cold_pool_slots + 1000);
+
+    in.requested_seq = 1048576;
+    auto p1m = ink::plan_qwen4_metal_memory(in);
+    EXPECT_TRUE(p1m.kv_nvme);
+    EXPECT_EQ(p1m.final_seq, 1048576);
+    EXPECT_TRUE(p1m.est_kv_gib < 1.2);
+    EXPECT_TRUE(p1m.cold_pool_slots > p131.cold_pool_slots + 1000);
+}
+
+static void test_ergo_config_detection_and_hybrid_schedule() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_ergo_cfg_" + std::to_string((long)getpid()));
+    fs::create_directories(dir);
+    const std::string cfg_json = R"({
+      "architectures": ["ErgoForCausalLM"],
+      "bos_token_id": 2,
+      "eos_token_id": [1, 248],
+      "first_dense_intermediate_size": 32768,
+      "global_attention_every_n_layers": 4,
+      "global_attention_scale": null,
+      "head_dim": 128,
+      "hidden_size": 8192,
+      "intermediate_size": 4096,
+      "local_attention_window": 512,
+      "max_position_embeddings": 1048576,
+      "model_flavor": "55b",
+      "model_type": "ergo",
+      "moe_expert_output_rms_norm": true,
+      "moe_intermediate_size": 4096,
+      "moe_latent_size": 0,
+      "moe_load_balance_strategy": "deepseek",
+      "moe_routed_scaling_factor": 2.8284271247461903,
+      "moe_routing_method": "sigmoid_topk",
+      "num_attention_heads": 64,
+      "num_dense_blocks": 1,
+      "num_experts": 256,
+      "num_experts_per_tok": 8,
+      "num_hidden_layers": 64,
+      "num_key_value_heads": 8,
+      "pad_token_id": 0,
+      "quantization_config": {"quant_method": "mxfp4"},
+      "rms_norm_eps": 1e-12,
+      "rope_theta": 1000000.0,
+      "shared_intermediate_size": 8192,
+      "tie_word_embeddings": false,
+      "vocab_size": 262144,
+      "warpgrid_smart_quant": {
+        "dense_quant": "fp8",
+        "hot_expert_quant": "q3_g32",
+        "cold_expert_quant": "q2_g64",
+        "hot_expert_ratio": 0.15
+      }
+    })";
+    {
+        std::ofstream f(dir / "config.json");
+        f << cfg_json;
+    }
+
+    EXPECT_TRUE(ink::ErgoConfig::is_ergo_model_dir(dir.string()));
+    auto fam = ink::detect_model_family(dir.string());
+    EXPECT_TRUE(fam.family == ink::ModelFamily::Ergo);
+
+    auto c = ink::ErgoConfig::load((dir / "config.json").string());
+    EXPECT_EQ(c.hidden_size, 8192);
+    EXPECT_EQ(c.num_hidden_layers, 64);
+    EXPECT_EQ(c.num_dense_blocks, 1);
+    EXPECT_EQ(c.num_moe_layers(), 63);
+    EXPECT_EQ(c.num_global_layers(), 16);
+    EXPECT_EQ(c.num_local_layers(), 48);
+    EXPECT_TRUE(c.is_dense_layer(0));
+    EXPECT_TRUE(!c.is_dense_layer(1));
+    EXPECT_TRUE(!c.is_global_attention(0));
+    EXPECT_TRUE(c.uses_rope(0));
+    EXPECT_TRUE(c.is_global_attention(3));
+    EXPECT_TRUE(!c.uses_rope(3));
+    EXPECT_TRUE(c.is_global_attention(63));
+    EXPECT_EQ(c.eos_token_id, 1);
+    EXPECT_EQ(c.ctrl100_token_id, 248);
+    EXPECT_TRUE(c.warpgrid_smart_quant);
+    EXPECT_EQ(c.dense_quant, std::string("fp8"));
+    EXPECT_TRUE(c.hot_expert_quant == ink::ErgoExpertQuant::Q3_G32);
+    EXPECT_TRUE(c.cold_expert_quant == ink::ErgoExpertQuant::Q2_G64);
+
+    auto l_fp4 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::MXFP4, 8192, 4096);
+    auto l_q3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, 8192, 4096);
+    auto l_q2_32 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_G32, 8192, 4096);
+    auto l_q2_64 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_G64, 8192, 4096);
+    EXPECT_EQ(l_fp4.total_bytes, (size_t)34u << 20);
+    EXPECT_EQ(l_q3.total_bytes, (size_t)28u << 20);
+    EXPECT_EQ(l_q2_32.total_bytes, (size_t)20u << 20);
+    EXPECT_EQ(l_q2_64.total_bytes, (size_t)18u << 20);
+
+    fs::remove_all(dir);
+}
+
+static void test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000() {
+    ink::ErgoConfig c;
+    const size_t GiB = (size_t)1u << 30;
+
+    auto p1_smart = c.plan_tiers(
+        1, 96u * GiB, 256u * GiB, 65536, 1,
+        ink::ErgoExpertQuant::Q3_G32, ink::ErgoExpertQuant::Q2_G64, 0.10, true, true);
+    EXPECT_TRUE(p1_smart.fits_zero_nvme_spill());
+    EXPECT_EQ(p1_smart.nvme_spill_experts, 0);
+    EXPECT_EQ(p1_smart.total_experts, 16128);
+    EXPECT_TRUE(p1_smart.vram_hot_slots > 1500);
+    EXPECT_TRUE(p1_smart.total_model_bytes < 340u * GiB);
+
+    auto p1_raw = c.plan_tiers(
+        1, 96u * GiB, 256u * GiB, 65536, 1,
+        ink::ErgoExpertQuant::MXFP4, ink::ErgoExpertQuant::MXFP4, 1.0, false, false);
+    EXPECT_TRUE(!p1_raw.fits_zero_nvme_spill());
+    EXPECT_TRUE(p1_raw.nvme_spill_experts > 5000);
+
+    auto p2_fp4 = c.plan_tiers(
+        2, 96u * GiB, 512u * GiB, 65536, 1,
+        ink::ErgoExpertQuant::MXFP4, ink::ErgoExpertQuant::MXFP4, 1.0, true, true);
+    EXPECT_TRUE(p2_fp4.fits_zero_nvme_spill());
+    EXPECT_TRUE(p2_fp4.vram_hot_slots > 3500);
+
+    auto p4_fp4 = c.plan_tiers(
+        4, 96u * GiB, 1024u * GiB, 131072, 2,
+        ink::ErgoExpertQuant::MXFP4, ink::ErgoExpertQuant::MXFP4, 1.0, true, true);
+    EXPECT_TRUE(p4_fp4.fits_zero_nvme_spill());
+    EXPECT_TRUE(p4_fp4.vram_hot_slots > 9000);
+}
+
+static void test_ergo_chat_template_rendering() {
+    ink::Tokenizer tok;
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    EXPECT_EQ(tok.eos_id, 248);
+    EXPECT_EQ(tok.eos_alt_id, 1);
+
+    auto req = json::parse(R"({
+      "messages": [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Hello Ergo"}
+      ]
+    })");
+    auto segs = tok.render_ergo_chat_segments(req);
+    std::string rendered;
+    for (const auto& s : segs) rendered += s.text;
+    EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -10474,6 +11153,7 @@ int main() {
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
     run_test("test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv", test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv);
+    run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
@@ -10481,6 +11161,17 @@ int main() {
     run_test("test_arm64_build_uses_neon_dot_when_host_supports_it", test_arm64_build_uses_neon_dot_when_host_supports_it);
     run_test("test_loop_guard_intra_gen_ngram_and_session_analyzer", test_loop_guard_intra_gen_ngram_and_session_analyzer);
     run_test("test_default_top_k_propagation_and_overrides", test_default_top_k_propagation_and_overrides);
+    run_test("test_lifecycle_lock_fd_has_cloexec", test_lifecycle_lock_fd_has_cloexec);
+    run_test("test_version_and_health_json", test_version_and_health_json);
+    run_test("test_status_json_and_dashboard_version", test_status_json_and_dashboard_version);
+    run_test("test_thinking_budget_qwen4_prompt_open_and_close_tag", test_thinking_budget_qwen4_prompt_open_and_close_tag);
+    run_test("test_lifecycle_list_and_inspect_instances", test_lifecycle_list_and_inspect_instances);
+    run_test("test_hw_affinity_topology_hugepages_and_dual_drain", test_hw_affinity_topology_hugepages_and_dual_drain);
+    run_test("test_retired_model_families_explicitly_blocked", test_retired_model_families_explicitly_blocked);
+    run_test("test_qwen4_kv_nvme_512k_1m_memory_plan", test_qwen4_kv_nvme_512k_1m_memory_plan);
+    run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
+    run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
+    run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -1,0 +1,1 @@
+Write a complete, self-contained C++20 header-only implementation of a lock-free single-producer single-consumer ring buffer class template with try_push and try_pop, followed by a main function that exercises it with two threads. Reply with the code only, in a single fenced code block.

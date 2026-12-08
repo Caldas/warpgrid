@@ -1,0 +1,50 @@
+{
+  "box": "rtx-4050-laptop-6gb",
+  "build": "inkling-2-mini-q3-hybrid",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-05",
+  "notes": [
+    "kv-int4 is !2 (f3c463d): SealKV INT4 + 16-token BMS (--kv-int4); 114.18 ms/tok at 131K.",
+    "baseline-fp8-kv was measured before !2 landed (FP8 KV, head FP8+BF16); its exact commit was not recorded; 278.89 ms/tok at 131K.",
+    "Q3_G64 checkpoint (3.32 MiB expert slot), --max-slots 1, --no-vision, auto --low-mem; 17 × 19 prompt (31 tokens, 36 with DFlash 2), every run reached 323. Decode token counts differ between rows (63, 101, 85, 124, 127): compare as trends, not exact A/B pairs.",
+    "sm_89 lacks Blackwell FP4/MXFP8 tensor cores, so the engine loads head FP8+BF16; the gain does not come from an NVFP4 head."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 3.59
+      },
+      "mode": "baseline-fp8-kv",
+      "shape": {
+        "kv_cache_gib": 2.26,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "386/3072, 1.25 GiB"
+      },
+      "workload": "decode-131k"
+    },
+    {
+      "concurrency": 1,
+      "method": "cli",
+      "metrics": {
+        "decode_tok_s": 8.76
+      },
+      "mode": "kv-int4",
+      "shape": {
+        "kv_cache_gib": 1.3,
+        "max_seq_len": 131072,
+        "vram_expert_pool": "685/3072, 2.22 GiB"
+      },
+      "workload": "decode-131k"
+    }
+  ],
+  "schema": 1,
+  "source": "docs/COMMUNITY_BENCHMARKS.md (hand-written, before the suite), §2.1 hill-climb table (first two steps)",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "f3c463d",
+    "version": "v0.7.0-9-gf3c463d"
+  }
+}

@@ -1,0 +1,113 @@
+[suite]
+version = 1
+ladder = [1, 8]
+
+[[suite.history]]
+version = 1
+corpus_digest = "1c5e30f40d3577cc65cb06e0015c7e054ef780538ffae18c5f30a5201972d175"
+
+[compiler.cpp]
+cmd = ["c++", "-std=c++20", "-fsyntax-only", "-x", "c++", "{src}"]
+suffix = ".cpp"
+
+[[corpus]]
+id = "p1"
+kind = "prose"
+path = "corpus/p1.txt"
+sha256 = "12ed2ad642e096023c3ed35bb278a45eb472c6bf71e09dea9a37d4b213684a57"
+
+[[corpus]]
+id = "c1"
+kind = "code"
+lang = "cpp"
+path = "corpus/c1.txt"
+sha256 = "3461d2e0128b6cbbccf6a3d17422c227525a167fa890e9b72e90a829bc0eec8c"
+
+[[workload]]
+id = "prose"
+kind = "prose"
+prompts = ["p1"]
+max_tokens = 128
+max_seq_len = 2048
+
+[[workload]]
+id = "code"
+kind = "code"
+prompts = ["c1"]
+max_tokens = 512
+max_seq_len = 4096
+
+[[tier]]
+id = "mini"
+title = "Mini boxes"
+workloads = ["prose", "code"]
+
+[[tier]]
+id = "desktop"
+title = "Desktop boxes"
+workloads = ["prose", "code"]
+
+[[build]]
+id = "tiny-q4"
+model = "Tiny"
+quant = "Q4"
+weights_gib = 2.0
+kv_bytes_per_token = 1024
+state_bytes_per_slot = 1048576
+modes = ["lossless", "fast"]
+
+[[build]]
+id = "big-bf16"
+model = "Big"
+quant = "BF16"
+weights_gib = 60.0
+kv_bytes_per_token = 4096
+state_bytes_per_slot = 1048576
+modes = ["lossless"]
+
+[[box]]
+id = "small-box"
+tier = "mini"
+title = "Small Box 16 GB"
+chip = "Chip S"
+backend = "metal"
+memory_gib = 16
+usable_gib = 12
+bandwidth_gbs = 100.0
+status = "measured"
+builds = ["tiny-q4", "big-bf16"]
+
+[[box]]
+id = "big-box"
+tier = "desktop"
+title = "Big Box 128 GB"
+chip = "Chip B"
+backend = "cuda"
+memory_gib = 128
+usable_gib = 100
+bandwidth_gbs = 400.5
+status = "measured"
+builds = ["tiny-q4", "big-bf16"]
+
+[[box]]
+id = "quiet-box"
+tier = "desktop"
+title = "Quiet Box 64 GB"
+chip = "Chip Q"
+backend = "rocm"
+memory_gib = 64
+usable_gib = 48
+status = "untested"
+builds = ["tiny-q4"]
+
+[[box]]
+id = "future-pair"
+tier = "desktop"
+title = "Future Pair"
+chip = "Chip F"
+backend = "metal"
+memory_gib = 64
+nodes = 2
+usable_gib = 96
+status = "planned"
+builds = ["tiny-q4"]

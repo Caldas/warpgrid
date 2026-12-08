@@ -37,6 +37,8 @@ public:
     bool use_cuda_graph = false;
     bool profile_stages = false;
     bool fast_fp8 = false;
+    bool head_nvfp4 = false;
+    bool dense_nvfp4 = false;
     bool batch_spec_enabled = false;
     bool low_mem = false;
     bool hybrid_moe = false;
@@ -79,7 +81,7 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_runtime_profile(RuntimeProfile& p) const;
-    bool supports_ragged_prefill() const { return false; }
+    bool supports_ragged_prefill() const;
     int  max_dspark_slots() const;
     bool nvme_ple_enabled() const;
     bool cold_moe_enabled() const;
@@ -130,7 +132,13 @@ public:
         const DryRepetitionTracker* const* dry_trackers = nullptr);
     void rollback_conv_states(int accepted_len, int slot_id = 0);
     void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
-    template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
+    void forward_ragged_prefill_greedy(
+        const int32_t* h_tokens, const int32_t* h_tok_slots, const int32_t* h_tok_pos,
+        const int32_t* h_slots, const int32_t* h_offsets,
+        int B, int total_T, int32_t* h_out_tokens,
+        const float* temps = nullptr, const float* top_ps = nullptr,
+        const int* top_ks = nullptr, std::mt19937* const* rngs = nullptr,
+        const float* min_ps = nullptr);
 
     void reset_profile();
     void print_profile();

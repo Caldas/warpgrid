@@ -262,6 +262,13 @@ struct ThinkingBudgetTracker {
     bool in_thinking = false;
     int thinking_tokens = 0;
 
+    void configure(int32_t think_start, int32_t think_end, int32_t end_msg, bool starts_in_thinking) {
+        thinking_id = think_start;
+        end_message_id = (think_end >= 0) ? think_end : end_msg;
+        in_thinking = starts_in_thinking && (thinking_id >= 0) && (end_message_id >= 0);
+        thinking_tokens = 0;
+    }
+
     void on_token(int32_t tid) {
         if (budget <= 0 || thinking_id < 0 || end_message_id < 0) return;
         if (tid == thinking_id) {

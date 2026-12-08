@@ -45,6 +45,7 @@ html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--text);
 .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:600;background:var(--accent-soft);color:var(--accent-deep)}
 .pill.warn{background:var(--warn-soft);color:#b45309}
 .pill.err{background:var(--danger-soft);color:#b91c1c}
+.pill.ver{background:var(--surface-alt);color:var(--muted);border:1px solid var(--border);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
 .controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 select,input[type=text],input[type=password],input[type=search]{background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:7px 11px;font:inherit;font-size:13px;color:var(--text);outline:none}
@@ -138,6 +139,7 @@ tbody tr:hover{background:#f8fbfa}
       <button type="button" data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>Settings</button>
     </nav>
     <div class="sidebar-foot">
+      <div id="foot-version">Version: —</div>
       <div id="foot-uptime">Uptime: —</div>
       <div id="foot-poll">Polling: 1.0s</div>
     </div>
@@ -148,6 +150,7 @@ tbody tr:hover{background:#f8fbfa}
       <div class="title-row">
         <h1>Inference Observability</h1>
         <span class="pill" id="cluster-pill"><span class="dot"></span><span id="cluster-pill-text">Connecting…</span></span>
+        <span class="pill ver" id="version-pill" style="display:none"></span>
       </div>
       <div class="controls">
         <select id="node-select" aria-label="Select cluster or node"></select>
@@ -723,9 +726,13 @@ tbody tr:hover{background:#f8fbfa}
     let mergedHistory = [];
     let allLogs = [];
     let allSlots = [];
+    const versions = [];
 
     for (const { node, snap } of okSnaps) {
       const d = snap.data;
+      if (typeof d.version === "string" && d.version.trim() && !versions.includes(d.version.trim())) {
+        versions.push(d.version.trim());
+      }
       const lat = d.latency || {};
       const kv = d.kv_cache || {};
       const rq = d.requests || {};
@@ -778,6 +785,17 @@ tbody tr:hover{background:#f8fbfa}
     document.getElementById("kpi-queue-cap").textContent = "/ " + maxSlots + " slots";
     const qState = reqPending > 0 ? ("Queued (" + reqPending + " waiting)") : (reqActive > 0 ? "Active" : "Stable");
     document.getElementById("kpi-queue-sub").innerHTML = '<span class="dot" style="color:' + (reqPending > 0 ? '#f59e0b' : '#10b981') + '"></span><span>' + esc(qState) + '</span>';
+    const verPill = document.getElementById("version-pill");
+    const verText = versions.join(" · ");
+    if (verText) {
+      verPill.textContent = verText;
+      verPill.style.display = "";
+      document.getElementById("foot-version").textContent = "Version: " + verText;
+    } else {
+      verPill.textContent = "";
+      verPill.style.display = "none";
+      document.getElementById("foot-version").textContent = "Version: —";
+    }
     document.getElementById("foot-uptime").textContent = "Uptime: " + fmtUptime(maxUptime);
     renderRuntimeProfile(okSnaps);
 

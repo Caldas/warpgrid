@@ -1,0 +1,192 @@
+{
+  "box": "macmini-m4-16gb",
+  "build": "qwen4-35b-a3b-q3",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "9-turn realistic coding session (23.8K → 55.4K tokens) on released v0.7.6 (commit 5966544, post-54ae5fd), --fast-fp8 --max-seq-len 262144 --max-slots 1 with QSA sparse KV NVMe offload auto-enabled (idx_comp_k=0.16 GiB, 7,202 hot Cold-MoE experts / 8.57 GiB, MTLIOCommandQueue 11 shards), temp=0, thinking=off, gen=128 per turn (T9 recall probe gen=64).",
+    "100% in-place slot-0 prefix cache hits on turns 2–9. Realistic 128-token replies amortize Cold-MoE LRU warm-up (10.5–13.6 tok/s decode across 23.8K–55.4K context).",
+    "Peak RSS 8.68 GiB, system swap flat (1,060.6 MB baseline → 1,046.2 MB final, max delta +35.8 MB). Turn-9 needle recall at 55,419 tokens (RETRY_BACKOFF_SEED = 0x7A4F in src/retry_policy.cpp): PASS."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 23762,
+        "decode_tok_s": 11.8,
+        "peak_rss_gib": 8.67,
+        "prefill_tok_s": 66.0,
+        "ttft_s": 360.28
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 0,
+        "new_tokens": 23762,
+        "output_tokens": 128,
+        "swap_used_mb": 1030.9
+      },
+      "workload": "coding-turn-1"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 27184,
+        "decode_tok_s": 11.7,
+        "peak_rss_gib": 8.68,
+        "prefill_tok_s": 64.6,
+        "ttft_s": 51.04
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 23889,
+        "new_tokens": 3295,
+        "output_tokens": 128,
+        "swap_used_mb": 1085.3
+      },
+      "workload": "coding-turn-2"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 31476,
+        "decode_tok_s": 13.2,
+        "peak_rss_gib": 8.64,
+        "prefill_tok_s": 61.6,
+        "ttft_s": 67.64
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 27311,
+        "new_tokens": 4165,
+        "output_tokens": 128,
+        "swap_used_mb": 1096.4
+      },
+      "workload": "coding-turn-3"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 36167,
+        "decode_tok_s": 13.2,
+        "peak_rss_gib": 8.65,
+        "prefill_tok_s": 57.0,
+        "ttft_s": 80.05
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 31603,
+        "new_tokens": 4564,
+        "output_tokens": 128,
+        "swap_used_mb": 1094.6
+      },
+      "workload": "coding-turn-4"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 39866,
+        "decode_tok_s": 11.5,
+        "peak_rss_gib": 8.65,
+        "prefill_tok_s": 64.5,
+        "ttft_s": 55.42
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 36294,
+        "new_tokens": 3572,
+        "output_tokens": 128,
+        "swap_used_mb": 1094.9
+      },
+      "workload": "coding-turn-5"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 44524,
+        "decode_tok_s": 13.6,
+        "peak_rss_gib": 8.65,
+        "prefill_tok_s": 57.3,
+        "ttft_s": 79.09
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 39993,
+        "new_tokens": 4531,
+        "output_tokens": 128,
+        "swap_used_mb": 1087.1
+      },
+      "workload": "coding-turn-6"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 51247,
+        "decode_tok_s": 11.1,
+        "peak_rss_gib": 8.64,
+        "prefill_tok_s": 63.7,
+        "ttft_s": 103.59
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 44651,
+        "new_tokens": 6596,
+        "output_tokens": 128,
+        "swap_used_mb": 1086.2
+      },
+      "workload": "coding-turn-7"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 55245,
+        "decode_tok_s": 10.5,
+        "peak_rss_gib": 8.66,
+        "prefill_tok_s": 62.3,
+        "ttft_s": 62.11
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 51374,
+        "new_tokens": 3871,
+        "output_tokens": 128,
+        "swap_used_mb": 1046.2
+      },
+      "workload": "coding-turn-8"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 55419,
+        "decode_tok_s": 11.8,
+        "peak_rss_gib": 3.97,
+        "prefill_tok_s": 11.6,
+        "ttft_s": 4.06
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "cached_tokens": 55372,
+        "new_tokens": 47,
+        "output_tokens": 64,
+        "swap_used_mb": 1046.2
+      },
+      "workload": "coding-turn-9-recall"
+    }
+  ],
+  "schema": 1,
+  "source": "Solo v0.7.6 realistic 9-turn coding session on 16 GB M4 Mac mini (2026-12-07)",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "5966544",
+    "version": "v0.7.6"
+  }
+}

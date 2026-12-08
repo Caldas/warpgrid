@@ -1,0 +1,424 @@
+#pragma once
+#include "json.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ink {
+
+enum class ErgoExpertQuant : uint8_t {
+    MXFP4 = 0,
+    Q3_G32 = 1,
+    Q2_G32 = 2,
+    Q2_G64 = 3,
+};
+
+inline const char* ergo_expert_quant_name(ErgoExpertQuant q) {
+    switch (q) {
+        case ErgoExpertQuant::MXFP4: return "mxfp4";
+        case ErgoExpertQuant::Q3_G32: return "q3_g32";
+        case ErgoExpertQuant::Q2_G32: return "q2_g32";
+        case ErgoExpertQuant::Q2_G64: return "q2_g64";
+    }
+    return "mxfp4";
+}
+
+inline ErgoExpertQuant parse_ergo_expert_quant(const std::string& s) {
+    if (s == "q3_g32" || s == "Q3_G32") return ErgoExpertQuant::Q3_G32;
+    if (s == "q2_g32" || s == "Q2_G32") return ErgoExpertQuant::Q2_G32;
+    if (s == "q2_g64" || s == "Q2_G64") return ErgoExpertQuant::Q2_G64;
+    return ErgoExpertQuant::MXFP4;
+}
+
+struct ErgoExpertLayout {
+    ErgoExpertQuant quant = ErgoExpertQuant::MXFP4;
+    int hidden_size = 8192;
+    int moe_inter = 4096;
+
+    size_t off_up_a = 0, len_up_a = 0;
+    size_t off_up_b = 0, len_up_b = 0;
+    size_t off_up_sc = 0, len_up_sc = 0;
+
+    size_t off_down_a = 0, len_down_a = 0;
+    size_t off_down_b = 0, len_down_b = 0;
+    size_t off_down_sc = 0, len_down_sc = 0;
+
+    size_t total_bytes = 0;
+
+    static size_t align64(size_t x) { return (x + 63u) & ~size_t(63u); }
+
+    static ErgoExpertLayout make(ErgoExpertQuant q, int D, int I) {
+        ErgoExpertLayout l{};
+        l.quant = q;
+        l.hidden_size = D;
+        l.moe_inter = I;
+        size_t cur = 0;
+        auto add = [&](size_t& off, size_t& len, size_t bytes) {
+            off = cur;
+            len = bytes;
+            cur = align64(cur + bytes);
+        };
+        if (q == ErgoExpertQuant::MXFP4) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 2));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 32));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 2));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 32));
+        } else if (q == ErgoExpertQuant::Q3_G32) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
+            add(l.off_up_b, l.len_up_b, (size_t)I * (D / 8));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 32) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
+            add(l.off_down_b, l.len_down_b, (size_t)D * (I / 8));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 32) * sizeof(uint16_t));
+        } else if (q == ErgoExpertQuant::Q2_G32) {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 32) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 32) * sizeof(uint16_t));
+        } else {
+            add(l.off_up_a, l.len_up_a, (size_t)I * (D / 4));
+            add(l.off_up_sc, l.len_up_sc, (size_t)I * (D / 64) * sizeof(uint16_t));
+            add(l.off_down_a, l.len_down_a, (size_t)D * (I / 4));
+            add(l.off_down_sc, l.len_down_sc, (size_t)D * (I / 64) * sizeof(uint16_t));
+        }
+        l.total_bytes = cur;
+        return l;
+    }
+};
+
+struct ErgoTierPlan {
+    int num_gpus = 1;
+    size_t total_vram_bytes = 0;
+    size_t total_ram_bytes = 0;
+    size_t non_expert_bytes = 0;
+    size_t kv_cache_bytes = 0;
+    size_t activation_reserve_bytes = 0;
+    size_t vram_expert_budget_bytes = 0;
+    size_t ram_expert_budget_bytes = 0;
+
+    int total_experts = 0;
+    int hot_experts = 0;
+    int cold_experts = 0;
+    size_t hot_expert_blob_bytes = 0;
+    size_t cold_expert_blob_bytes = 0;
+    size_t total_expert_bytes = 0;
+    size_t total_model_bytes = 0;
+
+    int vram_hot_slots = 0;
+    int ram_cold_slots = 0;
+    int nvme_spill_experts = 0;
+    size_t nvme_spill_bytes = 0;
+
+    bool fits_zero_nvme_spill() const { return nvme_spill_experts == 0; }
+};
+
+struct ErgoConfig {
+    int vocab_size = 262144;
+    int unpadded_vocab_size = 262144;
+    int hidden_size = 8192;
+    int num_hidden_layers = 64;
+    int num_dense_blocks = 1;
+    int first_dense_intermediate_size = 32768;
+    int intermediate_size = 4096;
+    int moe_intermediate_size = 4096;
+    int shared_intermediate_size = 8192;
+
+    int num_attention_heads = 64;
+    int num_key_value_heads = 8;
+    int head_dim = 128;
+    int global_attention_every_n_layers = 4;
+    int local_attention_window = 512;
+    float global_attention_scale = 0.0f;
+    float rope_theta = 1000000.0f;
+
+    int num_experts = 256;
+    int num_experts_per_tok = 8;
+    float moe_routed_scaling_factor = 2.8284271247461903f;
+    bool moe_expert_output_rms_norm = true;
+    int moe_latent_size = 0;
+    std::string moe_routing_method = "sigmoid_topk";
+    std::string moe_load_balance_strategy = "deepseek";
+
+    float rms_norm_eps = 1e-12f;
+    int max_position_embeddings = 1048576;
+    bool tie_word_embeddings = false;
+    int bos_token_id = 2;
+    int eos_token_id = 1;
+    int ctrl100_token_id = 248;
+    int pad_token_id = 0;
+
+    std::string model_flavor = "55b";
+    std::string quant_method = "mxfp4";
+
+    bool warpgrid_smart_quant = false;
+    std::string dense_quant = "bf16";
+    ErgoExpertQuant hot_expert_quant = ErgoExpertQuant::MXFP4;
+    ErgoExpertQuant cold_expert_quant = ErgoExpertQuant::MXFP4;
+    float hot_expert_ratio = 1.0f;
+
+    int sliding_window_size = 512;
+    int rel_extent = 0;
+    float final_logit_softcapping = 0.0f;
+
+    bool is_dense_layer(int layer_idx) const {
+        return layer_idx >= 0 && layer_idx < num_dense_blocks;
+    }
+
+    bool is_global_attention(int layer_idx) const {
+        if (global_attention_every_n_layers <= 0) return true;
+        return ((layer_idx + 1) % global_attention_every_n_layers) == 0;
+    }
+
+    bool uses_rope(int layer_idx) const {
+        return !is_global_attention(layer_idx);
+    }
+
+    int num_moe_layers() const {
+        return std::max(0, num_hidden_layers - num_dense_blocks);
+    }
+
+    int num_global_layers() const {
+        int n = 0;
+        for (int i = 0; i < num_hidden_layers; ++i) {
+            if (is_global_attention(i)) ++n;
+        }
+        return n;
+    }
+
+    int num_local_layers() const {
+        return num_hidden_layers - num_global_layers();
+    }
+
+    float attention_scale(int layer_idx) const {
+        if (is_global_attention(layer_idx) && global_attention_scale > 0.0f) {
+            return global_attention_scale;
+        }
+        return 1.0f / std::sqrt((float)head_dim);
+    }
+
+    size_t non_expert_weight_bytes(bool dense_fp8 = true, bool embed_bf16 = true) const {
+        const size_t D = (size_t)hidden_size;
+        const size_t V = (size_t)vocab_size;
+        const size_t qkv_out = (size_t)(num_attention_heads + 2 * num_key_value_heads) * (size_t)head_dim;
+        const size_t w_elem = dense_fp8 ? 1u : 2u;
+
+        size_t bytes = 0;
+        bytes += V * D * (embed_bf16 ? 2u : 4u);
+        if (!tie_word_embeddings) {
+            bytes += V * D * (dense_fp8 ? 1u : 2u);
+        }
+        bytes += D * 4u;
+
+        for (int l = 0; l < num_hidden_layers; ++l) {
+            bytes += qkv_out * D * w_elem;
+            bytes += D * D * w_elem;
+            if (dense_fp8) bytes += (qkv_out + D) * 4u;
+            bytes += (size_t)head_dim * 2u * 4u;
+            bytes += D * 6u * 4u;
+
+            if (is_dense_layer(l)) {
+                bytes += (size_t)first_dense_intermediate_size * D * 2u * w_elem;
+                if (dense_fp8) bytes += ((size_t)first_dense_intermediate_size + D) * 4u;
+            } else {
+                bytes += (size_t)shared_intermediate_size * D * 2u * w_elem;
+                if (dense_fp8) bytes += ((size_t)shared_intermediate_size + D) * 4u;
+                bytes += D * (size_t)num_experts * 2u;
+                bytes += (size_t)num_experts * 4u;
+                if (moe_expert_output_rms_norm) {
+                    bytes += (size_t)(num_experts + 1) * D * 4u;
+                }
+            }
+        }
+        return bytes;
+    }
+
+    size_t kv_cache_bytes_for(int max_seq_len, int max_slots, bool fp8_kv = false) const {
+        const size_t kv_elem = fp8_kv ? 1u : 2u;
+        const size_t kv_dim = (size_t)num_key_value_heads * (size_t)head_dim;
+        const size_t local_len = (size_t)std::min(max_seq_len, local_attention_window);
+        const size_t global_len = (size_t)std::max(1, max_seq_len);
+        const size_t per_slot =
+            (size_t)num_local_layers() * local_len * 2u * kv_dim * kv_elem +
+            (size_t)num_global_layers() * global_len * 2u * kv_dim * kv_elem;
+        return per_slot * (size_t)std::max(1, max_slots);
+    }
+
+    ErgoTierPlan plan_tiers(int num_gpus,
+                            size_t vram_per_gpu_bytes,
+                            size_t host_ram_bytes,
+                            int max_seq_len = 65536,
+                            int max_slots = 1,
+                            ErgoExpertQuant hot_q = ErgoExpertQuant::Q3_G32,
+                            ErgoExpertQuant cold_q = ErgoExpertQuant::Q2_G64,
+                            double hot_ratio = 0.10,
+                            bool dense_fp8 = true,
+                            bool fp8_kv = true,
+                            size_t os_ram_reserve_bytes = (size_t)16u << 30,
+                            size_t act_vram_reserve_per_gpu = (size_t)6u << 30) const {
+        ErgoTierPlan p{};
+        p.num_gpus = std::max(1, num_gpus);
+        p.total_vram_bytes = (size_t)p.num_gpus * vram_per_gpu_bytes;
+        p.total_ram_bytes = host_ram_bytes;
+        p.non_expert_bytes = non_expert_weight_bytes(dense_fp8, true);
+        p.kv_cache_bytes = kv_cache_bytes_for(max_seq_len, max_slots, fp8_kv);
+        p.activation_reserve_bytes = (size_t)p.num_gpus * act_vram_reserve_per_gpu;
+
+        const size_t vram_fixed = p.non_expert_bytes + p.kv_cache_bytes + p.activation_reserve_bytes;
+        p.vram_expert_budget_bytes = (p.total_vram_bytes > vram_fixed) ? (p.total_vram_bytes - vram_fixed) : 0u;
+        p.ram_expert_budget_bytes = (host_ram_bytes > os_ram_reserve_bytes) ? (host_ram_bytes - os_ram_reserve_bytes) : 0u;
+
+        p.total_experts = num_moe_layers() * num_experts;
+        const double clamped = std::max(0.0, std::min(1.0, hot_ratio));
+        p.hot_experts = (int)std::llround((double)p.total_experts * clamped);
+        p.cold_experts = p.total_experts - p.hot_experts;
+
+        p.hot_expert_blob_bytes = ErgoExpertLayout::make(hot_q, hidden_size, moe_intermediate_size).total_bytes;
+        p.cold_expert_blob_bytes = ErgoExpertLayout::make(cold_q, hidden_size, moe_intermediate_size).total_bytes;
+        p.total_expert_bytes = (size_t)p.hot_experts * p.hot_expert_blob_bytes +
+                               (size_t)p.cold_experts * p.cold_expert_blob_bytes;
+        p.total_model_bytes = p.non_expert_bytes + p.total_expert_bytes;
+
+        size_t vram_left = p.vram_expert_budget_bytes;
+        size_t vram_hot_used_experts = (p.hot_expert_blob_bytes > 0)
+            ? std::min((size_t)p.hot_experts, vram_left / p.hot_expert_blob_bytes)
+            : 0u;
+        vram_left -= vram_hot_used_experts * p.hot_expert_blob_bytes;
+        size_t vram_cold_used_experts = (p.cold_expert_blob_bytes > 0)
+            ? std::min((size_t)p.cold_experts, vram_left / p.cold_expert_blob_bytes)
+            : 0u;
+        p.vram_hot_slots = (int)(vram_hot_used_experts + vram_cold_used_experts);
+
+        size_t rem_hot = (size_t)p.hot_experts - vram_hot_used_experts;
+        size_t rem_cold = (size_t)p.cold_experts - vram_cold_used_experts;
+
+        size_t ram_left = p.ram_expert_budget_bytes;
+        size_t ram_hot = (p.hot_expert_blob_bytes > 0) ? std::min(rem_hot, ram_left / p.hot_expert_blob_bytes) : 0u;
+        ram_left -= ram_hot * p.hot_expert_blob_bytes;
+        size_t ram_cold = (p.cold_expert_blob_bytes > 0) ? std::min(rem_cold, ram_left / p.cold_expert_blob_bytes) : 0u;
+
+        p.ram_cold_slots = (int)(ram_hot + ram_cold);
+        size_t spill_hot = rem_hot - ram_hot;
+        size_t spill_cold = rem_cold - ram_cold;
+        p.nvme_spill_experts = (int)(spill_hot + spill_cold);
+        p.nvme_spill_bytes = spill_hot * p.hot_expert_blob_bytes + spill_cold * p.cold_expert_blob_bytes;
+        return p;
+    }
+
+    static bool is_ergo_model_dir(const std::string& model_dir) {
+        std::ifstream f(model_dir + "/config.json");
+        if (!f) return false;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        try {
+            auto root = json::parse(ss.str());
+            if (root.contains("model_type") && root["model_type"].is_string()) {
+                if (root["model_type"].as_str() == "ergo") return true;
+            }
+            if (root.contains("architectures") && root["architectures"].is_array()) {
+                for (const auto& a : root["architectures"].arr) {
+                    if (a.is_string() && a.as_str().find("ErgoForCausalLM") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+        } catch (...) {}
+        return false;
+    }
+
+    static ErgoConfig load(const std::string& path) {
+        std::ifstream f(path);
+        if (!f) throw std::runtime_error("Cannot open Ergo config.json: " + path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        auto root = json::parse(ss.str());
+
+        ErgoConfig c;
+        c.vocab_size = root["vocab_size"].as_int(c.vocab_size);
+        c.unpadded_vocab_size = c.vocab_size;
+        c.hidden_size = root["hidden_size"].as_int(c.hidden_size);
+        c.num_hidden_layers = root["num_hidden_layers"].as_int(c.num_hidden_layers);
+        c.num_dense_blocks = root["num_dense_blocks"].as_int(c.num_dense_blocks);
+        c.first_dense_intermediate_size = root["first_dense_intermediate_size"].as_int(c.first_dense_intermediate_size);
+        c.intermediate_size = root["intermediate_size"].as_int(c.intermediate_size);
+        c.moe_intermediate_size = root["moe_intermediate_size"].as_int(c.moe_intermediate_size);
+        c.shared_intermediate_size = root["shared_intermediate_size"].as_int(c.shared_intermediate_size);
+
+        c.num_attention_heads = root["num_attention_heads"].as_int(c.num_attention_heads);
+        c.num_key_value_heads = root["num_key_value_heads"].as_int(c.num_key_value_heads);
+        c.head_dim = root["head_dim"].as_int(c.head_dim);
+        c.global_attention_every_n_layers = root["global_attention_every_n_layers"].as_int(c.global_attention_every_n_layers);
+        c.local_attention_window = root["local_attention_window"].as_int(c.local_attention_window);
+        c.sliding_window_size = c.local_attention_window;
+        if (root.contains("global_attention_scale") && root["global_attention_scale"].is_number()) {
+            c.global_attention_scale = (float)root["global_attention_scale"].as_double(0.0);
+        }
+        c.rope_theta = (float)root["rope_theta"].as_double(c.rope_theta);
+
+        c.num_experts = root["num_experts"].as_int(c.num_experts);
+        c.num_experts_per_tok = root["num_experts_per_tok"].as_int(c.num_experts_per_tok);
+        c.moe_routed_scaling_factor = (float)root["moe_routed_scaling_factor"].as_double(c.moe_routed_scaling_factor);
+        if (root.contains("moe_expert_output_rms_norm")) {
+            c.moe_expert_output_rms_norm = root["moe_expert_output_rms_norm"].as_bool(true);
+        }
+        c.moe_latent_size = root["moe_latent_size"].as_int(c.moe_latent_size);
+        if (root.contains("moe_routing_method") && root["moe_routing_method"].is_string()) {
+            c.moe_routing_method = root["moe_routing_method"].as_str();
+        }
+        if (root.contains("moe_load_balance_strategy") && root["moe_load_balance_strategy"].is_string()) {
+            c.moe_load_balance_strategy = root["moe_load_balance_strategy"].as_str();
+        }
+
+        c.rms_norm_eps = (float)root["rms_norm_eps"].as_double(c.rms_norm_eps);
+        c.max_position_embeddings = root["max_position_embeddings"].as_int(c.max_position_embeddings);
+        if (root.contains("tie_word_embeddings")) {
+            c.tie_word_embeddings = root["tie_word_embeddings"].as_bool(false);
+        }
+        if (root.contains("bos_token_id")) c.bos_token_id = root["bos_token_id"].as_int(c.bos_token_id);
+        if (root.contains("pad_token_id")) c.pad_token_id = root["pad_token_id"].as_int(c.pad_token_id);
+        if (root.contains("eos_token_id")) {
+            if (root["eos_token_id"].is_array() && !root["eos_token_id"].arr.empty()) {
+                c.eos_token_id = root["eos_token_id"].arr[0].as_int(c.eos_token_id);
+                if (root["eos_token_id"].arr.size() > 1) {
+                    c.ctrl100_token_id = root["eos_token_id"].arr[1].as_int(c.ctrl100_token_id);
+                }
+            } else {
+                c.eos_token_id = root["eos_token_id"].as_int(c.eos_token_id);
+            }
+        }
+
+        if (root.contains("model_flavor") && root["model_flavor"].is_string()) {
+            c.model_flavor = root["model_flavor"].as_str();
+        }
+        if (root.contains("quantization_config") && root["quantization_config"].is_object()) {
+            const auto& qc = root["quantization_config"];
+            if (qc.contains("quant_method") && qc["quant_method"].is_string()) {
+                c.quant_method = qc["quant_method"].as_str();
+            }
+        }
+        if (root.contains("warpgrid_smart_quant") && root["warpgrid_smart_quant"].is_object()) {
+            const auto& wq = root["warpgrid_smart_quant"];
+            c.warpgrid_smart_quant = true;
+            if (wq.contains("dense_quant") && wq["dense_quant"].is_string()) {
+                c.dense_quant = wq["dense_quant"].as_str();
+            }
+            if (wq.contains("hot_expert_quant") && wq["hot_expert_quant"].is_string()) {
+                c.hot_expert_quant = parse_ergo_expert_quant(wq["hot_expert_quant"].as_str());
+            }
+            if (wq.contains("cold_expert_quant") && wq["cold_expert_quant"].is_string()) {
+                c.cold_expert_quant = parse_ergo_expert_quant(wq["cold_expert_quant"].as_str());
+            }
+            if (wq.contains("hot_expert_ratio") && wq["hot_expert_ratio"].is_number()) {
+                c.hot_expert_ratio = (float)wq["hot_expert_ratio"].as_double(c.hot_expert_ratio);
+            }
+        }
+        return c;
+    }
+};
+
+}

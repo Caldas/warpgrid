@@ -588,9 +588,13 @@ public:
     struct ResolvedSlice {
         int fd = -1;
         int fd_nocache = -1;
+        size_t shard_idx = 0;
         off_t file_offset = 0;
         size_t nbytes = 0;
     };
+
+    size_t num_shards() const { return shards_.size(); }
+    const std::string& shard_path(size_t idx) const { return shards_.at(idx).path; }
 
     ResolvedSlice resolve(const std::string& name) const {
         const auto& m = info(name);
@@ -598,6 +602,7 @@ public:
         ResolvedSlice rs;
         rs.fd = sh.fd;
         rs.fd_nocache = (sh.fd_nocache >= 0) ? sh.fd_nocache : sh.fd;
+        rs.shard_idx = m.shard_idx;
         rs.file_offset = static_cast<off_t>(sh.data_base + m.offset);
         rs.nbytes = m.nbytes;
         return rs;

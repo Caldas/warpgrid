@@ -1,0 +1,72 @@
+{
+  "box": "rtx-4050-laptop-6gb",
+  "build": "inkling-2-mini-q3-hybrid",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-05",
+  "notes": [
+    "SealKV-INT4 KV (1.30 GiB at 131,072), max_slots=1, spec off, --ssd-cache striped over 4 directories (cap 4.0 GiB, !1 4cc0792). 3-needle harness counted content + reasoning; peak VRAM 5,333 / 6,141 MiB on the 97K run.",
+    "Warm 48K TTFT 1.68 s client / 1,402.1 ms server (360.3× speedup); the stripes were on tmpfs, so it measures the striping path, not NVMe read speed.",
+    "Server-side log figures: cold 97K TTFT 1,719,271.5 ms and decode 4.18 tok/s (client: 1,719.92 s, 4.30 tok/s); warm 48K TTFT 1,402.1 ms and decode 10.12 tok/s.",
+    "Stripe sizes after the runs: 520 MiB (130 MiB × 4, 544,733,624 bytes) for 48.4K and 936 MiB (234 MiB × 4) for 96.8K, balanced across d0..d3 with .wg-commit.lock.",
+    "Inkling emits its answer in the reasoning stream (128 completion tokens, finish=length); the harness checked content + reasoning for FALCON-7391-ZETA, ORION-4826-DELTA and VORTEX-9154-SIGMA.",
+    "Warm 97K (96,823 prompt tokens) was a cache miss before !4: in --low-mem --max-slots 1 num_snapshots=1, so plan_prefill_checkpoints kept only cp_end = 96,832 inside the question tail. !4 (a54a754) added pinned-RAM snapshot backing (num_snapshots=2, 105 MiB host RAM, +0 VRAM), verified on real NVMe ext4 (2,624/2,661 cached, 98.6% hit)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 48415,
+        "decode_tok_s": 8.36,
+        "niah_pass": 3,
+        "niah_total": 3,
+        "prefill_tok_s": 79.8,
+        "ttft_s": 606.47
+      },
+      "mode": "kv-int4",
+      "shape": {
+        "max_seq_len": 131072
+      },
+      "workload": "niah-48k-cold"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 48405,
+        "ttft_s": 1.68
+      },
+      "mode": "kv-int4",
+      "shape": {
+        "cached_tokens": 48384,
+        "max_seq_len": 131072
+      },
+      "workload": "niah-48k-warm-prefix"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 96833,
+        "decode_tok_s": 4.3,
+        "niah_pass": 3,
+        "niah_total": 3,
+        "prefill_tok_s": 56.3,
+        "ttft_s": 1719.92
+      },
+      "mode": "kv-int4",
+      "shape": {
+        "max_seq_len": 131072
+      },
+      "workload": "niah-97k-cold"
+    }
+  ],
+  "schema": 1,
+  "source": "docs/COMMUNITY_BENCHMARKS.md (hand-written, before the suite), §2.2 NIAH + striped prefix cache",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "4cc0792",
+    "version": "v0.7.0-8-g4cc0792"
+  }
+}

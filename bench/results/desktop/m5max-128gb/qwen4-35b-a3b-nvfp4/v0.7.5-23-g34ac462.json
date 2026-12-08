@@ -1,0 +1,69 @@
+{
+  "box": "m5max-128gb",
+  "build": "qwen4-35b-a3b-nvfp4",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "kv-nvme = KV offload forced with WARPGRID_Q4_KV_NVME=1; --max-seq-len 262144 --max-slots 1, temp=0, thinking off.",
+    "164K run (needle at 25% depth, ~41K tokens) recovered TG-49281, Halifax and the exact surrounding section numbers; decode 63.6 ms/tok over 64 generated tokens.",
+    "164K run: KV pread() 42.0 MB/tok (0.66 GB/s sustained, warm in the unified page cache on 128 GB).",
+    "Not reproduced by the standard suite: kept as legacy figures."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 164131,
+        "decode_tok_s": 15.72,
+        "niah_pass": 1,
+        "niah_total": 1,
+        "prefill_tok_s": 1058.0,
+        "ttft_s": 155.13
+      },
+      "mode": "lossless+kv-nvme",
+      "shape": {
+        "max_seq_len": 262144,
+        "needle_depth": "25%",
+        "output_tokens": 64
+      },
+      "workload": "niah-164k"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "niah_pass": 5,
+        "niah_total": 5
+      },
+      "mode": "lossless",
+      "shape": {
+        "depths": "5/25/50/75/90%",
+        "prompt_tokens": 4896
+      },
+      "workload": "niah-depth-sweep-4.9k"
+    },
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "niah_pass": 5,
+        "niah_total": 5
+      },
+      "mode": "lossless+kv-nvme",
+      "shape": {
+        "depths": "5/25/50/75/90%",
+        "prompt_tokens": 4896
+      },
+      "workload": "niah-depth-sweep-4.9k"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), M5 Max filled-context NIAH",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "34ac462",
+    "version": "v0.7.5-23-g34ac462"
+  }
+}

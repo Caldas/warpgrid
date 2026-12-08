@@ -1,0 +1,42 @@
+{
+  "box": "macmini-m4-16gb",
+  "build": "qwen4-35b-a3b-q3",
+  "corpus_digest": "ce76f5db98f2e215137ea44534c1cd5345d47133f9733e0c3c18869d008754d4",
+  "measured_at": "2026-12-07",
+  "notes": [
+    "Q3_G32 + --fast-fp8 + Cold-MoE, --max-slots 1, temp=0, thinking off, offload auto-enabled, idx_comp_k 0.16 GiB, 7,202 hot experts (8.57 GiB).",
+    "Decode at 153.8K depth: 131.8 ms/tok; KV pread() 42.0 MB/tok (0.32 GB/s); disk0 I/O during decode 1,516.8 MB (185.8 MB/s, ~57% SSD / ~43% page cache); zero swap growth (796.6 → 788.6 MB).",
+    "Needle at 25% depth (~38.4K tokens) recovered TG-49281, Halifax, Dr. Elena Vance and the exact surrounding sections 0750–0751.",
+    "Cold 154K one-shot prefill is a worst case; real sessions grow incrementally (see the 10-turn session)."
+  ],
+  "provenance": "legacy",
+  "runs": [
+    {
+      "concurrency": 1,
+      "method": "sse",
+      "metrics": {
+        "context_tokens": 153781,
+        "decode_tok_s": 7.59,
+        "niah_pass": 1,
+        "niah_total": 1,
+        "peak_rss_gib": 8.77,
+        "prefill_tok_s": 79.4,
+        "ttft_s": 1936.27
+      },
+      "mode": "fast-fp8",
+      "shape": {
+        "max_seq_len": 262144,
+        "needle_depth": "25%",
+        "output_tokens": 63
+      },
+      "workload": "niah-154k"
+    }
+  ],
+  "schema": 1,
+  "source": "BENCHMARKS.md (hand-written, before the suite), small-box filled-context NIAH",
+  "suite_version": 1,
+  "warpgrid": {
+    "commit": "e3e6410",
+    "version": "v0.7.5-24-ge3e6410"
+  }
+}

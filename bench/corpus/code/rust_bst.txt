@@ -1,0 +1,1 @@
+Write a complete, self-contained Rust library file implementing a generic binary search tree with insert, contains and in-order iteration, using only the standard library. Reply with the code only, in a single fenced code block.
