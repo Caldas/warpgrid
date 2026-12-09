@@ -4481,6 +4481,16 @@ static void test_qwen4_expert_stream_plan_and_ple_history() {
     EXPECT_TRUE(forced.stream);
     EXPECT_EQ(forced.slots, 512);
     EXPECT_TRUE(!ink::qwen4_plan_expert_stream(1 * GiB, 4 * GiB, one, 40, 256, -1, 0.0).stream);
+    auto capped = ink::qwen4_plan_expert_stream(6 * GiB, 2 * GiB, one, 40, 256, 1, 10.0);
+    EXPECT_EQ(capped.slots, tight.slots);
+
+    const uint64_t ckpt = 47 * GiB;
+    EXPECT_TRUE(ink::qwen4_should_stream_experts(true, 1, false, false, ckpt, 6 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(true, 1, false, false, 4 * GiB, 6 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(false, 1, false, false, ckpt, 30 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(true, 2, false, false, ckpt, 6 * GiB));
+    EXPECT_TRUE(ink::qwen4_should_stream_experts(false, 1, true, false, 4 * GiB, 30 * GiB));
+    EXPECT_TRUE(!ink::qwen4_should_stream_experts(true, 1, true, true, ckpt, 6 * GiB));
     bool threw = false;
     try {
         ink::qwen4_plan_expert_stream(6 * GiB, 2 * GiB, one, 40, 256, 0, 0.25);

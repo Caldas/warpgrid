@@ -343,7 +343,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             if (de.is_regular_file() && de.path().extension() == ".safetensors") file_bytes += de.file_size();
         }
         xstream.mapped = integrated != 0;
-        stream_experts = !no_hybrid_moe && (hybrid_moe || file_bytes + kQwen4StreamReserveBytes > avail);
+        stream_experts = qwen4_should_stream_experts(integrated != 0, tp_size, hybrid_moe, no_hybrid_moe, file_bytes, avail);
         if (stream_experts) {
             if (tp_size != 1) throw std::runtime_error("Qwen4 expert streaming needs tp_size 1");
             if (cfg.tie_word_embeddings) throw std::runtime_error("Qwen4 expert streaming needs an untied lm_head");
@@ -1116,6 +1116,7 @@ void Qwen4Model::setup_expert_stream() {
     xs.expert_bytes = 2 * (xs.gate_w_one + xs.gate_sc_one) + xs.down_w_one + xs.down_sc_one + 3 * sizeof(float);
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_THREADS")) xs.io_threads = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_PREFETCH")) stream_prefetch = std::atoi(v) != 0;
+    if (const char* v = std::getenv("WARPGRID_Q4_STREAM_DIRECT_IO")) stream_direct_io = std::atoi(v) != 0;
 
     const int TK = max_batch_tokens * K;
     xs.h_ids = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
@@ -1180,7 +1181,8 @@ void Qwen4Model::setup_expert_stream() {
     fprintf(stderr,
             "[warpgrid-qwen4] Hybrid MoE active: %d expert slots (%.2f GiB %s, %.1f per layer of %d), prefetch=%s, O_DIRECT=%s, io_threads=%d\n",
             xs.slots, (double)(S * xs.expert_bytes) / (1ull << 30), xs.mapped ? "host-mapped" : "device",
-            (double)xs.slots / L, E, xs.prefetch ? "pre-gating" : "off", st.direct_io_available() ? "yes" : "no",
+            (double)xs.slots / L, E, xs.prefetch ? "pre-gating" : "off",
+            stream_direct_io && st.direct_io_available() ? "yes" : "no",
             xs.io_threads);
 }
 
@@ -1224,7 +1226,7 @@ void Qwen4Model::read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool pr
                 for (int k = 0; k < 6; ++k) big.push_back({ep + kParts[k], 0, p[k], sizes[k]});
                 for (int k = 0; k < 3; ++k) small.push_back({ep + kScales[k], 0, g[k], sizeof(float)});
             }
-            st.pread_batch(big, xs.io_threads, true);
+            st.pread_batch(big, xs.io_threads, stream_direct_io);
             st.pread_batch(small, xs.io_threads, false);
             if (!xs.mapped) {
                 for (size_t i = 0; i < nb; ++i) {

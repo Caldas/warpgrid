@@ -311,7 +311,10 @@ public:
     bool no_hybrid_moe = false;
     double vram_budget_gb = 0.0;
     bool stream_experts = false;
-    bool stream_prefetch = true;
+    /** Pre-gating prefetch of the next layer's experts while streaming; off by default, WARPGRID_Q4_STREAM_PREFETCH=1 turns it on. */
+    bool stream_prefetch = false;
+    /** Expert reads around the page cache (O_DIRECT) while streaming; WARPGRID_Q4_STREAM_DIRECT_IO=0 reads them buffered. */
+    bool stream_direct_io = true;
     Qwen4ExpertStream xstream;
 
     // Weights

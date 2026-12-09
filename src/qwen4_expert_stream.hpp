@@ -197,9 +197,9 @@ constexpr uint64_t kQwen4StreamReserveBytes = 512ull << 20;
 /**
  * Decides whether Qwen4 experts stream from storage. force < 0 never streams, force > 0 always
  * streams, force == 0 streams only when resident_bytes plus every expert plus the reserve exceed
- * avail_bytes. The pool takes pool_gb GiB when pool_gb > 0, else what is left of avail_bytes after
- * resident_bytes and the reserve; it never exceeds one slot per expert. Throws when the pool cannot
- * hold one full layer (num_experts slots).
+ * avail_bytes. The pool takes what is left of avail_bytes after resident_bytes and the reserve, or
+ * pool_gb GiB when pool_gb > 0 and that is smaller; it never exceeds one slot per expert. Throws when
+ * the pool cannot hold one full layer (num_experts slots).
  */
 inline Qwen4StreamPlan qwen4_plan_expert_stream(uint64_t avail_bytes, uint64_t resident_bytes, uint64_t expert_bytes,
                                                 int num_layers, int num_experts, int force, double pool_gb) {
@@ -209,10 +209,11 @@ inline Qwen4StreamPlan qwen4_plan_expert_stream(uint64_t avail_bytes, uint64_t r
     const uint64_t needed = resident_bytes + expert_bytes * all_slots + kQwen4StreamReserveBytes;
     if (force == 0 && needed <= avail_bytes) return plan;
     uint64_t pool_bytes = 0;
-    if (pool_gb > 0.0) {
-        pool_bytes = static_cast<uint64_t>(pool_gb * static_cast<double>(1ull << 30));
-    } else if (avail_bytes > resident_bytes + kQwen4StreamReserveBytes) {
+    if (avail_bytes > resident_bytes + kQwen4StreamReserveBytes) {
         pool_bytes = avail_bytes - resident_bytes - kQwen4StreamReserveBytes;
+    }
+    if (pool_gb > 0.0) {
+        pool_bytes = std::min(pool_bytes, static_cast<uint64_t>(pool_gb * static_cast<double>(1ull << 30)));
     }
     const uint64_t slots = std::min<uint64_t>(pool_bytes / expert_bytes, all_slots);
     if (slots < static_cast<uint64_t>(num_experts)) {
@@ -221,6 +222,18 @@ inline Qwen4StreamPlan qwen4_plan_expert_stream(uint64_t avail_bytes, uint64_t r
     plan.stream = true;
     plan.slots = static_cast<int>(slots);
     return plan;
+}
+
+/**
+ * Whether Qwen4 experts stream from storage at load: never with no_hybrid, always with hybrid, and
+ * otherwise only on an integrated GPU with tp_size 1 when the checkpoint plus the reserve exceeds the
+ * available memory.
+ */
+inline bool qwen4_should_stream_experts(bool integrated, int tp_size, bool hybrid, bool no_hybrid, uint64_t file_bytes,
+                                        uint64_t avail_bytes) {
+    if (no_hybrid) return false;
+    if (hybrid) return true;
+    return integrated && tp_size == 1 && file_bytes + kQwen4StreamReserveBytes > avail_bytes;
 }
 
 /** Token history the PLE lookup keeps after a forward of T tokens, as qwen4_ple_update_hist_kernel does. */
