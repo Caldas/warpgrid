@@ -2212,9 +2212,6 @@ private:
         };
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
-            // Keep resident KV within <= 25% (F32/F16), <= 33% (Q8), or <= 40% (Q4) of Vulkan budget (more on a device
-            // that shares host RAM, see vkb::resident_kv_budget) and maxStorageBufferRange. Honor --kv-int4 (Q4, 5.33x vs FP32) and --kv-q8 (Q8, 3.56x vs FP32),
-            // and automatically compress FP32 -> Q8 -> Q4 when long context would otherwise fall back to 0/32!
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
             const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
                 can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0);

@@ -311,7 +311,9 @@ void host_tests() {
                   ink::vkb::resident_kv_candidates(true, false, false, true, true) == FV{F::F16, F::Q8, F::Q4} &&
                   ink::vkb::resident_kv_candidates(true, true, false, false, true) == FV{F::Q4} &&
                   ink::vkb::resident_kv_candidates(true, false, true, true, true) == FV{F::Q8, F::Q4} &&
-                  ink::vkb::resident_kv_candidates(false, true, false, false, true) == FV{F::F32, F::F16} &&
+                  ink::vkb::resident_kv_candidates(false, true, false, false, true) == FV{F::F32} &&
+                  ink::vkb::resident_kv_candidates(false, false, false, true, true) == FV{F::F32} &&
+                  ink::vkb::resident_kv_candidates(true, false, false, true, false) == FV{F::Q8, F::Q4} &&
                   ink::vkb::resident_kv_candidates(false, false, false, false, false) == FV{F::F32} &&
                   ink::vkb::resident_kv_candidates(false, false, false, true, false) == FV{F::F32};
         report(kc, "resident KV candidates: F32, F16, Q8, Q4 by default; --kv-int4/--kv-q8 and --vulkan-kv-fp16 narrow them");
@@ -891,15 +893,21 @@ void backend_file_upload_test(const DeviceInfo& di) {
     Rng rng(4321);
     auto W = rand_vec(rng, size_t(N) * K, -1.0f, 1.0f);
     auto x = rand_vec(rng, size_t(2) * K, -1.0f, 1.0f);
+    const size_t q4k_row = ink::gguf::row_bytes(ink::gguf::GGML_Q4_K, K);
+    std::vector<uint8_t> Wq(q4k_row * N);
+    for (uint32_t r = 0; r < N; ++r)
+        ink::gguf::quantize_row(ink::gguf::GGML_Q4_K, W.data() + size_t(r) * K, Wq.data() + r * q4k_row, K);
+    const size_t q4k_at = size_t(head) + W.size() * 4;
     {
         std::ofstream f(path, std::ios::binary);
         std::vector<char> pad(head, 7);
         f.write(pad.data(), (std::streamsize)pad.size());
         f.write(reinterpret_cast<const char*>(W.data()), (std::streamsize)(W.size() * 4));
+        f.write(reinterpret_cast<const char*>(Wq.data()), (std::streamsize)Wq.size());
         f.write(pad.data(), 11);
     }
     const int fd = ::open(path.c_str(), O_RDONLY);
-    const size_t len = size_t(head) + W.size() * 4 + 11;
+    const size_t len = q4k_at + Wq.size() + 11;
     void* map = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     bool ok = map != MAP_FAILED;
@@ -922,10 +930,22 @@ void backend_file_upload_test(const DeviceInfo& di) {
             file_be.matmul(idx, x.data(), 2, yx.data());
             ok = yf == yh && yx == yh;
         }
+        if (ok) {
+            const uint64_t before_q4k = file_be.file_upload_bytes();
+            const int iqf = file_be.upload(ink::gguf::GGML_Q4_K, base + q4k_at, K, N);
+            const int iqh = heap_be.upload(ink::gguf::GGML_Q4_K, Wq.data(), K, N);
+            std::vector<float> qf(size_t(2) * N), qh(size_t(2) * N);
+            ok = iqf >= 0 && iqh >= 0 && file_be.file_upload_bytes() == before_q4k + Wq.size();
+            if (ok) {
+                file_be.matmul(iqf, x.data(), 2, qf.data());
+                heap_be.matmul(iqh, x.data(), 2, qh.data());
+                ok = qf == qh;
+            }
+        }
         ::munmap(map, len);
     }
     ::unlink(path.c_str());
-    report(ok, "VkGgufBackend uploads weights inside the registered GGUF mapping by file read, bit-identical to a memory upload");
+    report(ok, "VkGgufBackend uploads F32 and Q4_K weights inside the registered GGUF mapping by file read, bit-identical to a memory upload");
 }
 
 void concurrency_test(VkContext& ctx, const VkKernels& k) {

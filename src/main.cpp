@@ -72,6 +72,8 @@ struct GenericRunOptions {
     std::string vulkan_device;        // --vulkan-device <index|name substring>
     std::string vulkan_devices;       // --vulkan-devices <auto|all|0,1|nvidia,intel>
     bool tp_force = false;            // --tp-force: override anti-straggler guard
+    bool vulkan_kv_fp16 = false;
+    bool prewarm = true;
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
     double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
@@ -92,6 +94,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
     model.tp_force = o.tp_force;
+    model.vulkan_kv_fp16 = o.vulkan_kv_fp16;
+    if (!o.prewarm) model.prewarm_threads = 0;
     model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.ram_budget_gb = o.ram_budget_gb;
     model.kv_budget_gb = o.kv_budget_gb;
@@ -678,6 +682,8 @@ int main(int argc, char** argv) {
     std::string vulkan_device;
     std::string vulkan_devices;
     bool tp_force = false;
+    bool vulkan_kv_fp16 = false;
+    bool prewarm = true;
     int cpu_threads = 0;
     bool cpu_pin = true;
     std::string cpu_isa = "auto";
@@ -795,6 +801,8 @@ int main(int argc, char** argv) {
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
         else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
         else if (a == "--tp-force") tp_force = true;
+        else if (a == "--vulkan-kv-fp16") { vulkan_kv_fp16 = true; use_vulkan = true; }
+        else if (a == "--no-prewarm") prewarm = false;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
         else if (a == "--cpu-pin") cpu_pin = true;
@@ -826,6 +834,8 @@ int main(int argc, char** argv) {
                     "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
                     "  --vulkan-devices <S>   Multi-GPU heterogeneous Vulkan TP (auto, all, 0,1, amd,intel, nvidia,intel);\n"
                     "                         auto-probes BW/PCIe/ReBAR with anti-straggler guard (--tp-force overrides)\n"
+                    "  --vulkan-kv-fp16       GGUF engine: keep the resident Vulkan KV in FP16 even when FP32 would fit\n"
+                    "  --no-prewarm           GGUF engine: skip reading the model file into the page cache before loading\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
@@ -1182,6 +1192,8 @@ int main(int argc, char** argv) {
                 o.vulkan_device = vulkan_device;
                 o.vulkan_devices = vulkan_devices;
                 o.tp_force = tp_force;
+                o.vulkan_kv_fp16 = vulkan_kv_fp16;
+                o.prewarm = prewarm;
                 o.vulkan_budget_gb = vram_budget_gb;
                 o.ram_budget_gb = ram_budget_gb;
                 o.kv_budget_gb = kv_budget_gb;
@@ -1198,7 +1210,7 @@ int main(int argc, char** argv) {
             (void)local_kv_fp8; (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
-            (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force;
+            (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force; (void)vulkan_kv_fp16; (void)prewarm;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +

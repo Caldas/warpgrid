@@ -136,8 +136,9 @@ inline uint64_t resident_kv_cap_bytes(bool shares_ram, uint64_t budget, uint64_t
 
 /**
  * Resident KV formats to try, widest first. want_q4 / want_q8 (--kv-int4 / --kv-q8) ask for that compression;
- * otherwise F32, then F16 (needs an even kv_dim), then Q8 and Q4 when kv_dim is a multiple of the 32-element
- * block. force_f16 (--vulkan-kv-fp16) skips F32. Never empty: F32 is the last resort.
+ * otherwise F32, then F16, Q8 and Q4, which the resident KV kernels accept only when head_dim is a multiple of
+ * the 32-element block (can_quant) and kv_dim is even. force_f16 (--vulkan-kv-fp16) skips F32. Never empty: F32
+ * is the last resort.
  */
 inline std::vector<warpgrid::vulkan::VkKvFmt> resident_kv_candidates(bool can_quant, bool want_q4, bool want_q8,
                                                                       bool force_f16, bool even_kvd) {
@@ -146,7 +147,7 @@ inline std::vector<warpgrid::vulkan::VkKvFmt> resident_kv_candidates(bool can_qu
     if (can_quant && want_q8) return {F::Q8, F::Q4};
     std::vector<F> out;
     if (!force_f16) out.push_back(F::F32);
-    if (even_kvd) out.push_back(F::F16);
+    if (can_quant && even_kvd) out.push_back(F::F16);
     if (can_quant) {
         out.push_back(F::Q8);
         out.push_back(F::Q4);
