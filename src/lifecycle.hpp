@@ -13,6 +13,20 @@
 #include <thread>
 #include <vector>
 
+#include <limits>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -21,7 +35,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-#include <limits>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -51,19 +65,50 @@ struct LifecyclePaths {
 inline std::string default_state_dir() {
     const char* home = std::getenv("HOME");
     if (home && home[0] != '\0') return std::string(home) + "/.warpgrid";
+#if defined(_WIN32)
+    const char* profile = std::getenv("USERPROFILE");
+    if (profile && profile[0] != '\0') return std::string(profile) + "/.warpgrid";
+    const char* local_app = std::getenv("LOCALAPPDATA");
+    if (local_app && local_app[0] != '\0') return std::string(local_app) + "/warpgrid";
+#endif
     return ".warpgrid";
 }
 
 inline void ensure_state_dir(const std::string& dir) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
+#if !defined(_WIN32)
     ::chmod(dir.c_str(), 0700);
+#endif
 }
 
 inline bool pid_alive(int pid) {
     if (pid <= 0) return false;
+#if defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    bool alive = (GetExitCodeProcess(h, &code) != 0) && (code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
     if (::kill(pid, 0) == 0) return true;
     return errno == EPERM;
+#endif
+}
+
+inline bool terminate_pid(int pid, bool force = false) {
+    if (pid <= 0) return false;
+#if defined(_WIN32)
+    (void)force;
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+    if (!h) return false;
+    bool ok = TerminateProcess(h, 1) != 0;
+    CloseHandle(h);
+    return ok;
+#else
+    return ::kill(pid, force ? SIGKILL : SIGTERM) == 0;
+#endif
 }
 
 inline long long process_start_epoch(int pid) {
@@ -94,6 +139,19 @@ inline long long process_start_epoch(int pid) {
     if (::sysctl(mib, 4, &kp, &len, nullptr, 0) == 0 && len > 0) {
         return (long long)kp.kp_proc.p_starttime.tv_sec;
     }
+#elif defined(_WIN32)
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return 0;
+    FILETIME ft_create{}, ft_exit{}, ft_kernel{}, ft_user{};
+    long long out = 0;
+    if (GetProcessTimes(h, &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        ULARGE_INTEGER ui{};
+        ui.LowPart = ft_create.dwLowDateTime;
+        ui.HighPart = ft_create.dwHighDateTime;
+        out = (long long)(ui.QuadPart / 10000000ULL); // seconds since 1601-01-01
+    }
+    CloseHandle(h);
+    return out;
 #endif
     return 0;
 }
@@ -132,7 +190,9 @@ inline bool write_pid_file(const std::string& path, int pid) {
     if (!f) return false;
     f << pid << "\n";
     if (!f.good()) return false;
+#if !defined(_WIN32)
     ::chmod(path.c_str(), 0600);
+#endif
     return true;
 }
 
@@ -142,6 +202,43 @@ inline void remove_file_quiet(const std::string& path) {
 }
 
 // RAII lock on <instance>.lock; serializes lifecycle operations per instance.
+#if defined(_WIN32)
+struct InstanceLock {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    InstanceLock() = default;
+    InstanceLock(const std::string& dir, const std::string& instance) {
+        const std::string lock_path = dir + "/" + instance + ".lock";
+        handle = CreateFileA(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &ov)) {
+                CloseHandle(handle);
+                handle = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+    ~InstanceLock() { release(); }
+    InstanceLock(const InstanceLock&) = delete;
+    InstanceLock& operator=(const InstanceLock&) = delete;
+    InstanceLock(InstanceLock&& o) noexcept : handle(o.handle) { o.handle = INVALID_HANDLE_VALUE; }
+    InstanceLock& operator=(InstanceLock&& o) noexcept {
+        if (this != &o) { release(); handle = o.handle; o.handle = INVALID_HANDLE_VALUE; }
+        return *this;
+    }
+    bool valid() const { return handle != INVALID_HANDLE_VALUE; }
+    void close_child() { release(); }
+    void release() {
+        if (handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            UnlockFileEx(handle, 0, MAXDWORD, MAXDWORD, &ov);
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+    }
+};
+#else
 inline int acquire_instance_lock(const std::string& dir, const std::string& instance) {
     const std::string lock_path = dir + "/" + instance + ".lock";
     int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
@@ -170,6 +267,7 @@ struct InstanceLock {
     bool valid() const { return fd >= 0; }
     void close_child() { if (fd >= 0) { ::close(fd); fd = -1; } }
 };
+#endif
 
 inline long long file_size(const std::string& path) {
     std::error_code ec;
@@ -224,11 +322,18 @@ inline bool write_state(const std::string& path, const std::string& model_dir, c
         f << json::dump(v);
         if (!f.good()) return false;
     }
+#if !defined(_WIN32)
     ::chmod(path.c_str(), 0600);
+#endif
     return true;
 }
 
 inline bool daemonize(const std::string& log_file, int& child_pid) {
+#if defined(_WIN32)
+    (void)log_file;
+    child_pid = 0;
+    return false;
+#else
     pid_t pid = ::fork();
     if (pid < 0) return false;
     if (pid > 0) {
@@ -250,6 +355,7 @@ inline bool daemonize(const std::string& log_file, int& child_pid) {
         if (null_in > STDIN_FILENO) ::close(null_in);
     }
     return true;
+#endif
 }
 
 inline bool wait_for_log_line(const std::string& log_file, const std::string& needle, int timeout_ms, long long start_offset = 0, int pid = 0) {

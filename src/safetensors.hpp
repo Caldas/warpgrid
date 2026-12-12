@@ -74,7 +74,7 @@ class SafetensorsFile {
         if (dtype == "F64" || dtype == "I64" || dtype == "U64") return 8;
         if (dtype == "F32" || dtype == "I32" || dtype == "U32") return 4;
         if (dtype == "F16" || dtype == "BF16" || dtype == "I16" || dtype == "U16") return 2;
-        if (dtype == "F8_E4M3" || dtype == "F8_E5M2" || dtype == "I8" || dtype == "U8" || dtype == "BOOL") return 1;
+        if (dtype == "F8_E4M3" || dtype == "F8_E5M2" || dtype == "F8_E8M0" || dtype == "I8" || dtype == "U8" || dtype == "BOOL") return 1;
         return 0;
     }
 
@@ -750,4 +750,73 @@ public:
     }
 
     const std::unordered_map<std::string, TensorMeta>& all_meta() const { return meta_; }
+
+    void enable_random_direct_io(const std::string& path) {
+#ifdef __linux__
+        if (shards_.empty()) return;
+        auto& sh = shards_[0];
+        if (sh.fd >= 0) ::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_RANDOM);
+        if (sh.fd_direct >= 0) {
+            ::close(sh.fd_direct);
+            sh.fd_direct = -1;
+        }
+        sh.fd_direct = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+#else
+        (void)path;
+#endif
+    }
+
+    int raw_fd() const { return shards_.empty() ? -1 : shards_[0].fd; }
+    int direct_fd() const { return shards_.empty() ? -1 : shards_[0].fd_direct; }
+
+    size_t tensor_abs_offset(const std::string& name) const {
+        const auto& m = info(name);
+        return shards_.at(m.shard_idx).data_base + m.offset;
+    }
+
+    void read_abs_slice(size_t abs_off, void* dst, size_t nbytes) const {
+        if (shards_.empty()) throw std::runtime_error("SafetensorsFile not opened");
+        const auto& sh = shards_[0];
+        if (sh.fd_direct >= 0 && nbytes <= 4096u) {
+            size_t aligned_off = abs_off & ~4095ull;
+            size_t rel = abs_off - aligned_off;
+            size_t aligned_len = (rel + nbytes + 4095ull) & ~4095ull;
+            alignas(4096) uint8_t buf[8192];
+            if (aligned_len <= sizeof(buf)) {
+                ssize_t r = ::pread(sh.fd_direct, buf, aligned_len, (off_t)aligned_off);
+                if (r >= (ssize_t)(rel + nbytes)) {
+                    std::memcpy(dst, buf + rel, nbytes);
+                    return;
+                }
+            }
+        }
+        pread_exact(sh.fd, dst, nbytes, (off_t)abs_off, "abs_slice");
+    }
+
+    void evict_pages() const {
+#ifdef __linux__
+        for (const auto& sh : shards_) {
+            if (sh.fd >= 0) ::posix_fadvise(sh.fd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+#endif
+    }
+};
+
+class ShardedSafetensors {
+    SafetensorsFile file_;
+
+public:
+    ShardedSafetensors() = default;
+
+    void open_dir(const std::string& dir) { file_.open_dir(dir); }
+    bool has(const std::string& name) const { return file_.has(name); }
+    const TensorMeta& info(const std::string& name) const { return file_.info(name); }
+    void read_into(const std::string& name, void* dst, size_t dst_bytes) const {
+        file_.read_into(name, dst, dst_bytes);
+    }
+    void read_slice(const std::string& name, size_t byte_off, void* dst, size_t nbytes) const {
+        file_.read_slice(name, byte_off, dst, nbytes);
+    }
+    void evict_all_pages() const { file_.evict_pages(); }
+    size_t num_shards() const { return file_.num_shards(); }
 };

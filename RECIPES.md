@@ -1,6 +1,6 @@
 # `warpgrid` Platform & Model Recipes
 
-Ready-to-run launch recipes for **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`) and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 5 supported platforms.
+Ready-to-run launch recipes for **`DeepSeek-V4.1-Flash`** (`EXL3 2.9 bpw`), **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`), and **`Inkling-2-Mini`** (`thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2`) across all 5 supported platforms.
 
 Every script in [`recipes/`](recipes/) is executable, defaults to **lossless checkpoint weights** and **safe sampling defaults**, and accepts environment overrides (`MODEL_DIR`, `DFLASH2_DIR`, `PORT`, `MAX_SLOTS`, `MAX_SEQ_LEN`, `MAX_CHUNK`, `MODE`, plus extra CLI args via `"$@"`).
 
@@ -8,14 +8,14 @@ Every script in [`recipes/`](recipes/) is executable, defaults to **lossless che
 
 ## Quick Matrix
 
-| Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` |
-|---|---|---|---|
-| **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) |
-| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) |
-| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) |
-| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) |
-| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) |
-| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) |
+| Platform | Backend / Build | `Qwen4-35B-A3B` | `Inkling-2-Mini` | `DeepSeek-V4.1-Flash` |
+|---|---|---|---|---|
+| **1× NVIDIA DGX Spark (`TP=1`)** | CUDA `sm_121a` (`make -j CUDA_ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark.sh`](recipes/qwen4/dgx-spark.sh) | [`recipes/inkling/dgx-spark.sh`](recipes/inkling/dgx-spark.sh) | — |
+| **2× NVIDIA DGX Spark (`TP=2`)** | CUDA `sm_121a` (`make -j CUDA_ARCH=sm_121a`) | [`recipes/qwen4/dgx-spark-tp2.sh`](recipes/qwen4/dgx-spark-tp2.sh) | [`recipes/inkling/dgx-spark-tp2.sh`](recipes/inkling/dgx-spark-tp2.sh) | [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh) |
+| **NVIDIA RTX PRO 6000 Blackwell** | CUDA `sm_120a` (`make -j CUDA_ARCH=sm_120a`) | [`recipes/qwen4/rtx-pro-6000.sh`](recipes/qwen4/rtx-pro-6000.sh) | [`recipes/inkling/rtx-pro-6000.sh`](recipes/inkling/rtx-pro-6000.sh) | — |
+| **AMD Instinct MI350X** | ROCm/HIP (`make -j ROCM=1 ROCM_ARCH=gfx950`) | [`recipes/qwen4/mi350x-rocm.sh`](recipes/qwen4/mi350x-rocm.sh) | [`recipes/inkling/mi350x-rocm.sh`](recipes/inkling/mi350x-rocm.sh) | — |
+| **Apple M5 Max 128 GB** | Metal 4 (`make -j`) | [`recipes/qwen4/m5max-128gb.sh`](recipes/qwen4/m5max-128gb.sh) | [`recipes/inkling/m5max-128gb.sh`](recipes/inkling/m5max-128gb.sh) | — |
+| **Apple M4 Mac mini 16 GB** | Metal (`make -j`) | [`recipes/qwen4/macmini-16gb-q3.sh`](recipes/qwen4/macmini-16gb-q3.sh) (**recommended `Q3_G32`**)<br>[`recipes/qwen4/macmini-16gb-native.sh`](recipes/qwen4/macmini-16gb-native.sh) (native NVFP4)<br>[`recipes/qwen4/macmini-16gb-q2.sh`](recipes/qwen4/macmini-16gb-q2.sh) (100% RAM Q2) | [`recipes/inkling/macmini-16gb-q3.sh`](recipes/inkling/macmini-16gb-q3.sh) (`Q3` + `--kv-int4`) | — |
 
 To benchmark a recipe with the standard suite (it launches these scripts with `MODE`, `PORT`, `MAX_SLOTS` and `MAX_SEQ_LEN` set per run), see [bench/README.md](bench/README.md).
 
@@ -100,6 +100,22 @@ MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4/dgx-sp
 TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 ```
+
+```bash
+# DeepSeek-V4.1-Flash (EXL3 2.9 bpw, 8x 300K KV slots + 64 GiB SSD prefix spill + DSpark k=5)
+# Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/deepseek/dgx-spark-tp2.sh
+# Master (Rank 0, serves OpenAI API + /dashboard on :8000):
+TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw \
+  ENGRAM_DIR=/path/to/engram \
+  ./recipes/deepseek/dgx-spark-tp2.sh
+```
+
+**Measured `DeepSeek-V4.1-Flash` (`EXL3 2.9 bpw`, `--max-slots 8 --max-seq-len 300000 --draft-k 5 --router-top-p 0.85 --router-min-k 3 --ssd-cache-gb 64`) on 2× DGX Spark (`R620 / CUDA 13.5`):**
+- **Controlled localhost medians:** `72.97 tok/s` (`c=1` prose), **`88.55 tok/s`** (`c=1` code), `106.21 tok/s` (`c=2`), `162.64 tok/s` (`c=4`), **`203.05 tok/s`** (`c=8`, peak `208.66 tok/s`), `2,190.5 tok/s` (`prefill_4k`).
+- **Multi-developer long-context dogfood (`1 / 2 / 4 / 6 / 8` devs, `~75K–90K` ctx, `Exp(20s)` think, 300s/rung, `0` errors across `251` turns, `99.6–99.7%` cache hit, `4.6–5.0 GiB` head RAM free):** Turn latency p50 **`2.13s / 2.59s / 3.21s / 4.21s / 6.01s`**, TTFT p50 **`0.80s / 0.88s / 0.88s / 1.45s / 1.71s`**, peak decode up to **`97.5 tok/s`**.
 
 **Measured `Qwen4-35B-A3B` (`--fast-fp8`, DFlash2 `k=7`) on DGX Spark (`sm_121a`):**
 - **1× DGX Spark (`TP=1`):** **`6,243 tok/s`** (`chunk=4096`) / **`6,300.1 tok/s`** (`chunk=8192`) 15.3K cold prefill; **`96.91 tok/s`** Rust (`temp=0`), **`123.82 tok/s`** JSON (`temp=0`); prose concurrency (`temp=0.7`, thinking ON, 256 tok): **`88.3 tok/s`** (`c=1`), **`121.1 tok/s`** (`c=2`), **`160.8 tok/s`** decode / **`156.1 tok/s`** wall (`c=4`), **`203.1 tok/s`** decode / **`196.6 tok/s`** wall (`c=8`).

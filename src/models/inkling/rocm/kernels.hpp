@@ -141,7 +141,8 @@ void launch_nvfp4_gemv(
     int M, int N, int K,
     hipStream_t stream,
     const __hip_bfloat16* sconv_w = nullptr,
-    __hip_bfloat16* sconv_state = nullptr);
+    __hip_bfloat16* sconv_state = nullptr,
+    float global_scale = 1.0f);
 
 void launch_nvfp4_gemv_dual(
     const __hip_bfloat16* X,
@@ -163,7 +164,8 @@ void launch_nvfp4_gemv_fp32(
     const uint8_t* W_sc,
     float* Y,
     int M, int N, int K,
-    hipStream_t stream);
+    hipStream_t stream,
+    float global_scale = 1.0f);
 
 void launch_sconv_static(
     const __hip_bfloat16* x,

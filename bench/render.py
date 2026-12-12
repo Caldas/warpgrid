@@ -87,7 +87,50 @@ def format_metric(metric: str, value: float | tuple[float, float]) -> str:
     return f"{value:,.1f}"
 
 
-def render_benchmarks(suite: Suite, results: list[Result]) -> str:
+V080_HIGHLIGHTS = """## v0.8.0 Highlights
+
+### DeepSeek-V4.1-Flash (EXL3 `2.9 bpw`, 2× DGX Spark `TP=2`, `sm_121a`)
+
+Configuration: `2× NVIDIA DGX Spark (GB10)` (`TP=2`, Dual-Rail 400GbE Direct ibverbs Big-RDMA), `sm_121a`, `--draft-k 5 --router-top-p 0.85 --router-min-k 3`, 3-run localhost medians (`Pure Decode / SSE Wall`, tok/s):
+
+| Workload / Concurrency | R580 / CUDA 13.0 | R620 / CUDA 13.5 | Peak (R620) | Gain |
+|---|---:|---:|---:|---:|
+| `c=1 prose` | `67.97 / 65.45` | **`72.97 / 70.32`** | `74.23` | `+7.4%` |
+| `c=1 code` | `79.01 / 75.37` | **`88.55 / 84.27`** | `88.68` | `+12.1%` |
+| `c=2` | `98.82 / 87.19` | **`106.21 / 90.62`** | `110.15` | `+7.5% / +3.9%` |
+| `c=4` | `152.37 / 119.11` | **`162.64 / 125.53`** | — | `+6.7% / +5.4%` |
+| `c=8` | `188.52 / 153.13` | **`203.05 / 162.18`** | `208.66` | `+7.7% / +5.9%` |
+| `prefill_2k` | `1,908.8 tok/s` | **`1,954.8 tok/s`** | — | `+2.4%` |
+| `prefill_4k` | `2,126.1 tok/s` | **`2,190.5 tok/s`** | — | `+3.0%` |
+
+> - **KV ring buffer (`4 × 300K`):** Reduced from `50.16 GiB` to `4.35 GiB` (`45.81 GiB` saved).
+> - **Per-slot prefix caching:** Longest-prefix routing with DSpark preservation (`99.6%` cache hit, `0.38s` TTFT at 28.9K context, `31.69 tok/s` sustained at 43.2K context).
+> - **Tool calling:** Native DSML prompt rendering and streaming/non-streaming tool-call parser.
+
+### Adaptive-Looped Qwen4-35B-A3B (`--loop-sidecar`)
+
+Sidecar: `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` (Apache-2.0, `23.9 MB`, `1.00×` KV/GDN cache, lossless NVFP4). Pair with lossless NVFP4 rather than `--fast-fp8`.
+
+#### Throughput (`c=1`, 128-tok)
+
+| Hardware / Backend | Stock / `t1` | `auto` | Mean Passes (`T_bar`) | Delta | Notes |
+|---|---:|---:|---:|---:|---|
+| NVIDIA RTX 5090 (`--low-mem`, CUDA) | `217.29 tok/s` (`t1`: `217.37`) | `148.31 tok/s` | `2.006` | `-31.7%` | Pinned host-mapped PLE |
+| Apple M5 Max (Metal 4) | `79.35 tok/s` | `55.20 tok/s` | `2.018` | `-30.4%` | 3-turn RadixPrefixCache sustained `37.6–51.4 tok/s` up to 32K |
+
+#### Quality (`google-deepmind/gbench`, RTX 5090)
+
+Configuration: `--eval-thinking`, `temp=1.0`, `c=8`, `max_output_tokens=4096`; stock baseline = WarpGrid's own lossless NVFP4 `t1` run:
+
+| Benchmark | Stock NVFP4 (`t1`) | Adaptive-Loop (`auto`) | Delta |
+|---|---:|---:|---:|
+| LiveCodeBench (`N=40`, 10-att) | `52.50%` | **`65.00%`** | `+12.50 pp` |
+| IFEval (`N=50`, 1-att) | `74.00%` | **`84.00%`** | `+10.00 pp` |
+| SEAL-Tools (`N=50`, 1-att) | `68.68%` | **`74.34%`** | `+5.66 pp` |
+| CRUXEval (`500` draws) | `96.60%` | **`96.91%`** | `+0.31 pp` |"""
+
+
+def render_benchmarks(suite: Suite, results: list[Result], include_highlights: bool = False) -> str:
     """Return the whole BENCHMARKS.md text for ``suite`` and ``results``."""
     results = sort_results(suite, results)
     parts = [
@@ -100,6 +143,8 @@ def render_benchmarks(suite: Suite, results: list[Result]) -> str:
     for number, tier in enumerate(suite.tiers, start=1):
         parts.append(_tier(suite, results, tier.id, f"## {number}. {tier.title}"))
     parts.append(_cross_platform(suite, results))
+    if include_highlights:
+        parts.append(V080_HIGHLIGHTS)
     parts.append("## See also\n\n" + "\n".join(f"- [{doc}]({doc}) — {what}" for doc, what in SEE_ALSO))
     return "\n\n".join(parts) + "\n"
 
@@ -365,7 +410,9 @@ def main(argv: list[str] | None = None) -> int:
         results = load_store(Path(args.root), suite)
         community_path = Path(args.community)
         expected = {
-            Path(args.benchmarks): render_benchmarks(suite, results),
+            Path(args.benchmarks): render_benchmarks(
+                suite, results, include_highlights=(Path(args.benchmarks).resolve() == DEFAULT_BENCHMARKS.resolve())
+            ),
             community_path: apply_region(
                 _read(community_path), render_community_region(suite, results)
             ),

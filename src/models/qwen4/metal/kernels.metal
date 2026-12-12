@@ -7965,3 +7965,393 @@ kernel void qwen4_hc_down_silu_inj_bf16_kernel(
         out[long(tid) * long(p.N) + long(n)] = bfloat(q4_silu(tot * p.inv_hc));
     }
 }
+
+
+// ============================================================================
+// Adaptive-Loop Sidecar kernels (PreFoldedFourStreamEntry, CrossPassMixer,
+// 4-stream HC Syndrome L27 early exit, masked adaptive update)
+// ============================================================================
+
+struct Q4LoopEntryPrepParams {
+    uint T;
+    uint hc;
+    uint H;
+    float eps;
+    uint mul_ref_rms;
+};
+
+// Grid: (T, hc, 1), TG: (256, 1, 1)
+kernel void qwen4_loop_entry_prep_kernel(
+    device const bfloat* anchor    [[buffer(0)]],
+    device const bfloat* s_prev    [[buffer(1)]],
+    device const float*  norm_s_w  [[buffer(2)]],
+    device const float*  norm_a_w  [[buffer(3)]],
+    device float*        cat_out   [[buffer(4)]], // [T, 2 * hc * H]
+    device float*        s_hat_out [[buffer(5)]], // [T, hc * H]
+    device float*        af_rms_out[[buffer(6)]], // [T, hc]
+    constant Q4LoopEntryPrepParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    uint tok = tgid.x;
+    uint c = tgid.y;
+    if (tok >= p.T || c >= p.hc) return;
+
+    uint SD = p.hc * p.H;
+    long base = long(tok) * long(SD) + long(c) * long(p.H);
+    uint w_base = c * p.H;
+
+    float sq_s = 0.0f;
+    float sq_a = 0.0f;
+    for (uint d = tid; d < p.H; d += 256u) {
+        float sv = float(s_prev[base + long(d)]);
+        float av = float(anchor[base + long(d)]);
+        sq_s += sv * sv;
+        sq_a += av * av;
+    }
+    sq_s = simd_sum(sq_s);
+    sq_a = simd_sum(sq_a);
+    threadgroup float sm_s[8];
+    threadgroup float sm_a[8];
+    if (lane == 0u) { sm_s[sg_id] = sq_s; sm_a[sg_id] = sq_a; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float ts = 0.0f, ta = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) { ts += sm_s[i]; ta += sm_a[i]; }
+        sm_s[0] = rsqrt(ts / float(p.H) + p.eps);
+        float a_mean = ta / float(p.H) + p.eps;
+        sm_a[0] = rsqrt(a_mean);
+        sm_a[1] = sqrt(a_mean);
+        af_rms_out[long(tok) * long(p.hc) + long(c)] = sm_a[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float inv_s = sm_s[0];
+    float inv_a = sm_a[0];
+    float af_rms = sm_a[1];
+
+    long cat_ns_base = long(tok) * long(2u * SD) + long(c) * long(p.H);
+    long cat_na_base = cat_ns_base + long(SD);
+
+    float sq_ns = 0.0f;
+    for (uint d = tid; d < p.H; d += 256u) {
+        float sv = float(s_prev[base + long(d)]);
+        float av = float(anchor[base + long(d)]);
+        float ns_v = sv * inv_s * norm_s_w[w_base + d];
+        float na_v = av * inv_a * norm_a_w[w_base + d];
+        cat_out[cat_ns_base + long(d)] = ns_v;
+        cat_out[cat_na_base + long(d)] = na_v;
+        sq_ns += ns_v * ns_v;
+    }
+    sq_ns = simd_sum(sq_ns);
+    threadgroup float sm_ns[8];
+    if (lane == 0u) sm_ns[sg_id] = sq_ns;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tns = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) tns += sm_ns[i];
+        float ns_rms = sqrt(tns / float(p.H) + p.eps);
+        sm_ns[0] = (p.mul_ref_rms != 0u) ? af_rms : (af_rms / ns_rms);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float s_scale = sm_ns[0];
+    for (uint d = tid; d < p.H; d += 256u) {
+        float ns_v = cat_out[cat_ns_base + long(d)];
+        s_hat_out[base + long(d)] = ns_v * s_scale;
+    }
+}
+
+struct Q4LoopProjParams {
+    uint T;
+    uint N;
+    uint K;
+};
+
+// Y[t, n] = sum_k X[t, k] * float(W[n, k]), X:[T,K] f32, W:[N,K] bf16, Y:[T,N] f32
+// Grid: (N, (T + 7) / 8, 1), TG: (128, 1, 1)
+kernel void qwen4_loop_bf16w_f32io_proj_kernel(
+    device const float*  X [[buffer(0)]],
+    device const bfloat* W [[buffer(1)]],
+    device float*        Y [[buffer(2)]],
+    constant Q4LoopProjParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    uint n = tgid.x;
+    uint t0 = tgid.y * 8u;
+    if (n >= p.N || t0 >= p.T) return;
+    uint nt = min(8u, p.T - t0);
+    uint k4 = p.K >> 2;
+    device const bfloat4* w4 = reinterpret_cast<device const bfloat4*>(W + long(n) * long(p.K));
+    threadgroup float sm[8][4];
+
+    if (nt == 1u) {
+        device const float4* x0 = reinterpret_cast<device const float4*>(X + long(t0) * long(p.K));
+        float a0 = 0.0f;
+        for (uint i = tid; i < k4; i += 128u) {
+            a0 += dot(float4(w4[i]), x0[i]);
+        }
+        a0 = simd_sum(a0);
+        if (lane == 0u) sm[0][sg_id] = a0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            Y[long(t0) * long(p.N) + long(n)] = (sm[0][0] + sm[0][1]) + (sm[0][2] + sm[0][3]);
+        }
+        return;
+    }
+
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint i = tid; i < k4; i += 128u) {
+        float4 wf = float4(w4[i]);
+        for (uint b = 0u; b < nt; ++b) {
+            device const float4* xb = reinterpret_cast<device const float4*>(X + long(t0 + b) * long(p.K));
+            acc[b] += dot(wf, xb[i]);
+        }
+    }
+    for (uint b = 0u; b < nt; ++b) {
+        float s = simd_sum(acc[b]);
+        if (lane == 0u) sm[b][sg_id] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < nt) {
+        Y[long(t0 + tid) * long(p.N) + long(n)] = (sm[tid][0] + sm[tid][1]) + (sm[tid][2] + sm[tid][3]);
+    }
+}
+
+struct Q4LoopCombineParams {
+    uint T;
+    uint hc;
+    uint H;
+    float eps;
+    uint delta_rms_match;
+};
+
+// Grid: (T, hc, 1), TG: (256, 1, 1)
+kernel void qwen4_loop_entry_combine_kernel(
+    device const bfloat* anchor  [[buffer(0)]],
+    device const float*  s_hat   [[buffer(1)]],
+    device const float*  delta   [[buffer(2)]],
+    device const float*  af_rms  [[buffer(3)]],
+    device const float*  gs_tanh [[buffer(4)]],
+    device const float*  gm_eff  [[buffer(5)]],
+    device bfloat*       out     [[buffer(6)]],
+    constant Q4LoopCombineParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    uint tok = tgid.x;
+    uint c = tgid.y;
+    if (tok >= p.T || c >= p.hc) return;
+
+    uint SD = p.hc * p.H;
+    long base = long(tok) * long(SD) + long(c) * long(p.H);
+    uint w_base = c * p.H;
+
+    float d_scale = 1.0f;
+    if (p.delta_rms_match != 0u) {
+        float sq_d = 0.0f;
+        for (uint d = tid; d < p.H; d += 256u) {
+            float dv = delta[base + long(d)];
+            sq_d += dv * dv;
+        }
+        sq_d = simd_sum(sq_d);
+        threadgroup float sm[8];
+        if (lane == 0u) sm[sg_id] = sq_d;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float td = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) td += sm[i];
+            float d_rms = sqrt(td / float(p.H) + p.eps);
+            sm[0] = af_rms[long(tok) * long(p.hc) + long(c)] / d_rms;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        d_scale = sm[0];
+    }
+
+    for (uint d = tid; d < p.H; d += 256u) {
+        float av = float(anchor[base + long(d)]);
+        float sh = s_hat[base + long(d)];
+        float dv = delta[base + long(d)] * d_scale;
+        float y = av + gs_tanh[w_base + d] * (sh - av) + gm_eff[w_base + d] * dv;
+        out[base + long(d)] = bfloat(y);
+    }
+}
+
+// Grid: (T, hc, 1), TG: (256, 1, 1)
+kernel void qwen4_loop_mixer_norm_kernel(
+    device const bfloat* m_prev [[buffer(0)]],
+    device const float*  norm_w [[buffer(1)]],
+    device float*        u_out  [[buffer(2)]],
+    constant Q4LoopCombineParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    uint tok = tgid.x;
+    uint c = tgid.y;
+    if (tok >= p.T || c >= p.hc) return;
+
+    uint SD = p.hc * p.H;
+    long base = long(tok) * long(SD) + long(c) * long(p.H);
+    uint w_base = c * p.H;
+
+    float sq = 0.0f;
+    for (uint d = tid; d < p.H; d += 256u) {
+        float v = float(m_prev[base + long(d)]);
+        sq += v * v;
+    }
+    sq = simd_sum(sq);
+    threadgroup float sm[8];
+    if (lane == 0u) sm[sg_id] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) t += sm[i];
+        sm[0] = rsqrt(t / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    for (uint d = tid; d < p.H; d += 256u) {
+        u_out[base + long(d)] = float(m_prev[base + long(d)]) * inv * norm_w[w_base + d];
+    }
+}
+
+// Grid: (T, hc, 1), TG: (256, 1, 1) — updates x in-place
+kernel void qwen4_loop_mixer_combine_kernel(
+    device bfloat*       x      [[buffer(0)]],
+    device const float*  delta  [[buffer(1)]],
+    device const float*  g_eff  [[buffer(2)]],
+    device const float*  dk_eff [[buffer(3)]],
+    constant Q4LoopCombineParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    uint tok = tgid.x;
+    uint c = tgid.y;
+    if (tok >= p.T || c >= p.hc) return;
+
+    uint SD = p.hc * p.H;
+    long base = long(tok) * long(SD) + long(c) * long(p.H);
+    uint w_base = c * p.H;
+
+    float d_scale = 1.0f;
+    if (p.delta_rms_match != 0u) {
+        float sq_x = 0.0f, sq_d = 0.0f;
+        for (uint d = tid; d < p.H; d += 256u) {
+            float xv = float(x[base + long(d)]);
+            float dv = delta[base + long(d)];
+            sq_x += xv * xv;
+            sq_d += dv * dv;
+        }
+        sq_x = simd_sum(sq_x);
+        sq_d = simd_sum(sq_d);
+        threadgroup float sm_x[8], sm_d[8];
+        if (lane == 0u) { sm_x[sg_id] = sq_x; sm_d[sg_id] = sq_d; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tx = 0.0f, td = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) { tx += sm_x[i]; td += sm_d[i]; }
+            sm_x[0] = sqrt(tx / float(p.H) + p.eps) / sqrt(td / float(p.H) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        d_scale = sm_x[0];
+    }
+
+    for (uint d = tid; d < p.H; d += 256u) {
+        float xv = float(x[base + long(d)]);
+        float dv = delta[base + long(d)] * d_scale;
+        float y = xv + dk_eff[w_base + d] * xv + g_eff[w_base + d] * dv;
+        x[base + long(d)] = bfloat(y);
+    }
+}
+
+struct Q4LoopSyndromeParams {
+    uint T;
+    uint hc;
+    uint H;
+};
+
+// Grid: (T, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_loop_hc_syndrome_kernel(
+    device const bfloat* h        [[buffer(0)]],
+    device float*        syndrome [[buffer(1)]],
+    constant Q4LoopSyndromeParams& p [[buffer(2)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]])
+{
+    uint tok = tgid;
+    if (tok >= p.T) return;
+    uint SD = p.hc * p.H;
+    long base = long(tok) * long(SD);
+
+    threadgroup float inv_norm[8];
+    threadgroup float sm[8];
+
+    for (uint c = 0u; c < p.hc; ++c) {
+        float sq = 0.0f;
+        long cbase = base + long(c) * long(p.H);
+        for (uint d = tid; d < p.H; d += 256u) {
+            float v = float(h[cbase + long(d)]);
+            sq += v * v;
+        }
+        sq = simd_sum(sq);
+        if (lane == 0u) sm[sg_id] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float t = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) t += sm[i];
+            inv_norm[c] = 1.0f / (sqrt(t) + 1e-8f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float sum_sq = 0.0f;
+    for (uint d = tid; d < p.H; d += 256u) {
+        float s = 0.0f;
+        for (uint c = 0u; c < p.hc; ++c) {
+            s += float(h[base + long(c) * long(p.H) + long(d)]) * inv_norm[c];
+        }
+        sum_sq += s * s;
+    }
+    sum_sq = simd_sum(sum_sq);
+    if (lane == 0u) sm[sg_id] = sum_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) tot += sm[i];
+        syndrome[tok] = float(p.hc) - tot / float(p.hc);
+    }
+}
+
+struct Q4LoopMaskedCopyParams {
+    uint T;
+    uint SD;
+};
+
+// Grid: ((T * SD + 255) / 256, 1, 1), TG: (256, 1, 1)
+kernel void qwen4_loop_masked_copy_kernel(
+    device const bfloat*  src  [[buffer(0)]],
+    device const uint8_t* mask [[buffer(1)]],
+    device bfloat*        dst  [[buffer(2)]],
+    constant Q4LoopMaskedCopyParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint total = p.T * p.SD;
+    if (gid >= total) return;
+    uint tok = gid / p.SD;
+    if (mask[tok] != 0u) {
+        dst[gid] = src[gid];
+    }
+}

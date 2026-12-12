@@ -1,5 +1,8 @@
 #pragma once
+#include "win32_compat.hpp"
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -170,14 +173,23 @@ inline std::string format_context_length_exceeded_error_json(int prompt_len, int
 inline constexpr const char* kSseKeepaliveFrame = ": keepalive\n\n";
 inline constexpr int kSseKeepaliveIntervalMs = 5000;
 
-inline bool is_socket_write_broken(int fd) {
-    if (fd < 0) return true;
+inline bool is_socket_write_broken(socket_t fd) {
+    if (fd == kInvalidSocket) return true;
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLWRNORM;
+    int rc = ::WSAPoll(&pfd, 1, 0);
+    if (rc <= 0) return false;
+    return (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) != 0;
+#else
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLOUT;
     int rc = ::poll(&pfd, 1, 0);
     if (rc <= 0) return false;
     return (pfd.revents & (POLLERR | POLLNVAL)) != 0;
+#endif
 }
 
 } // namespace ink

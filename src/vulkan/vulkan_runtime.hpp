@@ -21,7 +21,11 @@
 //   VkBatch           - recorded command buffer of dispatches, submit/wait, wall + GPU timing
 #pragma once
 
+#if defined(_WIN32) && defined(WARPGRID_WIN32_DLOPEN_VULKAN)
+#include "vulkan_win32_loader.hpp"
+#else
 #include <vulkan/vulkan.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -75,7 +79,7 @@ inline void vk_check(VkResult r, const char* what) {
 // ---------------------------------------------------------------------------
 // Device discovery
 // ---------------------------------------------------------------------------
-enum class Vendor { Intel, AMD, NVIDIA, Apple, Software, Other };
+enum class Vendor { Intel, AMD, NVIDIA, Apple, Qualcomm, ARM, Imagination, Software, Other };
 
 inline const char* vendor_name(Vendor v) {
     switch (v) {
@@ -83,6 +87,9 @@ inline const char* vendor_name(Vendor v) {
         case Vendor::AMD: return "AMD";
         case Vendor::NVIDIA: return "NVIDIA";
         case Vendor::Apple: return "Apple";
+        case Vendor::Qualcomm: return "Qualcomm";
+        case Vendor::ARM: return "ARM";
+        case Vendor::Imagination: return "Imagination";
         case Vendor::Software: return "Software";
         default: return "Other";
     }
@@ -105,7 +112,10 @@ inline Vendor classify_vendor(uint32_t vendor_id, VkPhysicalDeviceType type) {
         case 0x1002: case 0x1022: return Vendor::AMD;
         case 0x10DE: return Vendor::NVIDIA;
         case 0x106B: return Vendor::Apple;
-        case 0x10005: return Vendor::Software;  // VK_VENDOR_ID_MESA (lavapipe)
+        case 0x5143: return Vendor::Qualcomm;      // Snapdragon Adreno (Windows/Android/Turnip)
+        case 0x13B5: return Vendor::ARM;           // ARM Mali / Immortalis (Panthor/Bifrost/Valhall)
+        case 0x1010: return Vendor::Imagination;   // PowerVR (RISC-V JH7110 / SpacemiT K1)
+        case 0x10005: return Vendor::Software;     // VK_VENDOR_ID_MESA (lavapipe)
         default: return Vendor::Other;
     }
 }
@@ -123,9 +133,16 @@ struct DeviceInfo {
     uint64_t device_local_budget = 0;     // VK_EXT_memory_budget (0 if unavailable)
     uint64_t host_visible_device_local_bytes = 0;  // largest heap with a DEVICE_LOCAL|HOST_VISIBLE type
     bool memory_budget_ext = false;
+    bool ext_memory_host = false;         // VK_EXT_external_memory_host (zero-copy mmap import on UMA)
+    uint64_t min_imported_host_ptr_align = 0;
     bool unified_memory = false;          // iGPU/CPU: device-local memory is host-coherent system RAM
     uint32_t subgroup_size = 0;
     bool subgroup_arith_compute = false;
+    bool subgroup_size_control = false;
+    bool compute_full_subgroups = false;
+    uint32_t min_subgroup_size = 0;
+    uint32_t max_subgroup_size = 0;
+    bool required_subgroup_size_compute = false;
     uint32_t max_wg_invocations = 0;
     uint32_t max_wg_size[3] = {0, 0, 0};
     uint32_t max_wg_count[3] = {0, 0, 0};
@@ -137,8 +154,18 @@ struct DeviceInfo {
     float timestamp_period_ns = 0.0f;
     uint32_t compute_queue_family = UINT32_MAX;
     uint32_t timestamp_valid_bits = 0;
+    bool has_cooperative_matrix = false;
+    bool coopmat_fp16 = false;
+    bool coopmat_bf16 = false;
+    bool coopmat_fp8 = false;
+    bool has_subgroup_size_control = false;
+    bool has_external_memory_host = false;
+    bool has_external_memory_dma_buf = false;
 
     bool is_gpu() const { return type != VK_PHYSICAL_DEVICE_TYPE_CPU && vendor != Vendor::Software; }
+    bool is_mobile_tile_gpu() const {
+        return vendor == Vendor::Qualcomm || vendor == Vendor::ARM || vendor == Vendor::Imagination;
+    }
     bool has_rebar() const {
         return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !unified_memory &&
                host_visible_device_local_bytes > (256ull << 20);
@@ -150,6 +177,8 @@ struct DeviceInfo {
                std::to_string(VK_API_VERSION_PATCH(api_version));
     }
 };
+
+using VulkanDeviceInfo = DeviceInfo;
 
 class Instance {
 public:
@@ -166,7 +195,12 @@ public:
         app.applicationVersion = 1;
         app.pEngineName = "warpgrid";
         app.engineVersion = 1;
+#ifdef VK_API_VERSION_1_3
+        app.apiVersion = loader_ver >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3
+                       : (loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1);
+#else
         app.apiVersion = loader_ver >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+#endif
         api_ = app.apiVersion;
 
         std::vector<const char*> exts;
@@ -261,15 +295,102 @@ private:
         std::vector<VkExtensionProperties> exts(n_ext);
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &n_ext, exts.data());
         d.memory_budget_ext = has_ext(exts, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        d.ext_memory_host = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#endif
 
-        // Subgroup + driver properties (core 1.1 / 1.2)
+        // Hardware feature & extension probing: cooperative matrix, subgroup size control, external memory
+#ifndef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+#define VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME "VK_KHR_cooperative_matrix"
+#endif
+#ifndef VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME
+#define VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME "VK_EXT_external_memory_dma_buf"
+#endif
+        d.has_cooperative_matrix = has_ext(exts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        d.has_subgroup_size_control = has_ext(exts, "VK_EXT_subgroup_size_control");
+        d.has_external_memory_host = has_ext(exts, "VK_EXT_external_memory_host");
+        d.has_external_memory_dma_buf = has_ext(exts, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        if (d.has_cooperative_matrix) {
+#ifndef VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+#define VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR static_cast<VkStructureType>(1000506001)
+#endif
+            struct CoopMatProp {
+                VkStructureType sType;
+                void* pNext;
+                uint32_t MSize;
+                uint32_t NSize;
+                uint32_t KSize;
+                uint32_t AType;
+                uint32_t BType;
+                uint32_t CType;
+                uint32_t ResultType;
+                VkBool32 saturatingAccumulation;
+                uint32_t scope;
+            };
+            typedef VkResult (VKAPI_PTR *PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_t)(
+                VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, void* pProperties);
+            auto fn_coop = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR_t>(
+                vkGetInstanceProcAddr(inst_, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+            if (fn_coop) {
+                uint32_t num_props = 0;
+                if (fn_coop(pd, &num_props, nullptr) == VK_SUCCESS && num_props > 0) {
+                    std::vector<CoopMatProp> props(num_props);
+                    for (auto& p : props) {
+                        p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                        p.pNext = nullptr;
+                    }
+                    if (fn_coop(pd, &num_props, props.data()) == VK_SUCCESS) {
+                        for (uint32_t i = 0; i < num_props; ++i) {
+                            const uint32_t atype = props[i].AType;
+                            const uint32_t btype = props[i].BType;
+                            const uint32_t scope = props[i].scope;
+                            // Require subgroup scope (VK_SCOPE_SUBGROUP_KHR = 3) and matching AType == BType
+                            if (scope == 3u && atype == btype) {
+                                if (atype == 0) d.coopmat_fp16 = true;
+                                if (atype == 1000141000u) d.coopmat_bf16 = true;
+                                if (atype == 1000491002u || atype == 1000491003u) d.coopmat_fp8 = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Subgroup + driver + subgroup-size-control + external-memory-host properties (core 1.1 / 1.2 / 1.3)
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+#if defined(VK_API_VERSION_1_3) && defined(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)
+        const bool has_ssc_ext = base.apiVersion >= VK_API_VERSION_1_3 ||
+                                 has_ext(exts, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        VkPhysicalDeviceSubgroupSizeControlProperties ssc_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+#endif
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT ext_host{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+#endif
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        p2.pNext = &sg;
+        void** tail_next = &p2.pNext;
+        *tail_next = &sg;
+        tail_next = &sg.pNext;
         const bool driver_props = base.apiVersion >= VK_API_VERSION_1_2 ||
                                   has_ext(exts, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME);
-        if (driver_props) sg.pNext = &drv;
+        if (driver_props) {
+            *tail_next = &drv;
+            tail_next = &drv.pNext;
+        }
+#if defined(VK_API_VERSION_1_3) && defined(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)
+        if (has_ssc_ext) {
+            *tail_next = &ssc_props;
+            tail_next = &ssc_props.pNext;
+        }
+#endif
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (d.ext_memory_host) {
+            *tail_next = &ext_host;
+            tail_next = &ext_host.pNext;
+        }
+#endif
         vkGetPhysicalDeviceProperties2(pd, &p2);
         d.subgroup_size = sg.subgroupSize;
         d.subgroup_arith_compute = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
@@ -278,6 +399,26 @@ private:
             d.driver_name = drv.driverName;
             d.driver_info = drv.driverInfo;
         }
+#if defined(VK_API_VERSION_1_3) && defined(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)
+        if (has_ssc_ext) {
+            VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &ssc_feat;
+            vkGetPhysicalDeviceFeatures2(pd, &f2);
+            d.subgroup_size_control = ssc_feat.subgroupSizeControl == VK_TRUE;
+            d.compute_full_subgroups = ssc_feat.computeFullSubgroups == VK_TRUE;
+            d.min_subgroup_size = ssc_props.minSubgroupSize;
+            d.max_subgroup_size = ssc_props.maxSubgroupSize;
+            d.required_subgroup_size_compute =
+                (ssc_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+        }
+#endif
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (d.ext_memory_host) {
+            d.min_imported_host_ptr_align = ext_host.minImportedHostPointerAlignment;
+        }
+#endif
 
         // Memory heaps / budget / unified-memory detection
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -340,11 +481,23 @@ inline void print_device(const DeviceInfo& d, FILE* f = stdout) {
                  d.device_local_bytes / gib,
                  d.device_local_budget ? (std::to_string(d.device_local_budget / gib).substr(0, 5) + " GiB").c_str() : "n/a",
                  d.unified_memory ? "yes" : "no", d.host_visible_device_local_bytes / gib);
-    std::fprintf(f, "      subgroup=%u (arith=%s) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
-                    "max-ssbo-range=%.2f GiB ts-period=%.2f ns\n",
-                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no", d.max_wg_invocations, d.max_wg_size[0],
+    std::fprintf(f, "      subgroup=%u (arith=%s, ctrl=%s[%u..%u]) max-wg-invocations=%u max-wg-size=[%u,%u,%u] shared=%u KiB "
+                    "max-ssbo-range=%.2f GiB ssbo-align=%llu ts-period=%.2f ns ext-host-mem=%s(align=%llu)\n",
+                 d.subgroup_size, d.subgroup_arith_compute ? "yes" : "no",
+                 d.subgroup_size_control ? "yes" : "no", d.min_subgroup_size, d.max_subgroup_size,
+                 d.max_wg_invocations, d.max_wg_size[0],
                  d.max_wg_size[1], d.max_wg_size[2], d.max_shared_bytes / 1024,
-                 d.max_storage_buffer_range / gib, d.timestamp_period_ns);
+                 d.max_storage_buffer_range / gib, static_cast<unsigned long long>(d.min_storage_offset_align),
+                 d.timestamp_period_ns, d.ext_memory_host ? "yes" : "no",
+                 static_cast<unsigned long long>(d.min_imported_host_ptr_align));
+    std::fprintf(f, "      features=coopmat:%s(fp16:%s,bf16:%s,fp8:%s) subgroup_size_control:%s ext_mem_host:%s ext_mem_dma_buf:%s\n",
+                 d.has_cooperative_matrix ? "yes" : "no",
+                 d.coopmat_fp16 ? "yes" : "no",
+                 d.coopmat_bf16 ? "yes" : "no",
+                 d.coopmat_fp8 ? "yes" : "no",
+                 d.has_subgroup_size_control ? "yes" : "no",
+                 d.has_external_memory_host ? "yes" : "no",
+                 d.has_external_memory_dma_buf ? "yes" : "no");
 }
 
 // Parses "--device" specs: all | auto | intel | amd | nvidia | apple | cpu|lavapipe|software | <index>,
@@ -419,12 +572,36 @@ public:
             if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME) == 0)
                 exts.push_back(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);  // required on MoltenVK
 #endif
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (info.ext_memory_host && info.min_imported_host_ptr_align > 0) {
+            exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        }
+#endif
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+#if defined(VK_API_VERSION_1_3) && defined(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)
+        VkPhysicalDeviceSubgroupSizeControlFeatures ssc_feat{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+        if (info.subgroup_size_control) {
+            if (info.api_version < VK_API_VERSION_1_3) {
+                exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+            }
+            ssc_feat.subgroupSizeControl = VK_TRUE;
+            ssc_feat.computeFullSubgroups = info.compute_full_subgroups ? VK_TRUE : VK_FALSE;
+            dci.pNext = &ssc_feat;
+            subgroup_size_control_ = true;
+        }
+#endif
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         dci.ppEnabledExtensionNames = exts.data();
         vk_check(vkCreateDevice(info.pd, &dci, nullptr, &dev_), "vkCreateDevice");
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (info.ext_memory_host && info.min_imported_host_ptr_align > 0) {
+            pfn_get_host_ptr_props_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
+                vkGetDeviceProcAddr(dev_, "vkGetMemoryHostPointerPropertiesEXT"));
+        }
+#endif
         vkGetDeviceQueue(dev_, qfam_, 0, &queue_);
         VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -451,6 +628,21 @@ public:
     std::mutex& queue_mutex() const { return queue_mu_; }
     std::mutex& pool_mutex() const { return pool_mu_; }
     const DeviceInfo& info() const { return info_; }
+    bool has_subgroup_size_control() const { return subgroup_size_control_; }
+    bool has_ext_memory_host() const {
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        return pfn_get_host_ptr_props_ != nullptr && info_.min_imported_host_ptr_align > 0;
+#else
+        return false;
+#endif
+    }
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    VkResult get_memory_host_pointer_properties(const void* ptr, VkMemoryHostPointerPropertiesEXT& out) const {
+        if (!pfn_get_host_ptr_props_) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        out = VkMemoryHostPointerPropertiesEXT{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        return pfn_get_host_ptr_props_(dev_, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, ptr, &out);
+    }
+#endif
 
     // Thread-safe vkQueueSubmit (VkQueue requires external synchronisation).
     VkResult submit(const VkSubmitInfo& si, VkFence fence) const {
@@ -525,6 +717,10 @@ private:
     uint32_t qfam_ = 0;
     VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
+    bool subgroup_size_control_ = false;
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+    PFN_vkGetMemoryHostPointerPropertiesEXT pfn_get_host_ptr_props_ = nullptr;
+#endif
     mutable std::mutex queue_mu_;  // guards queue_ (vkQueueSubmit)
     mutable std::mutex pool_mu_;   // guards cmd_pool_ and command buffers allocated from it
 };
@@ -596,13 +792,86 @@ public:
             mem_ = std::exchange(o.mem_, VK_NULL_HANDLE);
             mapped_ = std::exchange(o.mapped_, nullptr);
             size_ = std::exchange(o.size_, 0);
+            imported_host_ = std::exchange(o.imported_host_, false);
         }
         return *this;
     }
 
+    // Zero-copy import of an existing host-owned memory range (e.g. an mmap'd GGUF file on UMA iGPU)
+    // via VK_EXT_external_memory_host. Both host_ptr and bytes must be aligned to
+    // ctx.info().min_imported_host_ptr_align and bytes <= ctx.info().max_storage_buffer_range.
+    // Caller must keep the backing host memory alive longer than the returned VkBuf.
+    static VkBuf import_host_readonly(VkContext& ctx, const void* host_ptr, VkDeviceSize bytes) {
+#ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
+        if (!ctx.has_ext_memory_host())
+            throw std::runtime_error("VkBuf::import_host_readonly: VK_EXT_external_memory_host unavailable");
+        const uint64_t align = ctx.info().min_imported_host_ptr_align;
+        if (!host_ptr || bytes == 0 || align == 0)
+            throw std::invalid_argument("VkBuf::import_host_readonly: null pointer or zero size");
+        if ((reinterpret_cast<uintptr_t>(host_ptr) % align) != 0 || (bytes % align) != 0)
+            throw std::invalid_argument("VkBuf::import_host_readonly: pointer/size not aligned to minImportedHostPointerAlignment");
+        if (bytes > ctx.info().max_storage_buffer_range)
+            throw std::invalid_argument("VkBuf::import_host_readonly: range exceeds maxStorageBufferRange");
+
+        VkMemoryHostPointerPropertiesEXT hpp{};
+        vk_check(ctx.get_memory_host_pointer_properties(host_ptr, hpp), "vkGetMemoryHostPointerPropertiesEXT");
+
+        VkExternalMemoryBufferCreateInfo embci{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        embci.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.pNext = &embci;
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkDevice dev = ctx.device();
+        VkBuf out;
+        out.ctx_ = &ctx;
+        out.size_ = bytes;
+        out.imported_host_ = true;
+        vk_check(vkCreateBuffer(dev, &bci, nullptr, &out.buf_), "vkCreateBuffer(ext_host)");
+
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, out.buf_, &req);
+        if (req.size > bytes) {
+            out.reset();
+            throw std::runtime_error("VkBuf::import_host_readonly: buffer memory requirement exceeds host slice");
+        }
+        const uint32_t valid_bits = req.memoryTypeBits & hpp.memoryTypeBits;
+        uint32_t type = ctx.find_memory_type(valid_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (type == UINT32_MAX) type = ctx.find_memory_type(valid_bits, 0);
+        if (type == UINT32_MAX) {
+            out.reset();
+            throw std::runtime_error("VkBuf::import_host_readonly: no compatible memory type");
+        }
+
+        VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        imp.pHostPointer = const_cast<void*>(host_ptr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = &imp;
+        mai.allocationSize = bytes;
+        mai.memoryTypeIndex = type;
+        VkResult r = vkAllocateMemory(dev, &mai, nullptr, &out.mem_);
+        if (r != VK_SUCCESS) {
+            out.reset();
+            vk_check(r, "vkAllocateMemory(import_host)");
+        }
+        r = vkBindBufferMemory(dev, out.buf_, out.mem_, 0);
+        if (r != VK_SUCCESS) {
+            out.reset();
+            vk_check(r, "vkBindBufferMemory(import_host)");
+        }
+        return out;
+#else
+        (void)ctx; (void)host_ptr; (void)bytes;
+        throw std::runtime_error("VkBuf::import_host_readonly: built without VK_EXT_external_memory_host");
+#endif
+    }
+
     void reset() {
         if (ctx_ && ctx_->device()) {
-            if (mapped_) vkUnmapMemory(ctx_->device(), mem_);
+            if (!imported_host_ && mapped_) vkUnmapMemory(ctx_->device(), mem_);
             if (buf_) vkDestroyBuffer(ctx_->device(), buf_, nullptr);
             if (mem_) vkFreeMemory(ctx_->device(), mem_, nullptr);
         }
@@ -610,14 +879,17 @@ public:
         mem_ = VK_NULL_HANDLE;
         mapped_ = nullptr;
         size_ = 0;
+        imported_host_ = false;
     }
 
     VkBuffer handle() const { return buf_; }
     VkDeviceSize size() const { return size_; }
     bool host_mapped() const { return mapped_ != nullptr; }
+    bool is_imported_host() const { return imported_host_; }
     void* mapped() const { return mapped_; }
 
     void upload(const void* src, VkDeviceSize bytes, VkDeviceSize offset = 0) {
+        if (imported_host_) throw std::logic_error("VkBuf::upload called on read-only imported host buffer");
         if (offset + bytes > size_) throw std::out_of_range("VkBuf::upload out of range");
         // Vulkan requires VkBufferCopy::size (and dstOffset) to be a multiple of 4 when copying
         // to storage buffers (e.g. GGUF Q8_0 / Q6_K tensors with raw byte length == 2 mod 4).
@@ -675,6 +947,7 @@ private:
     VkDeviceMemory mem_ = VK_NULL_HANDLE;
     void* mapped_ = nullptr;
     VkDeviceSize size_ = 0;
+    bool imported_host_ = false;
 };
 
 // A (buffer, offset, range) storage-buffer binding.
@@ -693,7 +966,7 @@ struct BufView {
 class VkComputePipeline {
 public:
     VkComputePipeline(VkContext& ctx, const char* name, const uint32_t* code, size_t words, uint32_t num_bindings,
-                      uint32_t push_bytes)
+                      uint32_t push_bytes, uint32_t required_subgroup_size = 0)
         : ctx_(&ctx), name_(name), num_bindings_(num_bindings), push_bytes_(push_bytes) {
         VkDevice dev = ctx.device();
         if (push_bytes > ctx.info().max_push_constant_bytes)
@@ -725,6 +998,22 @@ public:
         cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cp.stage.module = module_;
         cp.stage.pName = "main";
+#if defined(VK_API_VERSION_1_3) && defined(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg{
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+        if (required_subgroup_size > 0 && ctx.has_subgroup_size_control() &&
+            ctx.info().required_subgroup_size_compute &&
+            required_subgroup_size >= ctx.info().min_subgroup_size &&
+            required_subgroup_size <= ctx.info().max_subgroup_size) {
+            req_sg.requiredSubgroupSize = required_subgroup_size;
+            cp.stage.pNext = &req_sg;
+            if (ctx.info().compute_full_subgroups) {
+                cp.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            }
+        }
+#else
+        (void)required_subgroup_size;
+#endif
         cp.layout = layout_;
         vk_check(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cp, nullptr, &pipe_),
                  (std::string("vkCreateComputePipelines ") + name).c_str());

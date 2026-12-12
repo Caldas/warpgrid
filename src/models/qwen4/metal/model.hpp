@@ -1,5 +1,6 @@
 #pragma once
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/loop_sidecar.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "ssd_prefix_cache.hpp"
@@ -34,6 +35,8 @@ public:
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string dflash2_dir;
+    std::string loop_sidecar_path;
+    std::string loop_mode = "auto";
     bool use_cuda_graph = false;
     bool profile_stages = false;
     bool fast_fp8 = false;
@@ -142,6 +145,9 @@ public:
 
     void reset_profile();
     void print_profile();
+    void reset_loop_stats();
+    void print_loop_stats() const;
+    Qwen4LoopStats get_loop_stats() const;
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}
 

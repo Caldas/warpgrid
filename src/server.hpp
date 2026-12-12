@@ -1,22 +1,13 @@
 #pragma once
-#include "auth.hpp"
-#include "dashboard_html.hpp"
-#include "json.hpp"
+#include "http_server_common.hpp"
 #include "loop_guard.hpp"
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
-#include "telemetry.hpp"
-#include "tokenizer.hpp"
 #include "vision_preprocess.hpp"
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -27,25 +18,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__has_include)
-#if __has_include("version_stamp.hpp")
-#include "version_stamp.hpp"
-#endif
-#endif
-
 namespace ink {
-
-inline const char* warpgrid_version() {
-#ifdef WARPGRID_VERSION
-    return WARPGRID_VERSION;
-#else
-    return "dev";
-#endif
-}
-
-inline std::string format_health_json() {
-    return std::string("{\"status\":\"ok\",\"version\":") + json::escape_str(warpgrid_version()) + "}";
-}
 
 template <typename> struct member_fn_owner;
 template <typename C, typename R, typename... A>
@@ -74,13 +47,10 @@ inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int
 }
 
 template <typename ModelT>
-class OpenAIServer {
+class OpenAIServer : public HttpServerBase {
     ModelT& model_;
     Tokenizer& tok_;
     PrefillScout prefill_scout_;
-    std::string served_name_;
-    int port_;
-    std::string api_key_;
     float default_temp_ = kDefaultTemperature;
     float default_top_p_ = kDefaultTopP;
     int default_top_k_ = kDefaultTopK;
@@ -90,17 +60,13 @@ class OpenAIServer {
     int default_dry_allowed_length_ = kDefaultDryAllowedLength;
     int default_dry_penalty_last_n_ = kDefaultDryPenaltyLastN;
     int default_thinking_budget_ = 0;
+    int default_reserve_answer_tokens_ = 0;
     bool verbose_ = false;
     bool loop_stop_ = true;
     LoopAction loop_action_ = LoopAction::Stop;
     bool loop_nudge_ = false;
     int loop_tool_threshold_ = 3;
-    bool dashboard_enabled_ = false;
-    std::string dashboard_cors_origin_;
     std::vector<uint8_t> dry_breaker_table_;
-    std::atomic<uint64_t> next_req_id_{1};
-    ServerMetrics metrics_;
-    OtlpExporter otlp_;
 
     struct RequestState {
         uint64_t req_id = 0;
@@ -169,61 +135,6 @@ class OpenAIServer {
     std::atomic<bool> stop_worker_{false};
     std::thread worker_;
 
-    static bool send_all(int fd, const std::string& data) {
-        size_t sent = 0;
-        while (sent < data.size()) {
-#ifdef MSG_NOSIGNAL
-            int flags = MSG_NOSIGNAL;
-#else
-            int flags = 0;
-#endif
-            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, flags);
-            if (n <= 0) return false;
-            sent += (size_t)n;
-        }
-        return true;
-    }
-
-    static const char* http_status_text(int status) {
-        switch (status) {
-            case 200: return "OK";
-            case 204: return "No Content";
-            case 400: return "Bad Request";
-            case 401: return "Unauthorized";
-            case 404: return "Not Found";
-            default:  return "Error";
-        }
-    }
-
-    static void send_text(int fd, int status, const char* content_type, const std::string& body,
-                          const std::string& extra_headers = "") {
-        std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + http_status_text(status) +
-                          "\r\nContent-Type: " + content_type + "\r\nContent-Length: " +
-                          std::to_string(body.size()) + "\r\n" + extra_headers +
-                          "Connection: close\r\n\r\n";
-        send_all(fd, hdr + body);
-    }
-
-    static void send_json(int fd, int status, const std::string& body, const std::string& extra_headers = "") {
-        send_text(fd, status, "application/json", body, extra_headers);
-    }
-
-    std::string dashboard_cors_headers() const {
-        if (!dashboard_enabled_ || dashboard_cors_origin_.empty()) return "";
-        if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
-        return "Access-Control-Allow-Origin: " + dashboard_cors_origin_ + "\r\n"
-               "Vary: Origin\r\n"
-               "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-               "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
-    }
-
-    static void send_unauthorized(int fd, const std::string& extra_headers = "") {
-        send_text(fd, 401, "application/json",
-                  "{\"error\":{\"message\":\"Unauthorized: invalid or missing API key\","
-                  "\"type\":\"authentication_error\",\"code\":\"invalid_api_key\"}}",
-                  "WWW-Authenticate: Bearer\r\n" + extra_headers);
-    }
-
     void worker_loop() {
         int max_slots = model_.max_slots;
         const bool use_inplace_cache = (model_.num_snapshots == 0 && max_slots == 1);
@@ -290,6 +201,8 @@ class OpenAIServer {
             }
             return false;
         };
+
+        VcapCostTracker vcap_cost_tracker;
 
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
@@ -815,7 +728,7 @@ class OpenAIServer {
             }
 
             // 3. Single active request on slot 0 with DSpark enabled -> speculative decode!
-            if (!any_prefilling && active.size() == 1 && !has_pending && active[0]->slot_id == 0 &&
+            if (!any_prefilling && active.size() == 1 && (!has_pending || (int)active.size() >= max_slots) && active[0]->slot_id == 0 &&
                 can_use_speculative_slot(active[0]->dspark_ready, model_.draft_k, active[0]->slot_id,
                                          model_.max_dspark_slots(), false, active[0]->temperature))
             {
@@ -856,6 +769,7 @@ class OpenAIServer {
 #endif
                 static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
+                auto t_vcap0 = std::chrono::steady_clock::now();
                 if (is_df2 && r->temperature > 0.0f) {
                     DFlash2SelectParams sel_p{};
                     sel_p.inv_temp = 1.0f / r->temperature;
@@ -870,7 +784,7 @@ class OpenAIServer {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }
                     q_vec = draft_token_dists_to_vec(h_q_dists, verify_k);
                     q_ptr = &q_vec;
@@ -881,7 +795,7 @@ class OpenAIServer {
                     } else if (vcap_enabled && cur_k > 1) {
                         float confs[8];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
-                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
+                        verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
                     }
                 } else {
                     verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
@@ -925,6 +839,11 @@ class OpenAIServer {
                 }
                 model_.commit_dspark_context(emitted, r->pos);
                 slot_dspark_written[r->slot_id] = r->pos + emitted;
+                if (is_df2) {
+                    double round_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_vcap0).count();
+                    vcap_cost_tracker.observe(1, verify_k + 1, r->pos, round_ms, model_.tp_size);
+                }
 
                 bool done = false;
                 for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
@@ -1024,6 +943,7 @@ class OpenAIServer {
 #endif
                     static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                     int draft_k_batch = is_df2 ? std::min(model_.draft_k, std::max(batch_k, 1)) : batch_k;
+                    auto t_vcap_batch0 = std::chrono::steady_clock::now();
                     if (is_df2 && B > 1) {
                         model_.draft_tokens_batch(
                             h_anchors, h_pos, h_slots, B, draft_k_batch,
@@ -1037,7 +957,7 @@ class OpenAIServer {
                                     confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                 }
                             }
-                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size);
+                            int vk = select_vcap_verify_k(B, batch_k, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size, &vcap_cost_tracker);
                             batch_k = select_adaptive_batch_verify_k(is_df2, B, vk);
                         } else {
                             batch_k = select_adaptive_batch_verify_k(is_df2, B, batch_k);
@@ -1085,7 +1005,7 @@ class OpenAIServer {
                                         confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
                                     }
                                 }
-                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos);
+                                batch_k = select_vcap_verify_k(B, draft_k_batch, eff_rem, model_.max_batch_tokens, confs, draft_k_batch, max_seq_pos, model_.tp_size, &vcap_cost_tracker);
                             }
                             L = batch_k + 1;
                         }
@@ -1207,6 +1127,11 @@ class OpenAIServer {
                     }
                     if (c_n > 0) {
                         model_.commit_dspark_context_batch(c_counts, c_starts, c_slots, c_aux_offs, c_n);
+                    }
+                    if (is_df2) {
+                        double round_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_vcap_batch0).count();
+                        vcap_cost_tracker.observe(B, L, max_seq_pos, round_ms, model_.tp_size);
                     }
                     continue;
                     }
@@ -1344,7 +1269,7 @@ class OpenAIServer {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson };
 
-    void handle_chat(int fd, const json::Value& req) {
+    void handle_chat(socket_t fd, const json::Value& req) override {
         bool stream = req.contains("stream") && req["stream"].as_bool(false);
         auto st = std::make_shared<RequestState>();
         st->max_tokens = req.contains("max_tokens") ? req["max_tokens"].as_int(512)
@@ -1443,6 +1368,9 @@ class OpenAIServer {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
         st->max_tokens = clamped_max_tokens;
+        const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
+        st->think_tracker.budget = compute_effective_thinking_budget(
+            sp.thinking_budget, clamped_max_tokens, reserve_ans);
 
         bool loop_nudge_applied = false;
         SessionLoopResult session_loop_res;
@@ -1470,37 +1398,16 @@ class OpenAIServer {
                 json::Value loop_meta = SessionLoopAnalyzer::make_loop_json(
                     session_loop_res.tier, session_loop_res.repeats, act_str, session_loop_res.detail);
                 if (stream) {
-                    std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                                      "Cache-Control: no-cache\r\nConnection: close\r\n" + extra_hdr + "\r\n";
-                    if (!send_all(fd, hdr)) return;
+                    if (!send_sse_headers(fd, extra_hdr)) return;
                     std::string c1 = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
                         + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":"
                         + json::escape_str(notice) + "},\"finish_reason\":null}]}";
                     send_all(fd, "data: " + c1 + "\n\n");
-                    std::string c2 = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                        + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
-                        + "\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_len)
-                        + ",\"completion_tokens\":0,\"total_tokens\":" + std::to_string(prompt_len)
-                        + ",\"prompt_tokens_details\":{\"cached_tokens\":0}},\"warpgrid_loop\":" + json::dump(loop_meta) + "}";
-                    send_all(fd, "data: " + c2 + "\n\ndata: [DONE]\n\n");
+                    send_sse_done(fd, served_name_, "stop", prompt_len, 0, 0,
+                                  ",\"warpgrid_loop\":" + json::dump(loop_meta));
                 } else {
-                    json::Value msg;
-                    msg["role"] = json::Value{json::Value::String, false, 0, "assistant"};
-                    msg["content"] = json::Value{json::Value::String, false, 0, notice};
-                    json::Value choice;
-                    choice["index"] = json::Value{json::Value::Number, false, 0};
-                    choice["message"] = std::move(msg);
-                    choice["finish_reason"] = json::Value{json::Value::String, false, 0, "stop"};
-                    json::Value resp;
-                    resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
-                    resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
-                    resp["model"] = json::Value{json::Value::String, false, 0, served_name_};
-                    resp["choices"].type = json::Value::Array;
-                    resp["choices"].arr.push_back(std::move(choice));
-                    resp["usage"]["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
-                    resp["usage"]["completion_tokens"] = json::Value{json::Value::Number, false, 0.0};
-                    resp["usage"]["total_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
-                    resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, 0.0};
+                    json::Value resp = build_chat_completion_response(
+                        served_name_, notice, "", {}, "stop", prompt_len, 0, 0);
                     resp["warpgrid_loop"] = std::move(loop_meta);
                     send_json(fd, 200, json::dump(resp), extra_hdr);
                 }
@@ -1529,9 +1436,7 @@ class OpenAIServer {
                     + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, "nudge")
                     + "\r\n";
             }
-            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                              "Cache-Control: no-cache\r\nConnection: close\r\n" + extra_hdr + "\r\n";
-            if (!send_all(fd, hdr)) return;
+            if (!send_sse_headers(fd, extra_hdr)) return;
         }
 
         metrics_.on_enqueue();
@@ -1577,28 +1482,15 @@ class OpenAIServer {
             publish_stream_state();
         };
 
-        auto last_write = std::chrono::steady_clock::now();
-
-        auto emit_sse_delta = [&](const std::string& field, const std::string& text) -> bool {
-            if (!stream || text.empty()) return true;
-            std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{"
-                + json::escape_str(field) + ":" + json::escape_str(text) + "},\"finish_reason\":null}]}";
-            last_write = std::chrono::steady_clock::now();
-            return send_all(fd, "data: " + chunk_json + "\n\n");
-        };
+        SseDeltaEmitter sse{fd, served_name_, stream};
 
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
             if (!pending_reasoning_utf8.empty()) {
-                full_reasoning += pending_reasoning_utf8;
-                ok = emit_sse_delta("reasoning", pending_reasoning_utf8) && ok;
-                pending_reasoning_utf8.clear();
+                ok = sse.flush_utf8("reasoning", pending_reasoning_utf8, full_reasoning) && ok;
             }
             if (!pending_content_utf8.empty()) {
-                full_content += pending_content_utf8;
-                ok = emit_sse_delta("content", pending_content_utf8) && ok;
-                pending_content_utf8.clear();
+                ok = sse.flush_utf8("content", pending_content_utf8, full_content) && ok;
             }
             return ok;
         };
@@ -1617,15 +1509,7 @@ class OpenAIServer {
                 tc["type"] = json::Value{json::Value::String, false, 0, "function"};
                 tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
                 tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
-                if (stream) {
-                    json::Value delta_tc = tc;
-                    delta_tc["index"] = json::Value{json::Value::Number, false, (double)tool_calls.size()};
-                    std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                        + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
-                        + json::dump(delta_tc) + "]},\"finish_reason\":null}]}";
-                    last_write = std::chrono::steady_clock::now();
-                    send_all(fd, "data: " + chunk_json + "\n\n");
-                }
+                sse.send_tool_call(tc, tool_calls.size());
                 tool_calls.push_back(std::move(tc));
             } catch (...) {
                 fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call (%zu bytes)\n", tool_buf.size());
@@ -1634,13 +1518,7 @@ class OpenAIServer {
         };
 
         auto maybe_keepalive = [&]() -> bool {
-            auto now = std::chrono::steady_clock::now();
-            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_write).count();
-            if (elapsed_ms < kSseKeepaliveIntervalMs) return true;
-            if (is_socket_write_broken(fd)) return false;
-            last_write = now;
-            if (stream && !send_all(fd, kSseKeepaliveFrame)) return false;
-            return true;
+            return sse.maybe_keepalive();
         };
 
         bool client_ok = true;
@@ -1733,19 +1611,9 @@ class OpenAIServer {
                     }
                 }
                 if (mode == ParseMode::Thinking) {
-                    pending_reasoning_utf8 += piece;
-                    std::string ready = extract_complete_utf8_prefix(pending_reasoning_utf8);
-                    if (!ready.empty()) {
-                        full_reasoning += ready;
-                        client_ok = emit_sse_delta("reasoning", ready);
-                    }
+                    client_ok = sse.push_utf8("reasoning", pending_reasoning_utf8, piece, full_reasoning);
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
-                    pending_content_utf8 += piece;
-                    std::string ready = extract_complete_utf8_prefix(pending_content_utf8);
-                    if (!ready.empty()) {
-                        full_content += ready;
-                        client_ok = emit_sse_delta("content", ready);
-                    }
+                    client_ok = sse.push_utf8("content", pending_content_utf8, piece, full_content);
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
                 }
@@ -1778,42 +1646,24 @@ class OpenAIServer {
             }
         }
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
-            double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
-            double gen_ms = std::max(0.0, total_ms - ttft_ms);
-            double gen_tps = (completion_tokens > 1 && gen_ms > 0.0)
-                ? ((completion_tokens - 1) * 1000.0 / gen_ms)
-                : (total_ms > 0.0 ? (completion_tokens * 1000.0 / total_ms) : 0.0);
-            int s_steps = st->spec_steps.load(std::memory_order_relaxed);
-            int s_drafted = st->spec_drafted.load(std::memory_order_relaxed);
-            int s_accepted = st->spec_accepted.load(std::memory_order_relaxed);
-            bool used_df2 = st->used_dflash2.load(std::memory_order_relaxed);
-            double mean_a = s_steps > 0 ? (double)(s_accepted + s_steps) / (double)s_steps : 0.0;
-
-            RequestSpan sp;
-            sp.req_id = st->req_id;
-            sp.request_id = "req-" + std::to_string(st->req_id);
-            sp.model = served_name_;
-            sp.slot_id = st->slot_id;
-            sp.prompt_tokens = prompt_len;
-            sp.cached_tokens = st->cached_tokens;
-            sp.completion_tokens = completion_tokens;
-            sp.ttft_ms = ttft_ms;
-            sp.total_ms = total_ms;
-            sp.gen_tok_per_sec = gen_tps;
-            sp.spec_mean_a = mean_a;
-            sp.dflash2_active = used_df2;
-            sp.finish_reason = cancelled ? "cancelled" : fin_reason;
-            sp.cancelled = cancelled;
-            sp.error = st->error;
-            sp.start_unix_ns = st->start_unix_ns;
-            sp.end_unix_ns = now_unix_ns();
-
-            metrics_.on_request_complete(sp, s_steps, s_drafted, s_accepted);
-            otlp_.emit(sp);
-            const char* spec_lbl = s_steps > 0 ? (used_df2 ? "df2" : "dspark") : "off";
-            fprintf(stderr, "[warpgrid] req slot=%d prompt=%d cached=%d gen=%d ttft=%.1fms tps=%.2f spec=%s(mean_a=%.2f) temp=%.2f finish=%s\n",
-                    st->slot_id, prompt_len, st->cached_tokens, completion_tokens, ttft_ms, gen_tps,
-                    spec_lbl, mean_a, st->temperature, sp.finish_reason.c_str());
+            RequestTelemetryInput tin;
+            tin.req_id = st->req_id;
+            tin.slot_id = st->slot_id;
+            tin.prompt_tokens = prompt_len;
+            tin.cached_tokens = st->cached_tokens;
+            tin.completion_tokens = completion_tokens;
+            tin.ttft_ms = ttft_ms;
+            tin.temperature = st->temperature;
+            tin.t_start = st->t_start;
+            tin.start_unix_ns = st->start_unix_ns;
+            tin.spec_steps = st->spec_steps.load(std::memory_order_relaxed);
+            tin.spec_drafted = st->spec_drafted.load(std::memory_order_relaxed);
+            tin.spec_accepted = st->spec_accepted.load(std::memory_order_relaxed);
+            tin.used_dflash2 = st->used_dflash2.load(std::memory_order_relaxed);
+            tin.cancelled = cancelled;
+            tin.finish_reason = fin_reason;
+            tin.error = st->error;
+            record_request_telemetry(tin);
         };
 
         if (!client_ok) {
@@ -1837,7 +1687,7 @@ class OpenAIServer {
             if (full_content.empty() && tool_calls.empty()) {
                 const std::string note = "[warpgrid] stopped a repetition loop; please retry with a simpler step.";
                 full_content = note;
-                emit_sse_delta("content", note);
+                sse.send_delta("content", note);
             }
             finish_reason = "stop";
         } else {
@@ -1877,112 +1727,59 @@ class OpenAIServer {
                 + SessionLoopAnalyzer::format_header_value(session_loop_res.tier, session_loop_res.repeats, "nudge") + "\r\n";
         }
 
-        if (stream) {
-            std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-                + json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":"
-                + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
-                + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
-                + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(st->cached_tokens) + "}}"
-                + (has_loop_meta ? (",\"warpgrid_loop\":" + json::dump(loop_meta)) : "") + "}";
-            send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
-        } else {
-            json::Value msg;
-            msg["role"] = json::Value{json::Value::String, false, 0, "assistant"};
-            msg["content"] = json::Value{json::Value::String, false, 0, full_content};
-            if (!full_reasoning.empty()) {
-                msg["reasoning"] = json::Value{json::Value::String, false, 0, full_reasoning};
-                msg["reasoning_content"] = json::Value{json::Value::String, false, 0, full_reasoning};
-            }
-            if (!tool_calls.empty()) {
-                msg["tool_calls"].type = json::Value::Array;
-                msg["tool_calls"].arr = std::move(tool_calls);
-            }
-            json::Value choice;
-            choice["index"] = json::Value{json::Value::Number, false, 0};
-            choice["message"] = std::move(msg);
-            choice["finish_reason"] = json::Value{json::Value::String, false, 0, finish_reason};
+        const bool truncated_in_reasoning =
+            (!loop_stopped && finish_reason == "length" && full_content.empty() &&
+             tool_calls.empty() && !full_reasoning.empty());
+        json::Value trunc_warn;
+        if (truncated_in_reasoning) {
+            fprintf(stderr,
+                    "[warpgrid] warn: truncated_in_reasoning req#%llu prompt=%d completion=%d max_seq_len=%d "
+                    "(content empty; raise --max-seq-len or set --reserve-answer-tokens)\n",
+                    (unsigned long long)st->req_id, prompt_len, completion_tokens, model_.max_seq_len);
+            trunc_warn["code"] = json::Value{json::Value::String, false, 0, "truncated_in_reasoning"};
+            trunc_warn["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
+            trunc_warn["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
+            trunc_warn["max_seq_len"] = json::Value{json::Value::Number, false, (double)model_.max_seq_len};
+            trunc_warn["message"] = json::Value{
+                json::Value::String, false, 0,
+                "Token/context limit reached during reasoning before final content was emitted; "
+                "increase --max-seq-len or set --reserve-answer-tokens."};
+            loop_hdr += "X-WarpGrid-Truncated-In-Reasoning: true\r\n";
+        }
 
-            json::Value resp;
-            resp["id"] = json::Value{json::Value::String, false, 0, "chatcmpl-warpgrid"};
-            resp["object"] = json::Value{json::Value::String, false, 0, "chat.completion"};
-            resp["model"] = json::Value{json::Value::String, false, 0, served_name_};
-            resp["choices"].type = json::Value::Array;
-            resp["choices"].arr.push_back(std::move(choice));
-            resp["usage"]["prompt_tokens"] = json::Value{json::Value::Number, false, (double)prompt_len};
-            resp["usage"]["completion_tokens"] = json::Value{json::Value::Number, false, (double)completion_tokens};
-            resp["usage"]["total_tokens"] = json::Value{json::Value::Number, false, (double)(prompt_len + completion_tokens)};
-            resp["usage"]["prompt_tokens_details"]["cached_tokens"] = json::Value{json::Value::Number, false, (double)st->cached_tokens};
+        if (stream) {
+            std::string extra_fields;
+            if (has_loop_meta) extra_fields += ",\"warpgrid_loop\":" + json::dump(loop_meta);
+            if (truncated_in_reasoning) extra_fields += ",\"warpgrid_warning\":" + json::dump(trunc_warn);
+            send_sse_done(fd, served_name_, finish_reason, prompt_len, completion_tokens, st->cached_tokens, extra_fields);
+        } else {
+            json::Value resp = build_chat_completion_response(
+                served_name_, full_content, full_reasoning, std::move(tool_calls),
+                finish_reason, prompt_len, completion_tokens, st->cached_tokens);
             if (has_loop_meta) {
                 resp["warpgrid_loop"] = std::move(loop_meta);
+            }
+            if (truncated_in_reasoning) {
+                resp["warpgrid_warning"] = std::move(trunc_warn);
             }
             send_json(fd, 200, json::dump(resp), loop_hdr);
         }
     }
 
-    void handle_client(int fd) {
-        std::string buf;
-        char tmp[4096];
-        size_t header_end = std::string::npos;
-        size_t content_len = 0;
-        std::string method, path;
+    void on_before_start() override {
+        metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
+        worker_ = std::thread(&OpenAIServer::worker_loop, this);
+    }
 
-        while (true) {
-            ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-            if (n <= 0) break;
-            buf.append(tmp, (size_t)n);
-            if (header_end == std::string::npos) {
-                header_end = buf.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    std::string_view hdrs(buf.data(), header_end);
-                    std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
-                    bool valid_req_line = parse_request_line(req_line, method, path);
-                    if (!api_key_.empty()) {
-                        bool is_pub = valid_req_line &&
-                            (is_public_endpoint(method, path) ||
-                             is_dashboard_public_path(method, path, dashboard_enabled_));
-                        if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
-                            send_unauthorized(fd, dashboard_cors_headers());
-                            ::close(fd);
-                            return;
-                        }
-                    }
-                    content_len = parse_content_length(hdrs);
-                }
-            }
-            if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
-        }
-        if (header_end == std::string::npos) { ::close(fd); return; }
-
-        std::string body = buf.substr(header_end + 4, content_len);
-
-        const std::string cors = dashboard_cors_headers();
-        if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
-            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) {
-            send_text(fd, 204, "text/plain", "", cors);
-        } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
-            send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
-        } else if (method == "GET" && path == "/health") {
-            send_json(fd, 200, format_health_json(), cors);
-        } else if (method == "GET" && path == "/status") {
-            send_json(fd, 200, metrics_.format_status_json(), cors);
-        } else if (method == "GET" && path == "/metrics") {
-            send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
-        } else if (method == "GET" && path == "/v1/models") {
-            send_json(fd, 200, "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}", cors);
-        } else if (method == "POST" && path == "/v1/chat/completions") {
-            try {
-                auto req = json::parse(body);
-                handle_chat(fd, req);
-            } catch (const std::exception& e) {
-                metrics_.on_request_error();
-                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
-            }
-        } else {
-            send_json(fd, 404, "{\"error\":\"not found\"}");
-        }
-        ::close(fd);
+    void log_listening() const override {
+        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d, reserve_answer=%d)\n",
+                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
+                dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
+                default_temp_, default_top_p_, default_top_k_, default_min_p_,
+                default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
+                verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
+                loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
+                default_thinking_budget_, default_reserve_answer_tokens_);
     }
 
 public:
@@ -2000,12 +1797,29 @@ public:
                  LoopAction loop_action = LoopAction::Stop,
                  bool loop_nudge = false,
                  int loop_tool_threshold = 3,
-                 int default_top_k = kDefaultTopK)
-        : model_(m),
+                 int default_top_k = kDefaultTopK,
+                 int default_reserve_answer_tokens = 0)
+        : HttpServerBase(
+              std::move(name), port, std::move(otlp_endpoint), std::move(api_key),
+              dashboard_enabled, std::move(dashboard_cors_origin),
+              [&]() -> std::string {
+                  if constexpr (requires(const ModelT& x) { x.backend_name(); }) {
+                      return m.backend_name();
+                  } else {
+#ifdef WARPGRID_METAL
+                      return "metal";
+#elif defined(WARPGRID_ROCM)
+                      return "rocm";
+#elif defined(WARPGRID_NO_CUDA)
+                      return "cpu";
+#else
+                      return "cuda";
+#endif
+                  }
+              }(),
+              m.max_slots, m.max_seq_len, !m.dflash2_dir.empty()),
+          model_(m),
           tok_(t),
-          served_name_(std::move(name)),
-          port_(port),
-          api_key_(std::move(api_key)),
           default_temp_(default_temp),
           default_top_p_(default_top_p),
           default_top_k_(std::max(0, default_top_k)),
@@ -2015,35 +1829,15 @@ public:
           default_dry_allowed_length_(std::min(64, std::max(1, default_dry_allowed_length))),
           default_dry_penalty_last_n_(std::min(8192, std::max(0, default_dry_penalty_last_n))),
           default_thinking_budget_(std::max(0, default_thinking_budget)),
+          default_reserve_answer_tokens_(std::max(0, default_reserve_answer_tokens)),
           verbose_(verbose),
           loop_stop_(loop_stop),
           loop_action_(loop_action),
           loop_nudge_(loop_nudge),
           loop_tool_threshold_(std::max(2, loop_tool_threshold)),
-          dashboard_enabled_(dashboard_enabled),
-          dashboard_cors_origin_(std::move(dashboard_cors_origin)),
-          dry_breaker_table_(t.build_dry_breaker_table()),
-          metrics_(served_name_,
-                   [&]() -> std::string {
-                       if constexpr (requires(const ModelT& x) { x.backend_name(); }) {
-                           return m.backend_name();
-                       } else {
-#ifdef WARPGRID_METAL
-                           return "metal";
-#elif defined(WARPGRID_ROCM)
-                           return "rocm";
-#elif defined(WARPGRID_NO_CUDA)
-                           return "cpu";
-#else
-                           return "cuda";
-#endif
-                       }
-                   }(),
-                   m.max_slots, m.max_seq_len, !m.dflash2_dir.empty(),
-                   parse_http_url(otlp_endpoint).valid, warpgrid_version()),
-          otlp_(otlp_endpoint) {}
+          dry_breaker_table_(t.build_dry_breaker_table()) {}
 
-    ~OpenAIServer() {
+    ~OpenAIServer() override {
         stop_worker_ = true;
         sched_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
@@ -2051,41 +1845,6 @@ public:
 
     void set_prefill_scout(const PrefillScoutConfig& cfg) {
         prefill_scout_.configure(cfg);
-    }
-
-    void run() {
-        std::signal(SIGPIPE, SIG_IGN);
-        metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
-        worker_ = std::thread(&OpenAIServer::worker_loop, this);
-        int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
-        int opt = 1;
-        ::setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
-        addr.sin_port = htons((uint16_t)port_);
-        if (::bind(sfd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-            throw std::runtime_error("bind failed on port " + std::to_string(port_));
-        }
-        ::listen(sfd, 128);
-        fprintf(stderr, "[warpgrid] Listening on 0.0.0.0:%d (version: %s, model: %s, max_slots=%d, continuous batching ON, auth=%s, dashboard=%s, default_temp=%.2f, default_top_p=%.2f, default_top_k=%d, default_min_p=%.2f, dry=%.2f/%.2f/%d/%d, verbose=%s, loop_stop=%s(%s,nudge=%s,thresh=%d), thinking_budget=%d)\n",
-                port_, warpgrid_version(), served_name_.c_str(), model_.max_slots, api_key_.empty() ? "OFF" : "ON",
-                dashboard_enabled_ ? "ON (/dashboard)" : "OFF",
-                default_temp_, default_top_p_, default_top_k_, default_min_p_,
-                default_dry_multiplier_, default_dry_base_, default_dry_allowed_length_, default_dry_penalty_last_n_,
-                verbose_ ? "ON" : "OFF", loop_stop_ ? "ON" : "OFF",
-                loop_action_name(loop_action_), loop_nudge_ ? "ON" : "OFF", loop_tool_threshold_,
-                default_thinking_budget_);
-        fflush(stderr);
-        while (true) {
-            int cfd = ::accept(sfd, nullptr, nullptr);
-            if (cfd < 0) continue;
-#ifdef SO_NOSIGPIPE
-            int nosig = 1;
-            ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
-#endif
-            std::thread(&OpenAIServer::handle_client, this, cfd).detach();
-        }
     }
 };
 

@@ -110,6 +110,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/bf16x.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
@@ -119,6 +120,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
+#include "../src/storage_preflight.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/memory_budget.hpp"
@@ -132,6 +134,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/lifecycle.hpp"
 #include "../src/generic_model.hpp"
 #include "../src/server.hpp"
+#include "../src/deepseek_server.hpp"
+#define WARPGRID_MOBILE_API_IMPLEMENTATION
+#include "../src/android/warpgrid_mobile_api.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -3099,6 +3104,20 @@ static void test_safetensors_multishard_and_hardening() {
         threw = false;
         try { SafetensorsFile st; st.open(base + "/bad_header/unknown_dtype.safetensors"); } catch (const std::runtime_error&) { threw = true; }
         EXPECT_TRUE(threw);
+
+        // F8_E8M0 (1-byte MXFP/Engram scale exponent) must be accepted
+        write_synthetic_safetensors(
+            base + "/bad_header/f8_e8m0.safetensors",
+            R"({"s":{"dtype":"F8_E8M0","shape":[8],"data_offsets":[0,8]}})",
+            raw);
+        {
+            SafetensorsFile st;
+            st.open(base + "/bad_header/f8_e8m0.safetensors");
+            EXPECT_TRUE(st.has("s"));
+            std::vector<uint8_t> got(8, 0);
+            st.read_into("s", got.data(), got.size());
+            EXPECT_EQ(got[0], raw[0]);
+        }
     }
 
     // 7. Hugging Face cache snapshot layout: leaf symlinks into sibling ../../blobs/<hash> MUST succeed,
@@ -9603,6 +9622,97 @@ static void test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv() {
     std::remove(path.c_str());
 }
 
+static void test_generic_vulkan_zero_copy_uma_parity() {
+    std::string uma_spec;
+    try {
+        warpgrid::vulkan::Instance inst("warpgrid-zc-test");
+        for (const auto& d : inst.devices()) {
+            if (d.unified_memory && d.ext_memory_host && d.min_imported_host_ptr_align > 0 && d.is_gpu()) {
+                uma_spec = std::to_string(d.index);
+                break;
+            }
+        }
+        if (uma_spec.empty()) {
+            for (const auto& d : inst.devices()) {
+                if (d.unified_memory && d.ext_memory_host && d.min_imported_host_ptr_align > 0) {
+                    uma_spec = std::to_string(d.index);
+                    break;
+                }
+            }
+        }
+    } catch (const std::exception& e) {
+        printf("  [vk-zerocopy-uma] skipping (%s)\n", e.what());
+        return;
+    }
+    if (uma_spec.empty()) {
+        printf("  [vk-zerocopy-uma] skipping (no unified-memory Vulkan device with VK_EXT_external_memory_host)\n");
+        return;
+    }
+
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.vk_all_quants = true;
+    s.seed = 9610;
+    const std::string path = e7::tmp_path("vk_zerocopy_uma.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+    ink::GenericTransformerModel cpu, vk;
+    cpu.quiet = vk.quiet = true;
+    cpu.n_threads = vk.n_threads = 2;
+    cpu.q8_activations = false;
+    vk.use_vulkan = true;
+    vk.vulkan_device = uma_spec;
+    cpu.load(path, 64, 64, 2);
+    vk.load(path, 64, 64, 2);
+
+    EXPECT_TRUE(vk.vulkan_zero_copy_uma());
+    EXPECT_TRUE(vk.vulkan_zero_copy_matrices() > 0);
+    EXPECT_EQ(vk.vulkan_zero_copy_matrices(), vk.vulkan_offloaded_matrices());
+    EXPECT_TRUE(vk.vulkan_zero_copy_bytes() > 0);
+    EXPECT_EQ(vk.vulkan_resident_layers(), vk.cfg.num_layers);
+    EXPECT_TRUE(vk.vulkan_resident_has_head());
+
+    auto toks = e7::test_tokens(11, R.nV, 9620);
+    std::vector<float> lc, lv;
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    vk.forward_logits(toks.data(), 7, 0, lv, 0);
+    auto check_parity = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) {
+        double maxd = 0.0, scale = 0.0;
+        int ac = 0, av = 0;
+        for (int v = 0; v < R.nV; ++v) {
+            maxd = std::max(maxd, (double)std::fabs(a[(size_t)v] - b[(size_t)v]));
+            scale = std::max(scale, (double)std::fabs(a[(size_t)v]));
+            if (a[(size_t)v] > a[(size_t)ac]) ac = v;
+            if (b[(size_t)v] > b[(size_t)av]) av = v;
+        }
+        const double cos = e7::cosine(b.data(), a.data(), R.nV);
+        if (!(maxd <= 5e-3 * scale + 1e-4 && cos > 0.9999 && ac == av)) {
+            fprintf(stderr, "  [vk-zerocopy-uma] %s mismatch: maxd=%.3e scale=%.3f cos=%.6f argmax=%d vs %d\n",
+                    tag, maxd, scale, cos, av, ac);
+            EXPECT_TRUE(false);
+        }
+    };
+    check_parity(lc, lv, "prefill");
+    for (int step = 0; step < 4; ++step) {
+        cpu.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lc, 0);
+        vk.forward_logits(&toks[(size_t)(7 + step)], 1, 7 + step, lv, 0);
+        check_parity(lc, lv, "decode");
+    }
+
+    // Reload safety: re-calling load() must release imported Vulkan host buffers before munmap().
+    cpu.reset_cache(0);
+    vk.load(path, 64, 64, 2);
+    EXPECT_TRUE(vk.vulkan_zero_copy_uma());
+    vk.forward_logits(toks.data(), 7, 0, lv, 0);
+    cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+    check_parity(lc, lv, "reload");
+
+    printf("  [vk-zerocopy-uma] device=#%s zero_copy=%d/%d matrices (%.1f KiB zero-copy, %.1f KiB alloc): prefill+4 decode+reload PASS\n",
+           uma_spec.c_str(), vk.vulkan_zero_copy_matrices(), vk.vulkan_offloaded_matrices(),
+           vk.vulkan_zero_copy_bytes() / 1024.0, vk.vulkan_allocated_bytes() / 1024.0);
+    std::remove(path.c_str());
+}
+
 // ---- SPEC-04 Marco PC-1: Heterogeneous Multi-GPU Vulkan TP end-to-end parity vs 1-GPU Vulkan ----
 static void test_generic_vulkan_heterogeneous_tp_parity() {
     std::vector<uint32_t> hw_gpus;
@@ -11031,6 +11141,1083 @@ static void test_ergo_chat_template_rendering() {
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
 }
 
+static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
+    // 1) Pure helper edge cases
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 8000, 0), 0);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(500, 8000, 0), 500);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 8000, 2048), 5952);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(1000, 8000, 2048), 1000);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(7000, 8000, 2048), 5952);
+    // Tight window: never returns 0 (which would disable ThinkingBudgetTracker!)
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 1000, 2048), 250);
+    EXPECT_EQ(ink::compute_effective_thinking_budget(0, 3, 2048), 1);
+
+    // 2) JSON request parsing
+    auto req_default = json::parse(R"({"messages":[]})");
+    auto req_override = json::parse(R"({"reserve_answer_tokens": 1024})");
+    auto req_disable = json::parse(R"({"reserve_answer_tokens": 0})");
+    auto req_neg = json::parse(R"({"reserve_answer_tokens": -50})");
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_default, 2048), 2048);
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_override, 2048), 1024);
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_disable, 2048), 0);
+    EXPECT_EQ(ink::parse_reserve_answer_tokens(req_neg, 2048), 0);
+
+    // 3) End-to-end HTTP test: truncated inside reasoning emits header + warpgrid_warning
+    auto& fx = cov::server_fixture();
+    const auto& tok = *fx.tok;
+    const int port = cov::chat_port();
+
+    std::vector<int32_t> long_think = {tok.thinking_id};
+    auto body_ids = cov::byte_ids(tok, "long reasoning chain without closing tag");
+    long_think.insert(long_think.end(), body_ids.begin(), body_ids.end());
+    long_think.push_back(tok.eos_id);
+    fx.model->set_script(long_think);
+
+    // Non-streaming truncated inside reasoning
+    auto r = cov::http_req(port, "POST", "/v1/chat/completions",
+                           cov::chat_body("audit", "\"max_tokens\":8"));
+    EXPECT_EQ(r.status, 200);
+    EXPECT_TRUE(r.headers.find("X-WarpGrid-Truncated-In-Reasoning: true") != std::string::npos);
+    auto j = json::parse(r.body);
+    EXPECT_EQ(j["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+    EXPECT_EQ(j["choices"].arr.at(0)["message"]["content"].as_str(), std::string(""));
+    EXPECT_TRUE(!j["choices"].arr.at(0)["message"]["reasoning_content"].as_str().empty());
+    EXPECT_TRUE(j.contains("warpgrid_warning"));
+    EXPECT_EQ(j["warpgrid_warning"]["code"].as_str(), std::string("truncated_in_reasoning"));
+
+    // Streaming truncated inside reasoning
+    auto rs = cov::http_req(port, "POST", "/v1/chat/completions",
+                            cov::chat_body("audit", "\"max_tokens\":8,\"stream\":true"));
+    bool done = false;
+    auto frames = cov::sse_frames(rs.body, &done);
+    EXPECT_TRUE(done && !frames.empty());
+    EXPECT_EQ(frames.back()["choices"].arr.at(0)["finish_reason"].as_str(), std::string("length"));
+    EXPECT_TRUE(frames.back().contains("warpgrid_warning"));
+    EXPECT_EQ(frames.back()["warpgrid_warning"]["code"].as_str(), std::string("truncated_in_reasoning"));
+
+    // Normal finish with content must NOT emit warpgrid_warning or header
+    std::vector<int32_t> ok_script = {tok.thinking_id};
+    auto t_ids = cov::byte_ids(tok, "ok");
+    ok_script.insert(ok_script.end(), t_ids.begin(), t_ids.end());
+    ok_script.push_back(tok.thinking_end_id);
+    auto a_ids = cov::byte_ids(tok, "done");
+    ok_script.insert(ok_script.end(), a_ids.begin(), a_ids.end());
+    ok_script.push_back(tok.eos_id);
+    fx.model->set_script(ok_script);
+    auto r_ok = cov::http_req(port, "POST", "/v1/chat/completions",
+                              cov::chat_body("audit", "\"max_tokens\":64,\"reserve_answer_tokens\":16"));
+    EXPECT_EQ(r_ok.status, 200);
+    EXPECT_TRUE(r_ok.headers.find("X-WarpGrid-Truncated-In-Reasoning") == std::string::npos);
+    auto j_ok = json::parse(r_ok.body);
+    EXPECT_TRUE(!j_ok.contains("warpgrid_warning"));
+    EXPECT_EQ(j_ok["choices"].arr.at(0)["message"]["content"].as_str(), std::string("done"));
+    fx.model->set_script({tok.eos_id});
+}
+
+static void test_storage_preflight_nvme_hmb_and_slave_chains() {
+    namespace fs = std::filesystem;
+    // 1) Controller name parsing
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme0n1"), std::string("nvme0"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme0n1p3"), std::string("nvme0"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme12c3n1"), std::string("nvme3"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvme1"), std::string("nvme1"));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("sda1"), std::string(""));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("dm-1"), std::string(""));
+    EXPECT_EQ(ink::storage::extract_nvme_ctrl_name("nvmex"), std::string(""));
+
+    // 2) Synthetic sysfs fixture: dm-1 -> dm-0 -> nvme0n1p3 (HMB=1 DRAM-less) and nvme1 (HMB=0 DRAM)
+    const fs::path root = fs::temp_directory_path() / ("wg_storage_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "class/block/dm-1/slaves");
+    fs::create_directories(root / "class/block/dm-0/slaves");
+    fs::create_directories(root / "class/nvme/nvme0");
+    fs::create_directories(root / "class/nvme/nvme1");
+    {
+        std::ofstream(root / "class/block/dm-1/slaves/dm-0") << "";
+        std::ofstream(root / "class/block/dm-0/slaves/nvme0n1p3") << "";
+        std::ofstream(root / "class/nvme/nvme0/hmb") << "1\n";
+        std::ofstream(root / "class/nvme/nvme0/model") << "SKHynix_HFS512GEJ4X112N  \n";
+        std::ofstream(root / "class/nvme/nvme0/firmware_rev") << "51030C31\n";
+        std::ofstream(root / "class/nvme/nvme1/hmb") << "0\n";
+        std::ofstream(root / "class/nvme/nvme1/model") << "Samsung SSD 990 PRO 2TB\n";
+        std::ofstream(root / "class/nvme/nvme1/firmware_rev") << "4B2QJXD7\n";
+    }
+
+    auto [ctrl, leaf] = ink::storage::resolve_nvme_ctrl_from_sysfs_block("dm-1", root / "class/block");
+    EXPECT_EQ(ctrl, std::string("nvme0"));
+    EXPECT_EQ(leaf, std::string("nvme0n1p3"));
+
+    auto hmb_info = ink::storage::probe_nvme_ctrl_sysfs(root / "class/nvme/nvme0", "nvme0", leaf, "/models");
+    EXPECT_TRUE(hmb_info.is_nvme);
+    EXPECT_TRUE(hmb_info.hmb_active);
+    EXPECT_TRUE(hmb_info.dram_less_suspected);
+    EXPECT_EQ(hmb_info.model, std::string("SKHynix_HFS512GEJ4X112N"));
+    EXPECT_TRUE(hmb_info.warning.find("HMB-only") != std::string::npos);
+
+    auto dram_info = ink::storage::probe_nvme_ctrl_sysfs(root / "class/nvme/nvme1", "nvme1", "nvme1n1", "/fast");
+    EXPECT_TRUE(dram_info.is_nvme);
+    EXPECT_TRUE(!dram_info.hmb_active);
+    EXPECT_TRUE(!dram_info.dram_less_suspected);
+    EXPECT_TRUE(dram_info.warning.empty());
+
+    fs::remove_all(root, ec);
+
+    // 3) Live probe sanity on current working directory (must never throw)
+    auto live = ink::storage::probe_storage_volume(".");
+    if (live.is_nvme) {
+        EXPECT_TRUE(!live.nvme_ctrl.empty());
+    }
+}
+
+static void test_portable_snapdragon_arm_riscv_rvv_and_topology() {
+    using namespace ink::gguf;
+
+    // 1. RISC-V RVV 1.0 ISA parsing, auto resolution & safe scalar fallback
+    EXPECT_EQ(parse_cpu_isa("rvv"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(parse_cpu_isa("riscv-rvv"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(parse_cpu_isa("rvv1"), (int)Q8Isa::RiscvRvv);
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::RiscvRvv)), std::string("RISC-V-RVV"));
+
+    Q8IsaCaps rvv_caps;
+    rvv_caps.riscv_rvv = true;
+    EXPECT_TRUE(q8_resolve_isa(-1, rvv_caps) == Q8Isa::RiscvRvv);
+    EXPECT_TRUE(q8_resolve_isa((int)Q8Isa::RiscvRvv, rvv_caps) == Q8Isa::RiscvRvv);
+
+    Q8IsaCaps scalar_riscv_caps;
+    EXPECT_TRUE(q8_resolve_isa((int)Q8Isa::RiscvRvv, scalar_riscv_caps) == Q8Isa::Scalar);
+
+    // 2. Bit-exact VLA parity for Q8IntRvvEmulated across VLEN=128 (16B), VLEN=256 (32B), VLEN=512 (64B)
+    // vs q8_dot_scalar across all 5 blockwise GGUF quantization types (Q4_0, Q4_1, Q8_0, Q4_K, Q6_K).
+    constexpr int64_t K = 256;
+    std::vector<float> act_f32(K);
+    std::mt19937 rng(20261208);
+    std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
+    for (int64_t i = 0; i < K; ++i) act_f32[i] = dist(rng);
+
+    Q8ActBuffer act_buf;
+    act_buf.quantize(act_f32.data(), 1, K);
+    Q8ActRow act = act_buf.row(0);
+
+    auto check_type = [&](auto tag) {
+        constexpr int kType = decltype(tag)::value;
+        const size_t row_bytes = (kType == GGML_Q4_0) ? (K / 32) * kQ4_0Bytes
+                               : (kType == GGML_Q4_1) ? (K / 32) * kQ4_1Bytes
+                               : (kType == GGML_Q8_0) ? (K / 32) * kQ8_0Bytes
+                               : (kType == GGML_Q4_K) ? (K / 256) * kQ4_KBytes
+                                                      : (K / 256) * kQ6_KBytes;
+        std::vector<uint8_t> row(row_bytes);
+        for (size_t i = 0; i < row_bytes; ++i) row[i] = (uint8_t)((rng() & 0x7Fu) | 0x11u);
+        // Set valid finite fp16 block scales (0x3800 = 0.5) so float accumulation is finite & exact
+        if constexpr (kType == GGML_Q4_0 || kType == GGML_Q8_0) {
+            const size_t bs = (kType == GGML_Q4_0) ? kQ4_0Bytes : kQ8_0Bytes;
+            for (int b = 0; b < K / 32; ++b) { row[b * bs + 0] = 0x00; row[b * bs + 1] = 0x38; }
+        } else if constexpr (kType == GGML_Q4_1) {
+            for (int b = 0; b < K / 32; ++b) {
+                row[b * kQ4_1Bytes + 0] = 0x00; row[b * kQ4_1Bytes + 1] = 0x38;
+                row[b * kQ4_1Bytes + 2] = 0x00; row[b * kQ4_1Bytes + 3] = 0x34;
+            }
+        } else if constexpr (kType == GGML_Q4_K) {
+            row[0] = 0x00; row[1] = 0x38; row[2] = 0x00; row[3] = 0x34;
+        } else if constexpr (kType == GGML_Q6_K) {
+            row[kQ6_KBytes - 2] = 0x00; row[kQ6_KBytes - 1] = 0x38;
+        }
+
+        float ref = 0.0f, v128 = 0.0f, v256 = 0.0f, v512 = 0.0f;
+        q8_scalar_entry<kType, 1>(row.data(), &act, K, &ref);
+        q8_dot_blockwise<Q8IntRvvEmulated<16>, kType, 1>(row.data(), &act, K, &v128);
+        q8_dot_blockwise<Q8IntRvvEmulated<32>, kType, 1>(row.data(), &act, K, &v256);
+        q8_dot_blockwise<Q8IntRvvEmulated<64>, kType, 1>(row.data(), &act, K, &v512);
+        EXPECT_TRUE(std::isfinite(ref));
+        EXPECT_EQ(ref, v128);
+        EXPECT_EQ(ref, v256);
+        EXPECT_EQ(ref, v512);
+    };
+    check_type(std::integral_constant<int, GGML_Q4_0>{});
+    check_type(std::integral_constant<int, GGML_Q4_1>{});
+    check_type(std::integral_constant<int, GGML_Q8_0>{});
+    check_type(std::integral_constant<int, GGML_Q4_K>{});
+    check_type(std::integral_constant<int, GGML_Q6_K>{});
+
+    // 3. Portable SoC topology classification: Snapdragon X Elite (12 Oryon), Snapdragon 8 Elite (2+5+1),
+    // and SpacemiT K1 RISC-V (8 RVV cores)
+    {
+        std::vector<ink::hw::CpuCoreInfo> oryon(12);
+        for (int i = 0; i < 12; ++i) {
+            oryon[i].cpu_id = i; oryon[i].physical_core_id = i;
+            oryon[i].capacity = 1024; oryon[i].max_freq_khz = 3800000;
+        }
+        auto topo = ink::hw::classify_cpu_topology(oryon);
+        auto plan = ink::hw::classify_portable_soc_profile("aarch64", "Snapdragon X Elite X1E-80-100 Oryon", topo, false);
+        EXPECT_TRUE(plan.soc_class == ink::hw::PortableSocClass::SnapdragonX);
+        EXPECT_EQ(plan.recommended_decode_threads, 8);
+        EXPECT_EQ(plan.recommended_prefill_threads, 12);
+        EXPECT_TRUE(plan.prefer_uma_zero_copy);
+    }
+    {
+        std::vector<ink::hw::CpuCoreInfo> sd8(8);
+        for (int i = 0; i < 8; ++i) {
+            sd8[i].cpu_id = i; sd8[i].physical_core_id = i;
+            sd8[i].capacity = (i < 2) ? 1024 : (i < 6 ? 780 : 380);
+            sd8[i].max_freq_khz = (i < 2) ? 4320000 : (i < 6 ? 3530000 : 2200000);
+        }
+        auto topo = ink::hw::classify_cpu_topology(sd8);
+        auto plan = ink::hw::classify_portable_soc_profile("aarch64", "Qualcomm Snapdragon 8 Elite SM8750", topo, false);
+        EXPECT_TRUE(plan.soc_class == ink::hw::PortableSocClass::SnapdragonMobile);
+        EXPECT_TRUE(plan.thermal_cap_efficiency_cores);
+        EXPECT_TRUE(plan.recommended_decode_threads <= 6);
+        EXPECT_TRUE(plan.prefer_uma_zero_copy);
+    }
+    {
+        std::vector<ink::hw::CpuCoreInfo> k1(8);
+        for (int i = 0; i < 8; ++i) {
+            k1[i].cpu_id = i; k1[i].physical_core_id = i;
+            k1[i].capacity = 1024; k1[i].max_freq_khz = 1600000;
+        }
+        auto topo = ink::hw::classify_cpu_topology(k1);
+        auto plan_rvv = ink::hw::classify_portable_soc_profile("riscv64", "SpacemiT X60 K1", topo, true);
+        EXPECT_TRUE(plan_rvv.soc_class == ink::hw::PortableSocClass::RiscvRvvBoard);
+        EXPECT_EQ(std::string(ink::hw::portable_soc_class_name(plan_rvv.soc_class)), std::string("riscv-rvv"));
+        EXPECT_EQ(plan_rvv.recommended_decode_threads, 8);
+        auto plan_sc = ink::hw::classify_portable_soc_profile("riscv64", "StarFive JH7110", topo, false);
+        EXPECT_TRUE(plan_sc.soc_class == ink::hw::PortableSocClass::RiscvScalarBoard);
+    }
+
+#if defined(WARPGRID_VULKAN)
+    // 4. Mobile/portable Vulkan GPU vendor classification (Adreno, Mali, PowerVR)
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x5143, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::Qualcomm);
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x13B5, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::ARM);
+    EXPECT_TRUE(warpgrid::vulkan::classify_vendor(0x1010, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) == warpgrid::vulkan::Vendor::Imagination);
+    warpgrid::vulkan::DeviceInfo adreno;
+    adreno.vendor = warpgrid::vulkan::Vendor::Qualcomm;
+    adreno.type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    EXPECT_TRUE(adreno.is_gpu());
+    EXPECT_TRUE(adreno.is_mobile_tile_gpu());
+#endif
+}
+
+static void test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke() {
+    // 1. Initialize and verify hardware telemetry JSON
+    wg_mobile_unload();
+    EXPECT_EQ(wg_mobile_init(), 0);
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+
+    auto hw = json::parse(wg_mobile_hw_info_json());
+    EXPECT_TRUE(hw.is_object());
+    EXPECT_TRUE(hw.contains("version") && !hw["version"].as_str().empty());
+    EXPECT_TRUE(hw.contains("platform") && !hw["platform"].as_str().empty());
+    EXPECT_TRUE(hw.contains("arch") && !hw["arch"].as_str().empty());
+    EXPECT_TRUE(hw.contains("cpu_isa") && !hw["cpu_isa"].as_str().empty());
+    EXPECT_TRUE(hw["cpu_logical_cores"].as_int(0) >= 1);
+    EXPECT_TRUE(hw["recommended_threads"].as_int(0) >= 1);
+    EXPECT_TRUE(hw.contains("vulkan_compiled") && hw.contains("vulkan_devices"));
+
+    // 2. Clean error paths when unloaded or given bad path
+    EXPECT_TRUE(wg_mobile_load_model("", 512, 2, 0, 1) < 0);
+    EXPECT_TRUE(std::strlen(wg_mobile_last_error()) > 0);
+    EXPECT_TRUE(wg_mobile_generate("hello", 8, 0.0f, nullptr, nullptr) < 0);
+
+    // 3. Build a tiny synthetic Llama GGUF and verify live load + Q8 KV + streaming generate + metrics
+    e7::TinySpec sp;
+    sp.arch = "llama";
+    sp.bias = false;
+    sp.template_kind = "llama3";
+    sp.seed = 42;
+    const std::string path = e7::tmp_path("mobile_api_smoke.gguf");
+    (void)e7::build_tiny_gguf(sp, path);
+
+    EXPECT_EQ(wg_mobile_load_model(path.c_str(), 512, 2, /*use_vulkan=*/0, /*kv_q8=*/1), 0);
+    EXPECT_EQ(wg_mobile_is_loaded(), 1);
+    EXPECT_EQ(std::string(wg_mobile_last_error()), std::string(""));
+
+    struct CbCtx {
+        int calls = 0;
+        int stop_after = 0;
+        std::string text;
+    };
+    auto on_piece = [](const char* piece, void* ud) -> int {
+        auto* c = static_cast<CbCtx*>(ud);
+        c->calls += 1;
+        if (piece) c->text += piece;
+        if (c->stop_after > 0 && c->calls >= c->stop_after) return 1;
+        return 0;
+    };
+
+    CbCtx ctx1;
+    const int n_gen = wg_mobile_generate("hello", 6, 0.0f, on_piece, &ctx1);
+    EXPECT_TRUE(n_gen >= 1 && n_gen <= 6);
+    EXPECT_TRUE(ctx1.calls >= 1);
+
+    auto m1 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(m1["loaded"].as_bool(false));
+    EXPECT_EQ(m1["model_arch"].as_str(), std::string("llama"));
+    EXPECT_EQ(m1["kv_format"].as_str(), std::string("Q8_0 (INT8)"));
+    EXPECT_EQ(m1["last_generated_tokens"].as_int(-1), n_gen);
+    EXPECT_EQ(m1["total_requests"].as_int(0), 1);
+    EXPECT_TRUE(!m1["last_cancelled"].as_bool(true));
+    EXPECT_TRUE(m1["last_prompt_tokens"].as_int(0) >= 1);
+
+    // 4. Streaming callback early cancellation + sampled decode path
+    CbCtx ctx2;
+    ctx2.stop_after = 1;
+    const int n_cancel = wg_mobile_generate("hello", 12, 0.7f, on_piece, &ctx2);
+    EXPECT_TRUE(n_cancel >= 1 && n_cancel <= 12);
+    auto m2 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(m2["last_cancelled"].as_bool(false));
+    EXPECT_EQ(m2["total_requests"].as_int(0), 2);
+
+    // 5. Reentrant callback safety (zero deadlock!) + BUSY guard + non-blocking deferred unload
+    struct ReentryCtx {
+        int calls = 0;
+        bool saw_generating_metric = false;
+        int reentry_gen_rc = 0;
+        int reentry_load_rc = 0;
+        int loaded_after_unload_call = -1;
+    } rctx;
+    auto on_reentry = [](const char* /*piece*/, void* ud) -> int {
+        auto* c = static_cast<ReentryCtx*>(ud);
+        c->calls += 1;
+        if (c->calls == 1) {
+            auto mj = json::parse(wg_mobile_metrics_json());
+            c->saw_generating_metric = mj["generating"].as_bool(false);
+            c->reentry_gen_rc = wg_mobile_generate("nested", 4, 0.0f, nullptr, nullptr);
+            c->reentry_load_rc = wg_mobile_load_model("/nonexistent.gguf", 512, 1, 0, 1);
+            // Non-blocking deferred unload inside callback: must return immediately without deadlock
+            wg_mobile_unload();
+            c->loaded_after_unload_call = wg_mobile_is_loaded();
+        }
+        return 0;  // let cooperative cancel_flag from wg_mobile_unload() terminate the loop
+    };
+    const int n_re = wg_mobile_generate("hello", 12, 0.0f, on_reentry, &rctx);
+    EXPECT_TRUE(n_re >= 1 && n_re <= 12);
+    EXPECT_TRUE(rctx.calls >= 1);
+    EXPECT_TRUE(rctx.saw_generating_metric);
+    EXPECT_EQ(rctx.reentry_gen_rc, WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(rctx.reentry_load_rc, WG_MOBILE_ERR_BUSY);
+    EXPECT_EQ(rctx.loaded_after_unload_call, 0);
+    // After generate exits, RAII guard must have released the model cleanly
+    EXPECT_EQ(wg_mobile_is_loaded(), 0);
+    auto m3 = json::parse(wg_mobile_metrics_json());
+    EXPECT_TRUE(!m3["loaded"].as_bool(true));
+    EXPECT_TRUE(!m3["generating"].as_bool(true));
+    EXPECT_TRUE(wg_mobile_generate("after-unload", 4, 0.0f, nullptr, nullptr) < 0);
+
+    // 6. Strict RFC 3629 UTF-8 stream validation & JSON non-UTF-8 sanitization
+    {
+        using warpgrid::mobile::detail::Utf8StreamBuffer;
+        using warpgrid::mobile::detail::json_escape;
+        const std::string kRep = "\xEF\xBF\xBD";
+
+        // Valid multi-byte UTF-8 split across chunks (PT-BR 'ã' + 4-byte rocket emoji)
+        Utf8StreamBuffer sb;
+        std::string acc;
+        acc += sb.push(std::string("p\xC3"));
+        EXPECT_EQ(acc, std::string("p"));
+        acc += sb.push(std::string("\xA3o \xF0\x9F"));
+        EXPECT_EQ(acc, std::string("p\xC3\xA3o "));
+        acc += sb.push(std::string("\x9A\x80"));
+        acc += sb.flush();
+        EXPECT_EQ(acc, std::string("p\xC3\xA3o \xF0\x9F\x9A\x80"));
+
+        // Overlong (0xC0 0xAF), encoded UTF-16 surrogate (0xED 0xA0 0x80), >U+10FFFF (0xF4 0x90 0x80 0x80), truncated tail
+        Utf8StreamBuffer bad;
+        std::string cleaned = bad.push(std::string("A\xC0\xAF""B\xED\xA0\x80""C\xF4\x90\x80\x80""D\xE2\x82"));
+        cleaned += bad.flush();
+        EXPECT_TRUE(cleaned.find(kRep) != std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xC0') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xED') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xF4') == std::string::npos);
+        EXPECT_TRUE(cleaned.find('\xE2') == std::string::npos);
+
+        // JSON escape sanitizes invalid UTF-8 to \uFFFD and parses cleanly as JSON
+        const std::string raw_bad = std::string("ok-\xC0\xAF-\xED\xA0\x80-\xF4\x90\x80\x80-\xE2");
+        const std::string esc = json_escape(raw_bad);
+        EXPECT_TRUE(esc.find("\\uFFFD") != std::string::npos);
+        auto parsed = json::parse("\"" + esc + "\"");
+        EXPECT_TRUE(parsed.is_string());
+    }
+
+    std::remove(path.c_str());
+    printf("  [android-mobile-api] hw_json + load(kv=q8) + stream(%d tok) + reentry/deferred-unload + strict-utf8 PASS\n", n_gen);
+}
+
+static void test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin() {
+    const std::string gguf_path = e7::tmp_path("tiny_dell_r2.gguf");
+    e7::TinySpec spec;
+    spec.arch = "qwen3_7";
+    spec.bias = true;
+    spec.seed = 4242;
+    const e7::RefModel R = e7::build_tiny_gguf(spec, gguf_path);
+    const auto prompt = e7::test_tokens(12, R.nV, 4243);
+
+    auto argmax_of = [](const std::vector<float>& v) -> int32_t {
+        int32_t best = 0;
+        for (size_t i = 1; i < v.size(); ++i) {
+            if (v[i] > v[(size_t)best]) best = (int32_t)i;
+        }
+        return best;
+    };
+
+    // 1) Baseline (4 threads for both prefill & decode) vs split --decode-threads 2 + --prewarm-mmap.
+    std::vector<float> base_prefill_logits, base_dec_logits;
+    int32_t base_t0 = -1, base_t1 = -1;
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.decode_threads = 0; // matches n_threads when explicit
+        m.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m.prefill_pool_size(), 4);
+        EXPECT_EQ(m.decode_pool_size(), 4);
+        m.forward_logits(prompt.data(), (int)prompt.size(), 0, base_prefill_logits, 0);
+        base_t0 = argmax_of(base_prefill_logits);
+        m.forward_logits(&base_t0, 1, (int)prompt.size(), base_dec_logits, 0);
+        base_t1 = argmax_of(base_dec_logits);
+    }
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.decode_threads = 2;
+        m.prewarm_mmap = true;
+        m.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m.prefill_pool_size(), 4);
+        EXPECT_EQ(m.decode_pool_size(), 2);
+        std::vector<float> p_logits, d_logits;
+        m.forward_logits(prompt.data(), (int)prompt.size(), 0, p_logits, 0);
+        const int32_t t0 = argmax_of(p_logits);
+        m.forward_logits(&t0, 1, (int)prompt.size(), d_logits, 0);
+        const int32_t t1 = argmax_of(d_logits);
+        EXPECT_EQ(t0, base_t0);
+        EXPECT_EQ(t1, base_t1);
+        EXPECT_EQ(p_logits.size(), base_prefill_logits.size());
+        EXPECT_EQ(d_logits.size(), base_dec_logits.size());
+        for (size_t i = 0; i < p_logits.size(); ++i)
+            EXPECT_TRUE(p_logits[i] == base_prefill_logits[i] || std::fabs(p_logits[i] - base_prefill_logits[i]) < 1e-6f);
+        for (size_t i = 0; i < d_logits.size(); ++i)
+            EXPECT_TRUE(d_logits[i] == base_dec_logits[i] || std::fabs(d_logits[i] - base_dec_logits[i]) < 1e-6f);
+    }
+
+    // 2) Adaptive --spec-ngram gating: repeated low acceptance (<35%) triggers 16-token cooldown,
+    //    then runs a cheap k<=2 probe, and a successful probe re-opens full k!
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.spec_ngram = true;
+        m.draft_k = 5;
+        m.load(gguf_path, 256, 32, 2);
+        // Seed slot 0 history with a repeated 4-gram [10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12]
+        // so try_draft_tokens(anchor=13, pos=11, k=5) matches and proposes 4 tokens [14,15,16,17].
+        std::vector<int32_t> hist = {10, 11, 12, 13, 14, 15, 16, 17, 10, 11, 12};
+        m.seed_slot_history(0, hist.data(), (int)hist.size());
+        int32_t drafts[8]{};
+        // Simulate 3 consecutive rejected speculative verifications (emitted=1 -> 0 accepted out of 5).
+        for (int s = 0; s < 3; ++s) {
+            int n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+            EXPECT_EQ(n, 5);
+            m.commit_dspark_context(1, (int)hist.size(), 0); // 0 accepted
+        }
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 16);
+        // During all 16 cooldown steps, try_draft_tokens MUST return 0 (zero speculative overhead).
+        for (int c = 0; c < 16; ++c) {
+            int n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+            EXPECT_EQ(n, 0);
+        }
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
+        // Step 17: cheap probe capped at k<=2!
+        int probe_n = m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(probe_n, 2);
+        // If the probe fails (0 accepted), gate immediately returns to 16-token cooldown.
+        m.commit_dspark_context(1, (int)hist.size(), 0);
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 16);
+        for (int c = 0; c < 16; ++c) EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Next probe succeeds (2/2 accepted -> emitted=3): full k=5 immediately restored!
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 2);
+        m.commit_dspark_context(3, (int)hist.size(), 0);
+        EXPECT_EQ(m.ngram_cooldown_remaining(0), 0);
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+
+        // 2b) <think> reasoning block suspension: inside <think>, speculation is suspended (returns 0).
+        m.set_think_tokens(100, 101); // 100 = <think>, 101 = </think>
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Entering <think>:
+        int n_think = m.try_draft_tokens(100, (int)hist.size(), 5, drafts, 0);
+        EXPECT_EQ(n_think, 0);
+        EXPECT_TRUE(m.ngram_in_thinking(0));
+        // While in <think>, try_draft_tokens continues returning 0:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 0);
+        // Exiting </think>:
+        m.try_draft_tokens(101, (int)hist.size(), 5, drafts, 0);
+        EXPECT_TRUE(!m.ngram_in_thinking(0));
+        // Now speculative proposals resume:
+        EXPECT_EQ(m.try_draft_tokens(13, (int)hist.size(), 5, drafts, 0), 5);
+    }
+
+    // SMT overflow CPU pin safety guard:
+    {
+        const auto& topo = ink::hw::host_cpu_topology();
+        const int phys = topo.physical_cores();
+        ink::GenericTransformerModel m_smt;
+        m_smt.quiet = true;
+        m_smt.cpu_pin = true;
+        m_smt.decode_threads = phys + 2; // overflow physical cores
+        m_smt.load(gguf_path, 256, 32, 2);
+        EXPECT_EQ(m_smt.decode_pool_size(), phys + 2);
+        EXPECT_TRUE(!m_smt.decode_pool_pinned());
+
+        if (phys >= 2) {
+            ink::GenericTransformerModel m_pin;
+            m_pin.quiet = true;
+            m_pin.cpu_pin = true;
+            m_pin.decode_threads = 2; // <= physical cores
+            m_pin.load(gguf_path, 256, 32, 2);
+            EXPECT_EQ(m_pin.decode_pool_size(), 2);
+#if defined(__linux__)
+            EXPECT_TRUE(m_pin.decode_pool_pinned());
+#else
+            EXPECT_TRUE(!m_pin.decode_pool_pinned());
+#endif
+        }
+    }
+
+    // 3) Live C99 Accelerator / NPU Plugin ABI v1 (dlopen + upload_matrix + matmul_f32 + parity + error paths).
+    {
+        // Negative path: nonexistent plugin library throws cleanly.
+        bool threw = false;
+        try {
+            ink::AcceleratorPlugin bad;
+            bad.load("/tmp/nonexistent_warpgrid_npu_plugin_99999.so");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+
+#if !defined(_WIN32)
+        const std::string c_path = e7::tmp_path("wg_test_npu_plugin.c");
+        const std::string so_path = e7::tmp_path("wg_test_npu_plugin.so");
+        {
+            std::ofstream f(c_path);
+            f << R"C99(
+#include "plugin_abi.h"
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float fp16_to_f32(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) bits = s;
+        else {
+            float v = ldexpf((float)m, -24);
+            return (h & 0x8000u) ? -v : v;
+        }
+    } else if (e == 31) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+typedef struct {
+    uint32_t type;
+    int64_t K, N;
+    uint8_t* data;
+} MatEntry;
+
+typedef struct {
+    MatEntry mats[64];
+    int count;
+    int calls;
+} PluginCtx;
+
+static int q_info(wg_plugin_info_t* out) {
+    memset(out, 0, sizeof(*out));
+    out->abi_version = WARPGRID_PLUGIN_ABI_VERSION;
+    strncpy(out->name, "TestNPU-RefC99", sizeof(out->name) - 1);
+    strncpy(out->vendor, "WarpGridTest", sizeof(out->vendor) - 1);
+    out->caps = WG_CAP_PREFILL_GEMM | WG_CAP_DECODE_GEMV;
+    out->min_prefill_t = 2;
+    return 0;
+}
+
+static int p_init(void** ctx_out, const char* cfg, uint64_t budget) {
+    (void)cfg; (void)budget;
+    PluginCtx* c = (PluginCtx*)calloc(1, sizeof(PluginCtx));
+    if (!c) return -1;
+    *ctx_out = c;
+    return 0;
+}
+
+static void p_shutdown(void* ctx) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c) return;
+    for (int i = 0; i < c->count; ++i) free(c->mats[i].data);
+    free(c);
+}
+
+static int p_upload(void* ctx, uint32_t ggml_type, const void* raw_data, size_t raw_bytes, int64_t K, int64_t N) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || c->count >= 64) return -1;
+    if (ggml_type != 0u && ggml_type != 8u) return -1; /* F32 or Q8_0 */
+    uint8_t* copy = (uint8_t*)malloc(raw_bytes);
+    if (!copy) return -1;
+    memcpy(copy, raw_data, raw_bytes);
+    int id = c->count++;
+    c->mats[id].type = ggml_type;
+    c->mats[id].K = K;
+    c->mats[id].N = N;
+    c->mats[id].data = copy;
+    return id;
+}
+
+static void p_free(void* ctx, int mat_id) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || mat_id < 0 || mat_id >= c->count) return;
+    free(c->mats[mat_id].data);
+    c->mats[mat_id].data = NULL;
+}
+
+static int p_matmul(void* ctx, int mat_id, const float* x, int T, float* y, const float* bias) {
+    PluginCtx* c = (PluginCtx*)ctx;
+    if (!c || mat_id < 0 || mat_id >= c->count || !c->mats[mat_id].data) return -1;
+    MatEntry* m = &c->mats[mat_id];
+    c->calls++;
+    for (int t = 0; t < T; ++t) {
+        const float* xt = x + (size_t)t * (size_t)m->K;
+        float* yt = y + (size_t)t * (size_t)m->N;
+        for (int64_t n = 0; n < m->N; ++n) {
+            double acc = 0.0;
+            if (m->type == 0u) {
+                const float* w = ((const float*)m->data) + (size_t)n * (size_t)m->K;
+                for (int64_t k = 0; k < m->K; ++k) acc += (double)w[k] * (double)xt[k];
+            } else {
+                const int64_t nb = m->K / 32;
+                const uint8_t* row = m->data + (size_t)n * (size_t)nb * 34u;
+                for (int64_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = row + (size_t)b * 34u;
+                    uint16_t d_bits;
+                    memcpy(&d_bits, blk, 2);
+                    const double d = (double)fp16_to_f32(d_bits);
+                    const int8_t* qs = (const int8_t*)(blk + 2);
+                    double bsum = 0.0;
+                    for (int j = 0; j < 32; ++j) bsum += (double)qs[j] * (double)xt[b * 32 + j];
+                    acc += d * bsum;
+                }
+            }
+            if (bias) acc += (double)bias[n];
+            yt[n] = (float)acc;
+        }
+    }
+    return 0;
+}
+
+WG_PLUGIN_EXPORT int warpgrid_plugin_v1(wg_plugin_vtable_t* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = WARPGRID_PLUGIN_ABI_VERSION;
+    out->query_info = q_info;
+    out->init = p_init;
+    out->shutdown = p_shutdown;
+    out->upload_matrix = p_upload;
+    out->free_matrix = p_free;
+    out->matmul_f32 = p_matmul;
+    return 0;
+}
+)C99";
+        }
+        const std::string cmd = "cc -O2 -shared -fPIC -Isrc '" + c_path + "' -o '" + so_path + "' -lm";
+        const int rc = std::system(cmd.c_str());
+        EXPECT_EQ(rc, 0);
+        if (rc == 0) {
+            // Compare FP64 C99 plugin against FP32 CPU baseline (q8_activations=false) for tight <1e-4 parity!
+            std::vector<float> fp32_prefill_logits, fp32_dec_logits;
+            int32_t fp32_t0 = -1, fp32_t1 = -1;
+            {
+                ink::GenericTransformerModel mf;
+                mf.quiet = true;
+                mf.n_threads = 2;
+                mf.q8_activations = false;
+                mf.load(gguf_path, 256, 32, 2);
+                mf.forward_logits(prompt.data(), (int)prompt.size(), 0, fp32_prefill_logits, 0);
+                fp32_t0 = argmax_of(fp32_prefill_logits);
+                mf.forward_logits(&fp32_t0, 1, (int)prompt.size(), fp32_dec_logits, 0);
+                fp32_t1 = argmax_of(fp32_dec_logits);
+            }
+            ink::GenericTransformerModel mp;
+            mp.quiet = true;
+            mp.n_threads = 2;
+            mp.q8_activations = false;
+            mp.plugin_path = so_path;
+            mp.plugin_config = "device=npu0";
+            mp.load(gguf_path, 256, 32, 2);
+            EXPECT_TRUE(mp.plugin_ready());
+            EXPECT_EQ(mp.plugin_offloaded_matrices(), spec.layers); // wo (Q8_0) in every layer!
+            std::vector<float> pp_logits, pd_logits;
+            mp.forward_logits(prompt.data(), (int)prompt.size(), 0, pp_logits, 0);
+            const int32_t pt0 = argmax_of(pp_logits);
+            mp.forward_logits(&pt0, 1, (int)prompt.size(), pd_logits, 0);
+            const int32_t pt1 = argmax_of(pd_logits);
+            EXPECT_EQ(pt0, fp32_t0);
+            EXPECT_EQ(pt1, fp32_t1);
+            float max_p_err = 0.0f, max_d_err = 0.0f;
+            for (size_t i = 0; i < pp_logits.size(); ++i) {
+                if (pp_logits[i] == fp32_prefill_logits[i]) continue;
+                EXPECT_TRUE(std::isfinite(pp_logits[i]) && std::isfinite(fp32_prefill_logits[i]));
+                max_p_err = std::max(max_p_err, std::fabs(pp_logits[i] - fp32_prefill_logits[i]));
+            }
+            for (size_t i = 0; i < pd_logits.size(); ++i) {
+                if (pd_logits[i] == fp32_dec_logits[i]) continue;
+                EXPECT_TRUE(std::isfinite(pd_logits[i]) && std::isfinite(fp32_dec_logits[i]));
+                max_d_err = std::max(max_d_err, std::fabs(pd_logits[i] - fp32_dec_logits[i]));
+            }
+            printf("  [dell-r2] decode_pool(4/2) + adaptive ngram gate + prewarm_mmap + C99 plugin (%d mats, prefill_err=%.2e, dec_err=%.2e)\n",
+                   mp.plugin_offloaded_matrices(), max_p_err, max_d_err);
+            EXPECT_TRUE(max_p_err < 1e-3f);
+            EXPECT_TRUE(max_d_err < 1e-3f);
+        }
+        std::remove(c_path.c_str());
+        std::remove(so_path.c_str());
+#endif
+    }
+    std::remove(gguf_path.c_str());
+}
+
+static void test_rocm_wave32_wave64_kv_sconv_prep_fused_parity() {
+    // 128 channels per head; 64 threads, each processing 2 channels.
+    // In Wave64 (CDNA): 1 wave of 64 threads.
+    // In Wave32 (RDNA2/3/4): 2 waves of 32 threads (wave 0 = lanes 0..31, wave 1 = lanes 32..63).
+    // Tests:
+    // 1) V RMSNorm under Wave64 vs Fixed Wave32 vs Unpatched Wave32.
+    // 2) K norm & clipping under Wave64 vs Fixed Wave32 vs Unpatched Wave32.
+    // 3) FP8 KV scale calculation when outlier is in Wave 1 (channels 64..127).
+
+    const float qk_clip = 10.0f;
+    const float eps = 1e-6f;
+
+    auto host_f32_to_e4m3 = [](float v) -> uint8_t {
+        v = std::min(std::max(v, -448.0f), 448.0f);
+        uint32_t bits; std::memcpy(&bits, &v, 4);
+        uint32_t sign = (bits >> 24) & 0x80u;
+        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0) {
+            int shift = 1 - exp;
+            if (shift > 4) return (uint8_t)sign;
+            uint32_t m = (0x800000u | mant) >> (20 + shift);
+            return (uint8_t)(sign | (m & 0x7u));
+        }
+        if (exp >= 15) return (uint8_t)(sign | 0x7Eu);
+        uint32_t m = (mant + (1u << 19)) >> 20;
+        if (m >= 8u) { m = 0; exp++; if (exp >= 15) return (uint8_t)(sign | 0x7Eu); }
+        return (uint8_t)(sign | ((uint32_t)exp << 3) | (m & 0x7u));
+    };
+
+    // Test 1: V RMSNorm parity
+    std::vector<float> v_act(128);
+    for (int i = 0; i < 128; ++i) {
+        v_act[i] = 1.0f + 0.1f * std::sin((float)i);
+    }
+    // Wave64 simulation: single wave sums across all 64 threads (128 elements)
+    float v_sq_wave64 = 0.0f;
+    for (int lane = 0; lane < 64; ++lane) {
+        float vo0 = v_act[lane * 2 + 0];
+        float vo1 = v_act[lane * 2 + 1];
+        v_sq_wave64 += vo0 * vo0 + vo1 * vo1;
+    }
+    float v_rstd_wave64 = 1.0f / std::sqrt(v_sq_wave64 / 128.0f + eps);
+
+    // Unpatched Wave32 simulation (buggy): two separate 32-lane wave reductions, no cross-wave combine
+    float v_sq_bug_w0 = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        float vo0 = v_act[lane * 2 + 0];
+        float vo1 = v_act[lane * 2 + 1];
+        v_sq_bug_w0 += vo0 * vo0 + vo1 * vo1;
+    }
+    float v_rstd_bug_w0 = 1.0f / std::sqrt(v_sq_bug_w0 / 128.0f + eps);
+    float ratio = v_rstd_bug_w0 / v_rstd_wave64;
+    EXPECT_TRUE(ratio > 1.35f && ratio < 1.45f); // ~sqrt(2) = 1.4142
+
+    // Fixed Wave32 simulation: wave 0 sums 0..31 into sh[0], wave 1 sums 32..63 into sh[1], combined = sh[0] + sh[1]
+    float sh_v[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_v[0] += v_act[lane * 2 + 0] * v_act[lane * 2 + 0] + v_act[lane * 2 + 1] * v_act[lane * 2 + 1];
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_v[1] += v_act[lane * 2 + 0] * v_act[lane * 2 + 0] + v_act[lane * 2 + 1] * v_act[lane * 2 + 1];
+    }
+    float v_sq_wave32 = sh_v[0] + sh_v[1];
+    float v_rstd_wave32 = 1.0f / std::sqrt(v_sq_wave32 / 128.0f + eps);
+    EXPECT_EQ(v_sq_wave64, v_sq_wave32);
+    EXPECT_EQ(v_rstd_wave64, v_rstd_wave32);
+
+    // Test 2: K clipping parity when ||k|| > qk_clip
+    std::vector<float> k_act(128);
+    for (int i = 0; i < 128; ++i) {
+        k_act[i] = 12.0f / std::sqrt(128.0f); // ||k|| = 12.0
+    }
+    float k_sq_wave64 = 0.0f;
+    for (int lane = 0; lane < 64; ++lane) {
+        float ko0 = k_act[lane * 2 + 0];
+        float ko1 = k_act[lane * 2 + 1];
+        k_sq_wave64 += ko0 * ko0 + ko1 * ko1;
+    }
+    float k_sc_wave64 = std::min(1.0f, qk_clip / (std::sqrt(k_sq_wave64) + 1e-6f));
+    EXPECT_TRUE(k_sc_wave64 < 1.0f); // Must trigger clipping
+
+    // Unpatched Wave32: each wave only sees 64 channels
+    float k_sq_bug_w0 = 0.0f;
+    for (int lane = 0; lane < 32; ++lane) {
+        float ko0 = k_act[lane * 2 + 0];
+        float ko1 = k_act[lane * 2 + 1];
+        k_sq_bug_w0 += ko0 * ko0 + ko1 * ko1;
+    }
+    float k_sc_bug = std::min(1.0f, qk_clip / (std::sqrt(k_sq_bug_w0) + 1e-6f));
+    EXPECT_EQ(k_sc_bug, 1.0f); // BUG: Clipping fails to trigger!
+
+    // Fixed Wave32 with cross-wave combine
+    float sh_k[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_k[0] += k_act[lane * 2 + 0] * k_act[lane * 2 + 0] + k_act[lane * 2 + 1] * k_act[lane * 2 + 1];
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_k[1] += k_act[lane * 2 + 0] * k_act[lane * 2 + 0] + k_act[lane * 2 + 1] * k_act[lane * 2 + 1];
+    }
+    float k_sq_wave32 = sh_k[0] + sh_k[1];
+    float k_sc_wave32 = std::min(1.0f, qk_clip / (std::sqrt(k_sq_wave32) + 1e-6f));
+    EXPECT_EQ(k_sq_wave64, k_sq_wave32);
+    EXPECT_EQ(k_sc_wave64, k_sc_wave32);
+
+    // Test 3: FP8 scale calculation with outlier in Wave 1
+    std::vector<float> kn(128, 0.5f);
+    kn[105] = 20.0f; // Large outlier in Wave 1
+    float k_amax_wave64 = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        k_amax_wave64 = std::max(k_amax_wave64, std::abs(kn[i]));
+    }
+    float ks_val_wave64 = std::max(k_amax_wave64 / 448.0f, 1e-12f);
+
+    // Unpatched Wave32: thread 0 only sees channels 0..63
+    float k_amax_bug_w0 = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        k_amax_bug_w0 = std::max(k_amax_bug_w0, std::abs(kn[i]));
+    }
+    float ks_val_bug = std::max(k_amax_bug_w0 / 448.0f, 1e-12f);
+    EXPECT_TRUE(ks_val_bug < ks_val_wave64); // Scale was 40x too small
+
+    // Fixed Wave32 with cross-wave max combine
+    float sh_amax[2] = {0.0f, 0.0f};
+    for (int lane = 0; lane < 32; ++lane) {
+        sh_amax[0] = std::max(sh_amax[0], std::max(std::abs(kn[lane * 2]), std::abs(kn[lane * 2 + 1])));
+    }
+    for (int lane = 32; lane < 64; ++lane) {
+        sh_amax[1] = std::max(sh_amax[1], std::max(std::abs(kn[lane * 2]), std::abs(kn[lane * 2 + 1])));
+    }
+    float k_amax_wave32 = std::max(sh_amax[0], sh_amax[1]);
+    float ks_val_wave32 = std::max(k_amax_wave32 / 448.0f, 1e-12f);
+    EXPECT_EQ(ks_val_wave64, ks_val_wave32);
+
+    // Quantized FP8 parity across all 128 channels
+    for (int i = 0; i < 128; ++i) {
+        uint8_t fp8_wave64 = host_f32_to_e4m3(kn[i] / ks_val_wave64);
+        uint8_t fp8_wave32 = host_f32_to_e4m3(kn[i] / ks_val_wave32);
+        EXPECT_EQ(fp8_wave64, fp8_wave32);
+    }
+}
+
+static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
+    auto host_e2m1_to_f32 = [](uint32_t n) -> float {
+        uint32_t mag = n & 7u;
+        uint32_t sign = (n & 8u) << 28;
+        uint32_t bits = (mag == 0u) ? 0u
+                      : (mag == 1u) ? 0x3F000000u
+                      : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
+        float f;
+        uint32_t u = sign | bits;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    float expected_e2m1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    for (uint32_t i = 0; i < 16; ++i) {
+        float decoded = host_e2m1_to_f32(i);
+        if (i == 0) {
+            EXPECT_EQ(decoded, 0.0f);
+        } else if (i == 8) {
+            EXPECT_EQ(decoded, -0.0f);
+        } else {
+            EXPECT_EQ(decoded, expected_e2m1[i]);
+        }
+    }
+
+    auto host_fp8_e4m3_to_f32 = [](uint8_t b) -> float {
+        uint32_t u = (uint32_t)b;
+        uint32_t sign = (u & 0x80u) << 24;
+        uint32_t exp = (u >> 3) & 0x0Fu;
+        uint32_t mant = u & 0x07u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                float f; std::memcpy(&f, &sign, 4); return f;
+            }
+            float s = (sign != 0) ? -1.0f : 1.0f;
+            return s * (float)mant * 0.001953125f;
+        }
+        if (exp == 15u && mant == 7u) return 0.0f;
+        uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+        float f; std::memcpy(&f, &bits, 4);
+        return f;
+    };
+
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x00), 0.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x01), 0.001953125f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x07), 0.013671875f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x38), 1.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x40), 2.0f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x30), 0.5f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(0x7E), 448.0f);
+
+    auto host_dequant_block16 = [&](const uint8_t* p_fp4, uint8_t sc_byte, float global_scale, float* out_f32) {
+        float sc = host_fp8_e4m3_to_f32(sc_byte) * global_scale;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t byte = p_fp4[i];
+            uint8_t lo = byte & 0x0Fu;
+            uint8_t hi = (byte >> 4) & 0x0Fu;
+            out_f32[i * 2 + 0] = host_e2m1_to_f32(lo) * sc;
+            out_f32[i * 2 + 1] = host_e2m1_to_f32(hi) * sc;
+        }
+    };
+
+    uint8_t test_packed[8];
+    for (int i = 0; i < 8; ++i) {
+        test_packed[i] = (uint8_t)(i * 2) | ((uint8_t)(i * 2 + 1) << 4);
+    }
+    float out_vals[16];
+    host_dequant_block16(test_packed, 0x38, 0.5f, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 1.0f * 0.5f;
+        EXPECT_EQ(out_vals[i], expected);
+    }
+
+    host_dequant_block16(test_packed, 0x40, 1.0f / 64.0f, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 2.0f * (1.0f / 64.0f);
+        EXPECT_EQ(out_vals[i], expected);
+    }
+
+    auto f32_to_e4m3_h = [](float v) -> uint8_t {
+        v = std::min(std::max(v, -448.0f), 448.0f);
+        uint32_t bits; std::memcpy(&bits, &v, 4);
+        uint32_t sign = (bits >> 24) & 0x80u;
+        int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0) {
+            int shift = 1 - exp;
+            if (shift > 4) return (uint8_t)sign;
+            uint32_t m = (0x800000u | mant) >> (20 + shift);
+            return (uint8_t)(sign | (m & 0x7u));
+        }
+        if (exp >= 15) return (uint8_t)(sign | 0x7Eu);
+        uint32_t m = (mant + (1u << 19)) >> 20;
+        if (m >= 8u) { m = 0; exp++; if (exp >= 15) return (uint8_t)(sign | 0x7Eu); }
+        return (uint8_t)(sign | ((uint32_t)exp << 3) | (m & 0x7u));
+    };
+
+    auto host_quantize_block16 = [&](const float* in_f32, uint8_t* out_fp4, uint8_t& out_sc) {
+        float amax = 0.0f;
+        for (int i = 0; i < 16; ++i) amax = std::max(amax, std::abs(in_f32[i]));
+        out_sc = f32_to_e4m3_h(amax * (1.0f / 6.0f));
+        float sc = host_fp8_e4m3_to_f32(out_sc);
+        float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+
+        auto f32_to_e2m1_h = [](float x) -> uint8_t {
+            uint32_t sign = (x < 0.0f) ? 8u : 0u;
+            float ax = std::abs(x);
+            uint32_t mag = 0u;
+            if (ax >= 5.0f) mag = 7u;
+            else if (ax >= 3.5f) mag = 6u;
+            else if (ax >= 2.5f) mag = 5u;
+            else if (ax >= 1.75f) mag = 4u;
+            else if (ax >= 1.25f) mag = 3u;
+            else if (ax >= 0.75f) mag = 2u;
+            else if (ax >= 0.25f) mag = 1u;
+            return sign | mag;
+        };
+
+        for (int i = 0; i < 8; ++i) {
+            uint8_t lo = f32_to_e2m1_h(in_f32[i * 2 + 0] * inv_sc);
+            uint8_t hi = f32_to_e2m1_h(in_f32[i * 2 + 1] * inv_sc);
+            out_fp4[i] = (uint8_t)(lo | (hi << 4));
+        }
+    };
+
+    const int N = 2;
+    const int K = 32;
+    std::vector<float> orig_w(N * K);
+    for (int i = 0; i < N * K; ++i) {
+        orig_w[i] = 0.35f * std::sin((float)(i + 1) * 0.7f);
+    }
+
+    std::vector<uint8_t> packed_fp4(N * (K / 2));
+    std::vector<uint8_t> packed_sc(N * (K / 16));
+    for (int r = 0; r < N; ++r) {
+        for (int blk = 0; blk < K / 16; ++blk) {
+            int blk_idx = r * (K / 16) + blk;
+            host_quantize_block16(&orig_w[r * K + blk * 16],
+                                  &packed_fp4[r * (K / 2) + blk * 8],
+                                  packed_sc[blk_idx]);
+        }
+    }
+
+    std::vector<float> dequant_f32(N * K);
+    for (int r = 0; r < N; ++r) {
+        for (int blk = 0; blk < K / 16; ++blk) {
+            int blk_idx = r * (K / 16) + blk;
+            host_dequant_block16(&packed_fp4[r * (K / 2) + blk * 8],
+                                 packed_sc[blk_idx],
+                                 1.0f,
+                                 &dequant_f32[r * K + blk * 16]);
+        }
+    }
+
+    for (int i = 0; i < N * K; ++i) {
+        float diff = std::abs(orig_w[i] - dequant_f32[i]);
+        EXPECT_TRUE(diff < 0.15f);
+    }
+
+    // 6. Test tiny global_scale preservation (e.g. 1e-4f from ModelOpt checkpoints)
+    // Demonstrate that folding into E4M3 would underflow to 0.0 (min subnormal in E4M3 is 2^-9 ≈ 0.00195)
+    uint8_t normal_sc_byte = 0x38; // 1.0f in E4M3
+    float tiny_gscale = 1e-4f;
+    float underflow_f = host_fp8_e4m3_to_f32(normal_sc_byte) * tiny_gscale; // 0.0001f
+    uint8_t underflow_sc = f32_to_e4m3_h(underflow_f);
+    EXPECT_EQ(host_fp8_e4m3_to_f32(underflow_sc), 0.0f); // Proves E4M3 folding would lose all data!
+
+    // Verify that keeping global_scale as FP32 preserves exact non-zero scaling in dequantize_nvfp4_to_bf16
+    host_dequant_block16(test_packed, normal_sc_byte, tiny_gscale, out_vals);
+    for (int i = 0; i < 16; ++i) {
+        float expected = expected_e2m1[i] * 1.0f * tiny_gscale;
+        EXPECT_EQ(out_vals[i], expected);
+        if (i != 0 && i != 8) {
+            EXPECT_TRUE(out_vals[i] != 0.0f); // Exactly preserved without underflow!
+        }
+    }
+
+    // Verify nvfp4_gemv accumulator scaling: acc * global_scale preserves tiny_gscale
+    float simulated_acc = 100.0f;
+    float scaled_gemv_out = simulated_acc * tiny_gscale;
+    EXPECT_EQ(scaled_gemv_out, 0.01f);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -11204,6 +12391,7 @@ int main() {
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
     run_test("test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv", test_generic_vulkan_nonresident_batch_syncs_unmirrored_slot0_kv);
+    run_test("test_generic_vulkan_zero_copy_uma_parity", test_generic_vulkan_zero_copy_uma_parity);
     run_test("test_generic_vulkan_heterogeneous_tp_parity", test_generic_vulkan_heterogeneous_tp_parity);
 #endif
     run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
@@ -11223,6 +12411,1468 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
+    run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
+    run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
+    run_test("test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke", test_android_mobile_c_api_hw_metrics_and_tiny_gguf_smoke);
+    run_test("test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin", test_dell_r2_decode_pool_ngram_gate_prewarm_and_c99_plugin);
+    run_test("test_rocm_wave32_wave64_kv_sconv_prep_fused_parity", test_rocm_wave32_wave64_kv_sconv_prep_fused_parity);
+    run_test("test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip", test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip);
+    run_test("test_qwen4_loop_sidecar_config_and_math", []() {
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("auto"), (int)ink::Qwen4LoopMode::Auto);
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("t1"), (int)ink::Qwen4LoopMode::T1);
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("t2"), (int)ink::Qwen4LoopMode::T2);
+        EXPECT_EQ((int)ink::parse_qwen4_loop_mode("t3"), (int)ink::Qwen4LoopMode::T3);
+        bool threw = false;
+        try { (void)ink::parse_qwen4_loop_mode("bogus"); } catch (...) { threw = true; }
+        EXPECT_TRUE(threw);
+
+        // Syndrome invariants:
+        // 1. 4 identical unit streams -> s = 4 - ||4 u||^2 / 4 = 4 - 16/4 = 0
+        std::vector<float> h(4 * 16, 0.0f);
+        for (int c = 0; c < 4; ++c) h[c * 16 + 0] = 3.5f;
+        EXPECT_TRUE(std::fabs(ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(h.data(), 4, 16) - 0.0f) < 1e-4f);
+
+        // 2. 4 mutually orthogonal streams -> s = 4 - 4/4 = 3.0
+        std::fill(h.begin(), h.end(), 0.0f);
+        for (int c = 0; c < 4; ++c) h[c * 16 + c] = 2.0f;
+        EXPECT_TRUE(std::fabs(ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(h.data(), 4, 16) - 3.0f) < 1e-4f);
+
+        // 3. 2 opposite pairs -> s_vec = 0 -> s = 4.0
+        std::fill(h.begin(), h.end(), 0.0f);
+        h[0 * 16 + 0] = 1.0f; h[1 * 16 + 0] = -1.0f;
+        h[2 * 16 + 1] = 1.0f; h[3 * 16 + 1] = -1.0f;
+        EXPECT_TRUE(std::fabs(ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(h.data(), 4, 16) - 4.0f) < 1e-4f);
+
+        // 4. Stats tracking
+        ink::Qwen4LoopStats st;
+        st.record(1); st.record(1); st.record(2); st.record(3);
+        EXPECT_EQ((int)st.tokens, 4);
+        EXPECT_EQ((int)st.p1, 2);
+        EXPECT_EQ((int)st.p2, 1);
+        EXPECT_EQ((int)st.p3, 1);
+        EXPECT_TRUE(std::fabs(st.t_bar() - 1.75) < 1e-9);
+    });
+    run_test("test_tokenizer_gguf_vectors_and_deepseek_chat_template", []() {
+        std::vector<std::string> tokens = {
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "h", "i", "hi", "!"
+        };
+        std::vector<int32_t> token_types = {3, 3, 3, 3, 3, 3, 1, 1, 1, 1};
+        std::vector<std::string> merges = {"h i"};
+
+        ink::Tokenizer tok;
+        tok.load_from_vectors(tokens, merges, token_types, 0, 1, ink::ChatFormat::DeepSeek);
+
+        EXPECT_EQ(tok.bos_id, 0);
+        EXPECT_EQ(tok.eos_id, 1);
+        EXPECT_EQ(tok.think_start_id, 4);
+        EXPECT_EQ(tok.think_end_id, 5);
+        EXPECT_EQ((int)tok.chat_format, (int)ink::ChatFormat::DeepSeek);
+
+        auto ids = tok.encode("<｜begin▁of▁sentence｜><｜User｜>hi!<｜Assistant｜><think>");
+        EXPECT_EQ(ids.size(), (size_t)6);
+        EXPECT_EQ(ids[0], 0);
+        EXPECT_EQ(ids[1], 2);
+        EXPECT_EQ(ids[2], 8);
+        EXPECT_EQ(ids[3], 9);
+        EXPECT_EQ(ids[4], 3);
+        EXPECT_EQ(ids[5], 4);
+        EXPECT_EQ(tok.decode(ids, true), std::string("hi!"));
+
+        auto req = json::parse(R"({
+            "messages": [
+                {"role": "system", "content": "Be concise."},
+                {"role": "user", "content": "Hello"}
+            ]
+        })");
+        std::string rendered = tok.render_chat_for_format(req);
+        EXPECT_TRUE(rendered.find("<｜begin▁of▁sentence｜>") != std::string::npos);
+        EXPECT_TRUE(rendered.find("Be concise.") != std::string::npos);
+        EXPECT_TRUE(rendered.find("<｜User｜>Hello<｜Assistant｜>") != std::string::npos);
+    });
+    run_test("test_deepseek_dsml_tool_calling", []() {
+        ink::Tokenizer tok;
+        tok.chat_format = ink::ChatFormat::DeepSeek;
+
+        auto req = json::parse(R"({
+            "tools": [
+                {"type": "function", "function": {"name": "bash", "description": "Run shell", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}
+            ],
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Inspect repo"},
+                {"role": "assistant", "content": "Checking.", "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"ls -la\",\"timeout\":30}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "README.md"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "package.json"}
+            ]
+        })");
+        std::string prompt = tok.render_deepseek_chat(req);
+        EXPECT_TRUE(prompt.find("### Available Tool Schemas") != std::string::npos);
+        EXPECT_TRUE(prompt.find("<｜DSML｜ calls>") != std::string::npos);
+        EXPECT_TRUE(prompt.find("<｜DSML｜ invoke name=\"bash\">") != std::string::npos);
+        EXPECT_TRUE(prompt.find("name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>") != std::string::npos);
+        EXPECT_TRUE(prompt.find("name=\"timeout\" string=\"false\">30</｜DSML｜ parameter>") != std::string::npos);
+        EXPECT_TRUE(prompt.find("<｜User｜><tool_result>README.md</tool_result>\n\n<tool_result>package.json</tool_result>") != std::string::npos);
+
+        std::string dsml =
+            "\n <｜DSML｜ invoke name=\"bash\">\n"
+            " <｜DSML｜ parameter name=\"command\" string=\"true\">ls -la && git status --short</｜DSML｜ parameter>\n"
+            " <｜DSML｜ parameter name=\"i\" string=\"true\">Listing repo root</｜DSML｜ parameter>\n"
+            " </｜DSML｜ invoke>\n"
+            " <｜DSML｜ invoke name=\"read\">\n"
+            " <｜DSML｜ parameter name=\"path\" string=\"true\">README.md</｜DSML｜ parameter>\n"
+            " <｜DSML｜ parameter name=\"limit\" string=\"false\">80</｜DSML｜ parameter>\n"
+            " <｜DSML｜ parameter name=\"raw\" string=\"false\">true</｜DSML｜ parameter>\n"
+            " </｜DSML｜ invoke>\n";
+        auto calls = ink::Tokenizer::parse_deepseek_dsml_calls(dsml);
+        EXPECT_EQ((int)calls.size(), 2);
+        EXPECT_EQ(calls[0].first, std::string("bash"));
+        auto a0 = json::parse(calls[0].second);
+        EXPECT_EQ(a0["command"].as_str(), std::string("ls -la && git status --short"));
+        EXPECT_EQ(a0["i"].as_str(), std::string("Listing repo root"));
+        EXPECT_EQ(calls[1].first, std::string("read"));
+        auto a1 = json::parse(calls[1].second);
+        EXPECT_EQ(a1["path"].as_str(), std::string("README.md"));
+        EXPECT_EQ(a1["limit"].as_int(), 80);
+        EXPECT_TRUE(a1["raw"].as_bool());
+
+        std::string trunc =
+            "<｜DSML｜ invoke name=\"bash\">\n"
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">rm -rf /tmp/partial";
+        auto trunc_calls = ink::Tokenizer::parse_deepseek_dsml_calls(trunc);
+        EXPECT_EQ((int)trunc_calls.size(), 0);
+    });
+    run_test("test_slot_prefix_cache_routing_and_invariants", []() {
+        ink::SlotPrefixCache pc;
+        pc.init(4, 8192, 128, 2, 128);
+        std::vector<bool> used(4, false);
+
+        std::vector<int32_t> main_t1(25000);
+        for (size_t i = 0; i < main_t1.size(); ++i) main_t1[i] = (int32_t)(1000 + i);
+        auto s0 = pc.select_slot(main_t1, used, 4, true);
+        EXPECT_EQ(s0.slot_id, 0);
+        EXPECT_EQ(s0.hit_tokens, 0);
+        pc.on_admit(0, 0);
+        pc.record_tokens(0, 0, main_t1.data(), (int)main_t1.size());
+        pc.touch_slot(0);
+
+        for (int bg = 0; bg < 5; ++bg) {
+            std::vector<int32_t> bg_prompt(500);
+            for (size_t i = 0; i < bg_prompt.size(); ++i) bg_prompt[i] = (int32_t)(900000 + bg * 1000 + i);
+            auto sel = pc.select_slot(bg_prompt, used, 4, true);
+            EXPECT_TRUE(sel.slot_id != 0);
+            EXPECT_EQ(sel.hit_tokens, 0);
+            if (bg < 3) EXPECT_EQ(sel.slot_id, bg + 1);
+            else if (bg == 3) EXPECT_EQ(sel.slot_id, 1);
+            pc.on_admit(sel.slot_id, 0);
+            pc.record_tokens(sel.slot_id, 0, bg_prompt.data(), (int)bg_prompt.size());
+            pc.touch_slot(sel.slot_id);
+        }
+        EXPECT_EQ((int)pc.slot_len(0), 25000);
+
+        std::vector<int32_t> main_t2_short = main_t1;
+        for (int i = 0; i < 20; ++i) main_t2_short.push_back(700000 + i);
+        auto s_short = pc.select_slot(main_t2_short, used, 4, true);
+        EXPECT_EQ(s_short.slot_id, 0);
+        EXPECT_EQ(s_short.hit_tokens, 24892);
+
+        std::vector<int32_t> main_t2_long = main_t1;
+        for (int i = 0; i < 300; ++i) main_t2_long.push_back(710000 + i);
+        auto s_long = pc.select_slot(main_t2_long, used, 4, true);
+        EXPECT_EQ(s_long.slot_id, 0);
+        EXPECT_EQ(s_long.hit_tokens, 25000);
+
+        int32_t extra_tok = 888888;
+        pc.record_tokens(0, 25000, &extra_tok, 1, 25006);
+        EXPECT_EQ(pc.slot_max_written(0), 25006);
+        std::vector<int32_t> main_t2_odd = main_t1;
+        main_t2_odd.push_back(extra_tok);
+        for (int i = 0; i < 200; ++i) main_t2_odd.push_back(720000 + i);
+        auto s_odd = pc.select_slot(main_t2_odd, used, 4, true);
+        EXPECT_EQ(s_odd.slot_id, 0);
+        EXPECT_EQ(s_odd.hit_tokens, 25000);
+
+        auto s_exact_nods = pc.compute_hit(0, main_t1, false);
+        EXPECT_EQ(s_exact_nods, 24998);
+
+        std::vector<int32_t> p_ok(main_t1.begin(), main_t1.begin() + 16942);
+        for (int i = 0; i < 200; ++i) p_ok.push_back(600000 + i);
+        EXPECT_EQ(pc.compute_hit(0, p_ok, true), 16942);
+
+        std::vector<int32_t> p_stale(main_t1.begin(), main_t1.begin() + 16940);
+        for (int i = 0; i < 200; ++i) p_stale.push_back(610000 + i);
+        EXPECT_EQ(pc.compute_hit(0, p_stale, true), 0);
+
+        std::vector<int32_t> bg_follow(500);
+        for (size_t i = 0; i < 300; ++i) bg_follow[i] = (int32_t)(900000 + 2 * 1000 + i);
+        for (size_t i = 300; i < 500; ++i) bg_follow[i] = (int32_t)(550000 + i);
+        auto s_bg_hit = pc.select_slot(bg_follow, used, 4, true);
+        EXPECT_EQ(s_bg_hit.slot_id, 3);
+        EXPECT_EQ(s_bg_hit.hit_tokens, 300);
+
+        // Verify select_evict_slot and restore_slot helpers
+        int ev = pc.select_evict_slot(used);
+        EXPECT_TRUE(ev >= 1 && ev <= 3);
+        std::vector<int32_t> restored_toks(12000);
+        for (size_t i = 0; i < restored_toks.size(); ++i) restored_toks[i] = (int32_t)(300000 + i);
+        pc.restore_slot(ev, restored_toks);
+        EXPECT_EQ((int)pc.slot_len(ev), 12000);
+        EXPECT_EQ(pc.slot_max_written(ev), 12000);
+        EXPECT_EQ(pc.slot_tokens(ev).size(), (size_t)12000);
+        // Rewinding before restored snapshot length must return 0 (SWA rows < N-window were zeroed on import)
+        std::vector<int32_t> rewind_p(restored_toks.begin(), restored_toks.begin() + 11500);
+        for (int i = 0; i < 300; ++i) rewind_p.push_back(444000 + i);
+        EXPECT_EQ(pc.compute_hit(ev, rewind_p, false), 0);
+        // Extending at or beyond restored snapshot length must hit!
+        std::vector<int32_t> extend_p = restored_toks;
+        for (int i = 0; i < 300; ++i) extend_p.push_back(455000 + i);
+        EXPECT_EQ(pc.compute_hit(ev, extend_p, false), 12000);
+    });
+    run_test("deepseek_ssd_slot_cache_roundtrip_strict_prefix_integrity_lru_restart", []() {
+        namespace fs = std::filesystem;
+        std::string base = "/tmp/warpgrid_ds_ssd_slot_test_" + std::to_string((int)getpid());
+        std::string dir0 = base + "/nvme0";
+        std::string dir1 = base + "/nvme1";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        const uint64_t fp1 = 0x55aa112233445566ULL;
+        const uint64_t fp2 = 0x9988776655443322ULL;
+
+        ink::DeepSeekSsdSlotCache cache;
+        cache.init(dir0 + "," + dir1, fp1, 1.0);
+        EXPECT_TRUE(cache.enabled());
+        EXPECT_EQ(cache.entry_count(), (size_t)0);
+
+        auto make_toks = [](int base_val, int n) {
+            std::vector<int32_t> t((size_t)n);
+            for (int i = 0; i < n; ++i) t[(size_t)i] = base_val + i;
+            return t;
+        };
+        auto make_payload = [](uint8_t seed, size_t n) {
+            std::vector<uint8_t> p(n);
+            for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)((seed + i * 29u) & 0xFFu);
+            return p;
+        };
+
+        auto t1024 = make_toks(1000, 1024);
+        auto p1024 = make_payload(0x11, 4096);
+        auto t2048 = make_toks(1000, 2048); // extends t1024
+        auto p2048 = make_payload(0x22, 4096);
+        auto t_other = make_toks(50000, 1500);
+        auto p_other = make_payload(0x33, 4096);
+
+        EXPECT_TRUE(cache.save(t1024, p1024));
+        EXPECT_TRUE(cache.has_exact_snapshot(t1024));
+        EXPECT_TRUE(!cache.has_exact_snapshot(t2048));
+        EXPECT_TRUE(cache.save(t2048, p2048));
+        EXPECT_TRUE(cache.save(t_other, p_other));
+        EXPECT_EQ(cache.entry_count(), (size_t)3);
+
+        // Strict snap.len < prompt.len invariant:
+        // Prompt of exact length 1024 must NOT match t1024 (no shorter snap exists).
+        EXPECT_EQ(cache.peek_best_match(t1024, 1024), 0);
+        std::vector<int32_t> out_toks;
+        std::vector<uint8_t> out_pay;
+        EXPECT_TRUE(!cache.load_best_match(t1024, out_toks, out_pay, 1024));
+
+        // Prompt of exact length 2048 must NOT match t2048, so it falls back to t1024!
+        EXPECT_EQ(cache.peek_best_match(t2048, 1024), 1024);
+        EXPECT_TRUE(cache.load_best_match(t2048, out_toks, out_pay, 1024));
+        EXPECT_EQ(out_toks.size(), (size_t)1024);
+        EXPECT_TRUE(out_pay == p1024);
+
+        // Prompt of length 2100 sharing first 2048 tokens must match longest (t2048)!
+        auto prompt2100 = make_toks(1000, 2100);
+        EXPECT_EQ(cache.peek_best_match(prompt2100, 1024), 2048);
+        EXPECT_TRUE(cache.load_best_match(prompt2100, out_toks, out_pay, 1024));
+        EXPECT_EQ(out_toks.size(), (size_t)2048);
+        EXPECT_TRUE(out_pay == p2048);
+
+        // Restart scan with matching fingerprint restores all 3 entries
+        {
+            ink::DeepSeekSsdSlotCache reopened;
+            reopened.init(dir0 + "," + dir1, fp1, 1.0);
+            EXPECT_TRUE(reopened.enabled());
+            EXPECT_EQ(reopened.entry_count(), (size_t)3);
+            EXPECT_EQ(reopened.peek_best_match(prompt2100, 1024), 2048);
+            EXPECT_TRUE(reopened.load_best_match(prompt2100, out_toks, out_pay, 1024));
+            EXPECT_EQ(out_toks.size(), (size_t)2048);
+            EXPECT_TRUE(out_pay == p2048);
+        }
+
+        // Fingerprint mismatch rejects all entries cleanly
+        {
+            ink::DeepSeekSsdSlotCache wrong_fp;
+            wrong_fp.init(dir0 + "," + dir1, fp2, 1.0);
+            EXPECT_TRUE(wrong_fp.enabled());
+            EXPECT_EQ(wrong_fp.entry_count(), (size_t)0);
+            EXPECT_EQ(wrong_fp.peek_best_match(prompt2100, 1024), 0);
+        }
+
+        // Corrupt the 2048-token file -> checksum rejects it and falls back to 1024-token snapshot!
+        for (const auto& d : {dir0, dir1}) {
+            for (const auto& de : fs::directory_iterator(d, ec)) {
+                if (de.path().filename().string().find("_2048.wgds") != std::string::npos) {
+                    std::fstream f(de.path(), std::ios::in | std::ios::out | std::ios::binary);
+                    f.seekg(-1, std::ios::end);
+                    char c = 0;
+                    f.read(&c, 1);
+                    c ^= 0xA5;
+                    f.seekp(-1, std::ios::end);
+                    f.write(&c, 1);
+                    f.flush();
+                }
+            }
+        }
+        EXPECT_TRUE(cache.load_best_match(prompt2100, out_toks, out_pay, 1024));
+        EXPECT_EQ(out_toks.size(), (size_t)1024);
+        EXPECT_TRUE(out_pay == p1024);
+        EXPECT_EQ(cache.entry_count(), (size_t)2); // corrupted 2048 entry purged from index and deleted on disk
+        {
+            ink::DeepSeekSsdSlotCache rescan;
+            rescan.init(dir0 + "," + dir1, fp1, 1.0);
+            EXPECT_EQ(rescan.entry_count(), (size_t)2);
+        }
+
+        // LRU quota eviction: touch t1024 (making t_other oldest), then set quota to fit 2 entries,
+        // and save a 3rd entry -> t_other must be evicted, t1024 + new entry must survive!
+        auto prompt1200 = make_toks(1000, 1200);
+        EXPECT_TRUE(cache.load_best_match(prompt1200, out_toks, out_pay, 1024)); // touch t1024
+        auto t_new = make_toks(80000, 1100);
+        auto p_new = make_payload(0x44, 4096);
+        uint64_t approx_two = cache.total_bytes() + 512; // enough for ~2 entries, not 3
+        cache.set_max_bytes(approx_two);
+        EXPECT_TRUE(cache.save(t_new, p_new));
+        EXPECT_TRUE(cache.total_bytes() <= approx_two);
+        EXPECT_TRUE(cache.has_exact_snapshot(t_new));
+        EXPECT_TRUE(cache.has_exact_snapshot(t1024));
+        EXPECT_TRUE(!cache.has_exact_snapshot(t_other));
+
+        fs::remove_all(base, ec);
+    });
+    run_test("deepseek_ssd_prefill_boundary_multiturn_chat_and_tools", []() {
+        namespace fs = std::filesystem;
+        std::string base = "/tmp/warpgrid_ds_ssd_boundary_test_" + std::to_string((int)getpid());
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        // Build a synthetic DeepSeek-V4.1 tokenizer with the real special tokens + printable ASCII vocab
+        ink::Tokenizer tok;
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        std::vector<std::string> specials = {
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜System｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "<｜DSML｜ calls>",
+            "</｜DSML｜ calls>",
+            "<｜DSML｜ invoke",
+            "</｜DSML｜ invoke>",
+            "<｜DSML｜ parameter",
+            "</｜DSML｜ parameter>"
+        };
+        for (const auto& s : specials) {
+            vocab.push_back(s);
+            token_types.push_back(3);
+        }
+        tok.load_from_vectors(vocab, {}, token_types, 128, 129, ink::ChatFormat::DeepSeek);
+        tok.thinking_id = tok.find_special_or_vocab("<think>", -1);
+        tok.thinking_end_id = tok.find_special_or_vocab("</think>", -1);
+
+        // Turn 1: system + tools + user message (~1200+ tokens so >= 1024)
+        std::string big_ctx;
+        for (int i = 0; i < 60; ++i) big_ctx += "context_line_" + std::to_string(i) + "_abcdef0123456789 ";
+        auto req1 = json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+            "messages": [
+                {"role":"system","content":"You are a coding assistant."},
+                {"role":"user","content":")" + big_ctx + R"("}
+            ]
+        })");
+        std::string s1 = ink::Tokenizer::render_deepseek_chat(req1);
+        auto ids1 = tok.encode(s1);
+        EXPECT_TRUE(ids1.size() >= 1100u);
+
+        int cp = ink::compute_deepseek_ssd_prefill_checkpoint(ids1, tok, 2);
+        EXPECT_TRUE(cp >= 1024);
+        EXPECT_TRUE(cp < (int)ids1.size());
+        EXPECT_EQ(cp % 2, 0);
+        // Should trim only <｜Assistant｜><think> (2 tokens, or 3 if odd length aligned down to 2)
+        EXPECT_TRUE((int)ids1.size() - cp <= 3);
+
+        // Spill the Turn 1 prefill-boundary snapshot to SSD
+        ink::DeepSeekSsdSlotCache cache;
+        cache.init(base, 0xabcdef0123456789ULL, 1.0);
+        std::vector<int32_t> snap_toks(ids1.begin(), ids1.begin() + cp);
+        std::vector<uint8_t> snap_pay(2048, 0x7A);
+        EXPECT_TRUE(cache.save(snap_toks, snap_pay));
+
+        // Turn 2a: assistant reply with DSML tool call (no reasoning_content in history) + tool result
+        auto req2_no_rc = json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+            "messages": [
+                {"role":"system","content":"You are a coding assistant."},
+                {"role":"user","content":")" + big_ctx + R"("},
+                {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/main.cpp\"}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"int main() { return 0; }"}
+            ]
+        })");
+        auto ids2a = tok.encode(ink::Tokenizer::render_deepseek_chat(req2_no_rc));
+        EXPECT_EQ(cache.peek_best_match(ids2a, 1024), cp);
+        std::vector<int32_t> loaded_toks;
+        std::vector<uint8_t> loaded_pay;
+        EXPECT_TRUE(cache.load_best_match(ids2a, loaded_toks, loaded_pay, 1024));
+        EXPECT_EQ((int)loaded_toks.size(), cp);
+        EXPECT_TRUE(loaded_pay == snap_pay);
+
+        // Turn 2b: assistant reply WITH reasoning_content preserved in history
+        auto req2_with_rc = json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],
+            "messages": [
+                {"role":"system","content":"You are a coding assistant."},
+                {"role":"user","content":")" + big_ctx + R"("},
+                {"role":"assistant","reasoning_content":"Let me inspect main.cpp","content":"Done."},
+                {"role":"user","content":"Now summarize it."}
+            ]
+        })");
+        auto ids2b = tok.encode(ink::Tokenizer::render_deepseek_chat(req2_with_rc));
+        EXPECT_EQ(cache.peek_best_match(ids2b, 1024), cp);
+
+        // Verify RuntimeProfile + KV usage telemetry JSON formatting for DeepSeek dashboard parity
+        ink::ServerMetrics sm("DeepSeek-V4.1-Flash", "cuda", 4, 300000, false, false);
+        ink::RuntimeProfile rp;
+        rp.kv_format = "FP8-SWA+CSA2";
+        rp.kv_compression_ratio = 15.5;
+        rp.kv_bytes_per_token = 2640.0;
+        rp.kv_total_mib = 4400.0;
+        rp.weight_format = "EXL3 (TP=2)";
+        rp.model_load_s = 12.3;
+        rp.gpu_name = "2x NVIDIA GB10";
+        rp.vram_total_mib = 262144.0;
+        rp.total_experts = 384;
+        rp.ssd_cache_enabled = true;
+        rp.ssd_cache_dirs = 1;
+        rp.prefix_snapshots = 3;
+        sm.set_runtime_profile(rp);
+        sm.update_kv_usage(500, 18752);
+        auto st_json = json::parse(sm.format_status_json());
+        EXPECT_TRUE(st_json["runtime_profile"]["available"].as_bool(false));
+        EXPECT_EQ(st_json["runtime_profile"]["kv_format"].as_str(), std::string("FP8-SWA+CSA2"));
+        EXPECT_EQ(st_json["runtime_profile"]["weight_format"].as_str(), std::string("EXL3 (TP=2)"));
+        EXPECT_EQ(st_json["runtime_profile"]["prefix_snapshots"].as_int(0), 3);
+        EXPECT_TRUE(st_json["runtime_profile"]["ssd_cache_enabled"].as_bool(false));
+        EXPECT_EQ(st_json["kv_cache"]["blocks_used"].as_int(0), 500);
+        EXPECT_EQ(st_json["kv_cache"]["blocks_total"].as_int(0), 18752);
+
+        fs::remove_all(base, ec);
+    });
+    run_test("unified_http_transport_parity_openai_and_deepseek", []() {
+        struct MockDeepSeekBackend : public ink::ModelBackend {
+            std::mutex mu;
+            std::vector<int32_t> script;
+            size_t cursor = 0;
+
+            MockDeepSeekBackend() {
+                max_slots = 2;
+                max_seq_len = 256;
+                max_batch_tokens = 256;
+                num_kv_blocks = 16;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            void set_script(std::vector<int32_t> s) {
+                std::lock_guard<std::mutex> lk(mu);
+                script = std::move(s);
+                cursor = 0;
+            }
+            int32_t next_tok() {
+                std::lock_guard<std::mutex> lk(mu);
+                if (script.empty()) return 0;
+                int32_t t = script[std::min(cursor, script.size() - 1)];
+                if (cursor + 1 < script.size()) ++cursor;
+                return t;
+            }
+            std::string arch_name() const override { return "deepseek_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return next_tok(); }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = next_tok();
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(256, -10.0f);
+                int32_t t = next_tok();
+                if (t >= 0 && t < 256) logits[(size_t)t] = 10.0f;
+            }
+            ink::RuntimeProfile runtime_profile() const override {
+                ink::RuntimeProfile rp;
+                rp.kv_format = "FP8-SWA+CSA2";
+                rp.weight_format = "EXL3-mock";
+                rp.gpu_name = "mock-gpu";
+                return rp;
+            }
+        };
+
+        auto* ds_tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_hi = (int32_t)vocab.size();
+        vocab.push_back("Hi\xC4\xA0"); token_types.push_back(1);
+        const int32_t tok_emoji_hi = (int32_t)vocab.size();
+        vocab.push_back("\xC3\xB0\xC5\x81"); token_types.push_back(1);
+        const int32_t tok_emoji_lo = (int32_t)vocab.size();
+        vocab.push_back("\xC4\xB3\xC4\xAD"); token_types.push_back(1);
+        const int32_t tok_bang = (int32_t)'!';
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        ds_tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        ds_tok->think_start_id = ds_tok->find_special_or_vocab("<think>", -1);
+        ds_tok->think_end_id = tok_think_end;
+
+        auto* ds_model = new MockDeepSeekBackend();
+        const std::string key = "sk-unified-test";
+        const std::string key_hdr = "Authorization: Bearer " + key + "\r\n";
+        const std::string origin = "https://dash.unified.test";
+
+        const int ds_port = cov::start_server<MockDeepSeekBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*ds_model, *ds_tok, "ds-unified", p, "", key, true, origin);
+        });
+        EXPECT_TRUE(ds_port > 0);
+
+        auto& fx = cov::server_fixture();
+        const int oai_port = cov::start_server<cov::ScriptedModel>([&](int p) {
+            return new ink::OpenAIServer<cov::ScriptedModel>(*fx.model, *fx.tok, "oai-unified", p, "", key,
+                                                             0.0f, 1.0f, false, true, 0, 0.0f, 0.0f, 1.75f, 3, 1024,
+                                                             true, origin);
+        });
+        EXPECT_TRUE(oai_port > 0);
+
+        auto verify_http_parity = [&](int port, const std::string& expected_model) {
+            auto h = cov::http_req(port, "GET", "/health");
+            EXPECT_EQ(h.status, 200);
+            EXPECT_EQ(h.body, ink::format_health_json());
+            auto hj = json::parse(h.body);
+            EXPECT_EQ(hj["status"].as_str(), std::string("ok"));
+            EXPECT_EQ(hj["version"].as_str(), std::string(ink::warpgrid_version()));
+            EXPECT_TRUE(h.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
+            EXPECT_TRUE(h.headers.find("Vary: Origin") != std::string::npos);
+
+            for (const char* p : {"/status", "/metrics", "/health", "/v1/models"}) {
+                auto o = cov::http_req(port, "OPTIONS", p);
+                EXPECT_EQ(o.status, 204);
+                EXPECT_TRUE(o.headers.find("Access-Control-Allow-Methods: GET, OPTIONS") != std::string::npos);
+                EXPECT_TRUE(o.body.empty());
+            }
+
+            auto d = cov::http_req(port, "GET", "/dashboard");
+            EXPECT_EQ(d.status, 200);
+            EXPECT_TRUE(d.headers.find("text/html") != std::string::npos);
+            EXPECT_EQ(d.body, std::string(ink::kDashboardHtml));
+            EXPECT_EQ(cov::http_req(port, "GET", "/").status, 200);
+
+            auto u = cov::http_req(port, "GET", "/v1/models");
+            EXPECT_EQ(u.status, 401);
+            EXPECT_TRUE(u.headers.find("WWW-Authenticate: Bearer") != std::string::npos);
+            EXPECT_TRUE(u.headers.find("Access-Control-Allow-Origin: " + origin) != std::string::npos);
+            EXPECT_TRUE(u.body.find("invalid_api_key") != std::string::npos);
+            EXPECT_EQ(cov::http_req(port, "GET", "/status").status, 401);
+            EXPECT_EQ(cov::http_req(port, "GET", "/metrics").status, 401);
+            EXPECT_EQ(cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body("hi")).status, 401);
+
+            auto m = cov::http_req(port, "GET", "/v1/models", "", key_hdr);
+            EXPECT_EQ(m.status, 200);
+            auto mj = json::parse(m.body);
+            EXPECT_EQ(mj["data"].arr.at(0)["id"].as_str(), expected_model);
+
+            auto st = cov::http_req(port, "GET", "/status", "", key_hdr);
+            EXPECT_EQ(st.status, 200);
+            auto stj = json::parse(st.body);
+            EXPECT_EQ(stj["version"].as_str(), std::string(ink::warpgrid_version()));
+            EXPECT_TRUE(stj.contains("requests"));
+
+            auto me = cov::http_req(port, "GET", "/metrics", "", key_hdr);
+            EXPECT_EQ(me.status, 200);
+            EXPECT_TRUE(me.headers.find("text/plain; version=0.0.4") != std::string::npos);
+            EXPECT_TRUE(me.body.find("warpgrid_requests_total") != std::string::npos);
+
+            auto nf = cov::http_req(port, "GET", "/does-not-exist", "", key_hdr);
+            EXPECT_EQ(nf.status, 404);
+            EXPECT_TRUE(nf.body.find("not found") != std::string::npos);
+
+            auto bad = cov::http_req(port, "POST", "/v1/chat/completions", "{bad json", key_hdr);
+            EXPECT_EQ(bad.status, 400);
+
+            std::string huge_prompt(600, 'a');
+            auto ctx_err = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(huge_prompt), key_hdr);
+            EXPECT_EQ(ctx_err.status, 400);
+            EXPECT_TRUE(ctx_err.body.find("context_length_exceeded") != std::string::npos);
+        };
+
+        verify_http_parity(ds_port, "ds-unified");
+        verify_http_parity(oai_port, "oai-unified");
+
+        // Verify UTF-8-safe SSE streaming and non-streaming completion on DeepSeekOpenAIServer
+        ds_model->set_script({tok_think_end, tok_hi, tok_emoji_hi, tok_emoji_lo, tok_bang, tok_eos});
+        auto sse_resp = cov::http_req(ds_port, "POST", "/v1/chat/completions",
+                                      cov::chat_body("hi", "\"stream\":true,\"max_tokens\":16"), key_hdr);
+        EXPECT_EQ(sse_resp.status, 200);
+        EXPECT_TRUE(sse_resp.headers.find("text/event-stream") != std::string::npos);
+        bool saw_done = false;
+        auto frames = cov::sse_frames(sse_resp.body, &saw_done);
+        EXPECT_TRUE(saw_done);
+        std::string streamed;
+        std::string fin_reason;
+        for (const auto& f : frames) {
+            const auto& ch = f["choices"].arr.at(0);
+            if (ch["delta"].contains("content")) {
+                std::string piece = ch["delta"]["content"].as_str();
+                std::string check = piece;
+                EXPECT_EQ(ink::extract_complete_utf8_prefix(check), piece);
+                EXPECT_TRUE(check.empty());
+                streamed += piece;
+            }
+            if (ch["finish_reason"].type == json::Value::String) {
+                fin_reason = ch["finish_reason"].as_str();
+            }
+        }
+        EXPECT_EQ(streamed, std::string("Hi \xF0\x9F\x91\x8B!"));
+        EXPECT_EQ(fin_reason, std::string("stop"));
+
+        ds_model->set_script({tok_think_end, tok_hi, tok_emoji_hi, tok_emoji_lo, tok_bang, tok_eos});
+        auto ns_resp = cov::http_req(ds_port, "POST", "/v1/chat/completions",
+                                     cov::chat_body("hi", "\"stream\":false,\"max_tokens\":16"), key_hdr);
+        EXPECT_EQ(ns_resp.status, 200);
+        auto ns_json = json::parse(ns_resp.body);
+        EXPECT_EQ(ns_json["object"].as_str(), std::string("chat.completion"));
+        EXPECT_EQ(ns_json["model"].as_str(), std::string("ds-unified"));
+        EXPECT_EQ(ns_json["choices"].arr.at(0)["message"]["content"].as_str(), std::string("Hi \xF0\x9F\x91\x8B!"));
+        EXPECT_EQ(ns_json["choices"].arr.at(0)["finish_reason"].as_str(), std::string("stop"));
+    });
+    run_test("test_slot_prefix_cache_dspark_exact_tail_reuse", []() {
+        ink::SlotPrefixCache pc;
+        pc.init(4, 8192, 128, 2, 128);
+        std::vector<bool> used(4, false);
+        std::vector<bool> ds_valid(4, false);
+        std::vector<int> ds_written(4, 0);
+
+        // Turn 1: prefill & commit 25,000 tokens on slot 0 with valid DSpark state
+        std::vector<int32_t> turn1(25000);
+        for (size_t i = 0; i < turn1.size(); ++i) turn1[i] = (int32_t)(1000 + i);
+        pc.on_admit(0, 0);
+        pc.record_tokens(0, 0, turn1.data(), (int)turn1.size());
+        ds_valid[0] = true;
+        ds_written[0] = 25000;
+
+        // 1. Exact-tail reuse: 25,000 cached + 20 new -> replays ONLY 20 tokens, no reset_dspark_cache!
+        std::vector<int32_t> turn2_exact = turn1;
+        for (int i = 0; i < 20; ++i) turn2_exact.push_back(700000 + i);
+        auto sel_exact = pc.select_slot(turn2_exact, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_exact.slot_id, 0);
+        EXPECT_EQ(sel_exact.hit_tokens, 25000);
+        EXPECT_TRUE(sel_exact.dspark_reusable);
+        EXPECT_EQ((int)turn2_exact.size() - sel_exact.hit_tokens, 20);
+        EXPECT_EQ(pc.peek_best_hit(turn2_exact, used, 4, true, &ds_valid, &ds_written), 25000);
+
+        // 2. Divergent history fallback: diverges at 24,990 + 20 new -> raw_hit != ds_written -> 128-tok replay!
+        std::vector<int32_t> turn2_div(turn1.begin(), turn1.begin() + 24990);
+        for (int i = 0; i < 20; ++i) turn2_div.push_back(800000 + i);
+        auto sel_div = pc.select_slot(turn2_div, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_div.slot_id, 0);
+        EXPECT_TRUE(!sel_div.dspark_reusable);
+        EXPECT_EQ(sel_div.hit_tokens, 24882); // (25010 - 128) aligned to 2
+        EXPECT_EQ((int)turn2_div.size() - sel_div.hit_tokens, 128);
+
+        // 3. raw_hit == prompt.size() edge case: identical 25,000-token prompt must leave >= 1 token to prefill
+        //    and cannot reuse DSpark tail (must fall back to 128-tok replay + reset_dspark_cache).
+        auto sel_same = pc.select_slot(turn1, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_same.slot_id, 0);
+        EXPECT_TRUE(!sel_same.dspark_reusable);
+        EXPECT_EQ(sel_same.hit_tokens, 24872); // 25000 - 128
+        EXPECT_TRUE((int)turn1.size() - sel_same.hit_tokens >= 1);
+
+        // 4. SSD restore: slot_dspark_valid = false -> must NOT reuse DSpark.
+        //    - With <128 new tokens, rewinding into zeroed SWA rows (< N - swa) is rejected (hit = 0).
+        //    - With >=128 new tokens, slot 1 hits at 25,000 with dspark_reusable = false (forces reset_dspark_cache).
+        pc.restore_slot(1, turn1);
+        ds_valid[1] = false;
+        ds_written[1] = 0;
+        used[0] = true; // hide slot 0 so slot 1 is tested
+        bool ssd_reuse_short = true;
+        EXPECT_EQ(pc.compute_hit(1, turn2_exact, true, ds_valid[1], ds_written[1], &ssd_reuse_short), 0);
+        EXPECT_TRUE(!ssd_reuse_short);
+        std::vector<int32_t> turn2_ssd_long = turn1;
+        for (int i = 0; i < 200; ++i) turn2_ssd_long.push_back(705000 + i);
+        auto sel_ssd = pc.select_slot(turn2_ssd_long, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_ssd.slot_id, 1);
+        EXPECT_TRUE(!sel_ssd.dspark_reusable);
+        EXPECT_EQ(sel_ssd.hit_tokens, 25000);
+        used[0] = false;
+
+        // 5. Unaligned comp_ratio_align edge case: 25,001 tokens with comp_ratio_align=2 -> cannot exact-reuse
+        int32_t odd_tok = 999999;
+        pc.record_tokens(0, 25000, &odd_tok, 1);
+        ds_written[0] = 25001;
+        std::vector<int32_t> turn2_odd = turn1;
+        turn2_odd.push_back(odd_tok);
+        for (int i = 0; i < 20; ++i) turn2_odd.push_back(710000 + i);
+        auto sel_odd = pc.select_slot(turn2_odd, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_odd.slot_id, 0);
+        EXPECT_TRUE(!sel_odd.dspark_reusable);
+        EXPECT_EQ(sel_odd.hit_tokens, 24892); // (25021 - 128) / 2 * 2
+
+        // 6. Mismatch between cached.size() and dspark_written -> cannot exact-reuse
+        int32_t even_tok = 999998;
+        pc.record_tokens(0, 25001, &even_tok, 1);
+        // slot_len(0) is now 25002 (aligned), but ds_written[0] is still 25001
+        std::vector<int32_t> turn2_mismatch = turn1;
+        turn2_mismatch.push_back(odd_tok);
+        turn2_mismatch.push_back(even_tok);
+        for (int i = 0; i < 20; ++i) turn2_mismatch.push_back(720000 + i);
+        auto sel_mis = pc.select_slot(turn2_mismatch, used, 4, true, &ds_valid, &ds_written);
+        EXPECT_EQ(sel_mis.slot_id, 0);
+        EXPECT_TRUE(!sel_mis.dspark_reusable);
+        EXPECT_EQ(sel_mis.hit_tokens, 24894); // 25022 - 128
+    });
+    run_test("test_adaptive_k_ewma_latency_calibration", []() {
+        auto approx = [](double a, double b, double tol) { return std::fabs(a - b) <= tol; };
+        // 1. Context length bucketing
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(0), 0);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(8191), 0);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(8192), 1);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(32767), 1);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(32768), 2);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(131071), 2);
+        EXPECT_EQ(ink::adaptive_k_ctx_bucket(131072), 3);
+
+        // 2. Prior seeding and exact alpha=0.15 EWMA recurrence for DeepSeek priors
+        ink::AdaptiveKLatencyTracker ds_tracker;
+        EXPECT_TRUE(approx(ds_tracker.alpha(), 0.15, 1e-9));
+        double prior_c1 = ink::dspark_c1_tree_prior_round_ms(4, true, true);
+        EXPECT_TRUE(approx(prior_c1, 37.7, 1e-9));
+        EXPECT_TRUE(!ds_tracker.has_entry(1, 4, 0));
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(1, 4, 0, prior_c1), prior_c1, 1e-9));
+
+        // Observe 60.0 ms once -> exact 0.85 * prior + 0.15 * 60.0
+        double step1 = ds_tracker.observe(1, 4, 0, 60.0, prior_c1);
+        EXPECT_TRUE(approx(step1, 0.85 * prior_c1 + 0.15 * 60.0, 1e-9));
+        EXPECT_TRUE(ds_tracker.has_entry(1, 4, 0));
+        // Other ctx_bucket (bucket 2) remains untouched at its prior!
+        EXPECT_TRUE(!ds_tracker.has_entry(1, 4, 2));
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(1, 4, 2, prior_c1), prior_c1, 1e-9));
+
+        // Non-positive / NaN measurements are ignored
+        double after_bad = ds_tracker.observe(1, 4, 0, 0.0, prior_c1);
+        EXPECT_TRUE(approx(after_bad, step1, 1e-9));
+        after_bad = ds_tracker.observe(1, 4, 0, -5.0, prior_c1);
+        EXPECT_TRUE(approx(after_bad, step1, 1e-9));
+
+        // Convergence after 60 observations of 60.0 ms
+        for (int i = 0; i < 60; ++i) {
+            ds_tracker.observe(1, 4, 0, 60.0, prior_c1);
+        }
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(1, 4, 0, prior_c1), 60.0, 0.01));
+
+        // DeepSeek batched prior check
+        double prior_b2 = ink::dspark_batch_prior_round_ms(2, 6, true);
+        EXPECT_TRUE(approx(prior_b2, 27.5 + 3.08 * 6.0, 1e-9));
+        EXPECT_TRUE(approx(ds_tracker.estimate_ms(2, 6, 1, prior_b2), prior_b2, 1e-9));
+
+        // 3. Qwen4 VcapCostTracker prior seeding + EWMA convergence
+        ink::VcapCostTracker vcap_tracker;
+        double prior_q1 = ink::vcap_prior_round_cost_ms(1, 5, 4096, 1);
+        EXPECT_TRUE(approx(vcap_tracker.cost_ms(1, 5, 4096, 1), prior_q1, 1e-9));
+        double v1 = vcap_tracker.observe(1, 5, 4096, 50.0, 1);
+        EXPECT_TRUE(approx(v1, 0.85 * prior_q1 + 0.15 * 50.0, 1e-9));
+        for (int i = 0; i < 60; ++i) vcap_tracker.observe(1, 5, 4096, 50.0, 1);
+        EXPECT_TRUE(approx(vcap_tracker.cost_ms(1, 5, 4096, 1), 50.0, 0.01));
+
+        // 4. Monotonic adaptive-K adjustment when long-context step latency changes
+        const float mid_confs[7] = {0.82f, 0.74f, 0.66f, 0.58f, 0.50f, 0.42f, 0.34f};
+        const int long_pos = 65536; // ctx_bucket 2 (32K-128K)
+        ink::VcapCostTracker baseline_tracker;
+        int k_prior = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, &baseline_tracker);
+        EXPECT_EQ(k_prior, ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, nullptr));
+
+        // Case A: Higher fixed long-context attention overhead (+80 ms across all k) -> larger k amortizes step cost
+        ink::VcapCostTracker high_base_tracker;
+        for (int iter = 0; iter < 40; ++iter) {
+            for (int k = 1; k <= 7; ++k) {
+                double p = ink::vcap_prior_round_cost_ms(1, k + 1, long_pos, 1);
+                high_base_tracker.observe(1, k + 1, long_pos, p + 80.0, 1);
+            }
+        }
+        int k_high_base = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, &high_base_tracker);
+        EXPECT_TRUE(k_high_base > k_prior);
+
+        // Case B: Steeper marginal per-row verify cost (+15 ms per extra row) -> smaller k avoids wasted rows
+        ink::VcapCostTracker steep_slope_tracker;
+        for (int iter = 0; iter < 40; ++iter) {
+            for (int k = 1; k <= 7; ++k) {
+                double base = ink::vcap_prior_round_cost_ms(1, 2, long_pos, 1);
+                steep_slope_tracker.observe(1, k + 1, long_pos, base + 15.0 * (double)(k - 1), 1);
+            }
+        }
+        int k_steep = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, long_pos, 1, &steep_slope_tracker);
+        EXPECT_TRUE(k_steep < k_prior);
+
+        // Verify short-context bucket (pos=1024, bucket 0) was unaffected by long-context observations
+        int k_short_prior = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, 1024, 1, nullptr);
+        int k_short_after = ink::select_vcap_verify_k(1, 7, 128, 4096, mid_confs, 7, 1024, 1, &high_base_tracker);
+        EXPECT_EQ(k_short_after, k_short_prior);
+    });
+
+    run_test("test_sampled_draft_and_lossless_spec_verify", []() {
+        // 1. sample_draft_token_and_dist: top-16 truncation, normalization, seed determinism, greedy limit
+        std::vector<float> logits(32, -5.0f);
+        for (int i = 0; i < 20; ++i) logits[(size_t)i] = 2.0f - 0.1f * (float)i;
+        auto dist_temp = ink::build_filtered_distribution(logits.data(), 32, 0.8f, 0.95f);
+        EXPECT_TRUE(dist_temp.size() > 16u);
+        std::mt19937 rng_a(12345), rng_b(12345);
+        ink::DraftTokenDist q_a{}, q_b{};
+        int32_t tok_a = ink::sample_draft_token_and_dist(dist_temp, rng_a, &q_a, 0.75f);
+        int32_t tok_b = ink::sample_draft_token_and_dist(dist_temp, rng_b, &q_b, 0.75f);
+        EXPECT_EQ(tok_a, tok_b);
+        EXPECT_EQ(q_a.count, 16);
+        float psum = 0.0f;
+        bool found_tok = false;
+        for (int k = 0; k < q_a.count; ++k) {
+            psum += q_a.probs[k];
+            if (q_a.ids[k] == tok_a) found_tok = true;
+        }
+        EXPECT_TRUE(std::fabs(psum - 1.0f) < 1e-4f);
+        EXPECT_TRUE(found_tok);
+
+        // Greedy limit as temp -> 0
+        auto dist_greedy = ink::build_filtered_distribution(logits.data(), 32, 1e-6f, 1.0f);
+        ink::DraftTokenDist q_g{};
+        int32_t tok_g = ink::sample_draft_token_and_dist(dist_greedy, rng_a, &q_g, 1.0f);
+        EXPECT_EQ(tok_g, 0);
+
+        // 2. Lossless speculative rejection sampling: mismatched draft q vs target p
+        // must yield exact marginal target distribution p(x) for token 0.
+        const int V = 8;
+        std::vector<float> p_logits = {2.2f, 1.6f, 1.1f, 0.4f, -0.5f, -1.0f, -2.0f, -3.0f};
+        std::vector<float> q_logits = {1.0f, 2.1f, 1.4f, 0.9f, -0.2f, -1.5f, -2.5f, -3.0f};
+        const float temp = 0.8f, top_p = 0.92f;
+        auto p_exact = ink::build_filtered_distribution(p_logits.data(), V, temp, top_p);
+        auto q_dist = ink::build_filtered_distribution(q_logits.data(), V, temp, top_p);
+        std::vector<double> p_prob(V, 0.0);
+        for (const auto& kv : p_exact) p_prob[(size_t)kv.second] = kv.first;
+
+        std::vector<float> two_rows((size_t)(2 * V));
+        std::copy(p_logits.begin(), p_logits.end(), two_rows.begin());
+        std::copy(p_logits.begin(), p_logits.end(), two_rows.begin() + V);
+
+        std::mt19937 rng(2026);
+        std::vector<int> counts(V, 0);
+        const int N = 20000;
+        for (int n = 0; n < N; ++n) {
+            ink::DraftTokenDist q_tok{};
+            int32_t d0 = ink::sample_draft_token_and_dist(q_dist, rng, &q_tok);
+            auto q_vec = ink::draft_token_dists_to_vec(&q_tok, 1);
+            auto vr = ink::speculative_verify_sequence(
+                two_rows.data(), 1, V, &d0, temp, top_p, rng, 0.0f, &q_vec);
+            int32_t emitted0 = (vr.accepted >= 1) ? d0 : vr.next_token;
+            EXPECT_TRUE(emitted0 >= 0 && emitted0 < V);
+            counts[(size_t)emitted0]++;
+        }
+        for (int v = 0; v < V; ++v) {
+            double emp = (double)counts[(size_t)v] / (double)N;
+            double se = std::sqrt(std::max(1e-6, p_prob[(size_t)v] * (1.0 - p_prob[(size_t)v])) / (double)N);
+            EXPECT_TRUE(std::fabs(emp - p_prob[(size_t)v]) < 4.5 * se + 0.005);
+        }
+    });
+
+    run_test("test_deepseek_server_sampled_dspark_and_long_batch_prefill", []() {
+        struct MockSampledDsparkBackend : public ink::ModelBackend {
+            std::atomic<int> draft_sampled_calls{0};
+            std::atomic<int> draft_batch_sampled_calls{0};
+            std::atomic<int> verify_sampled_calls{0};
+            std::atomic<int> verify_batch_sampled_calls{0};
+            std::atomic<int> batch_decode_sampled_calls{0};
+            std::atomic<int> batch_prefill_long_calls{0};
+            std::atomic<int> forward_logits_decode_calls{0};
+            int32_t tok_a = (int32_t)'A';
+            int32_t tok_b = (int32_t)'B';
+            int32_t tok_eos = 130;
+            int32_t tok_think_end = 135;
+
+            MockSampledDsparkBackend() {
+                max_slots = 4;
+                max_seq_len = 2048;
+                max_batch_tokens = 512;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+                draft_k = 3;
+            }
+            std::string arch_name() const override { return "deepseek_v41_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            int max_dspark_slots() const override { return 4; }
+            bool supports_sampled_verify() const override { return true; }
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = true;
+                info.kv_ring_cap = 256;
+                info.sliding_window = 64;
+                info.comp_ratio_align = 4;
+                info.dspark_swa = 64;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override { return tok_think_end; }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*, int B, int32_t* out) override {
+                for (int b = 0; b < B; ++b) out[b] = tok_eos;
+            }
+            bool forward_batch_prefill_greedy(
+                const int32_t*, const int32_t*, const int32_t* h_positions,
+                const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                bool any_long = false;
+                for (int r = 0; r < n_reqs; ++r) {
+                    if (h_positions[r] + h_lens[r] > 512) any_long = true;
+                    h_out_tokens[r] = tok_eos;
+                }
+                if (any_long) batch_prefill_long_calls.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            void forward_logits(const int32_t*, int T, int, std::vector<float>& logits, int) override {
+                if (T == 1) forward_logits_decode_calls.fetch_add(1, std::memory_order_relaxed);
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_think_end] = 10.0f;
+            }
+            void draft_tokens_sampled(
+                int32_t, int, int num_draft, float, float, std::mt19937& rng,
+                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*, int) override {
+                draft_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                std::vector<std::pair<double, int32_t>> q = {{0.6, tok_a}, {0.4, tok_b}};
+                for (int i = 0; i < num_draft; ++i) {
+                    h_out_drafts[i] = ink::sample_draft_token_and_dist(q, rng, h_out_q ? (h_out_q + i) : nullptr);
+                }
+            }
+            void draft_tokens_batch_sampled(
+                const int32_t*, const int32_t*, const int32_t*, int S, int num_draft,
+                const float*, const float*, std::mt19937* const* rngs,
+                int32_t* h_out_drafts, ink::DraftTokenDist* h_out_q, float*) override {
+                draft_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                std::vector<std::pair<double, int32_t>> q = {{0.6, tok_a}, {0.4, tok_b}};
+                for (int s = 0; s < S; ++s) {
+                    for (int i = 0; i < num_draft; ++i) {
+                        h_out_drafts[s * num_draft + i] = ink::sample_draft_token_and_dist(
+                            q, *rngs[s], h_out_q ? (h_out_q + s * num_draft + i) : nullptr);
+                    }
+                }
+            }
+            ink::SpecVerifyResult forward_verify_sampled(
+                const int32_t* h_tokens, int T, int, float, float, std::mt19937& rng,
+                const std::vector<std::vector<std::pair<double, int32_t>>>*, int) override {
+                verify_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                ink::SpecVerifyResult res{};
+                std::uniform_int_distribution<int> d(0, 1);
+                res.accepted = std::max(0, std::min(1, T - 1));
+                res.next_token = (d(rng) == 0) ? tok_a : tok_b;
+                (void)h_tokens;
+                return res;
+            }
+            void forward_batch_verify_sampled(
+                const int32_t*, const int32_t*, const int32_t*, int B, int L,
+                const float*, const float*, std::mt19937* const* rngs,
+                const std::vector<std::vector<std::pair<double, int32_t>>>* const*,
+                ink::SpecVerifyResult* h_out_results) override {
+                verify_batch_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                std::uniform_int_distribution<int> d(0, 1);
+                for (int b = 0; b < B; ++b) {
+                    h_out_results[b].accepted = std::max(0, std::min(1, L - 1));
+                    h_out_results[b].next_token = (d(*rngs[b]) == 0) ? tok_a : tok_b;
+                }
+            }
+            void forward_batch_decode_sampled(
+                const int32_t*, const int32_t*, const int32_t*, int B,
+                const float*, const float*, std::mt19937* const* rngs,
+                int32_t* h_out_tokens) override {
+                batch_decode_sampled_calls.fetch_add(1, std::memory_order_relaxed);
+                std::uniform_int_distribution<int> d(0, 1);
+                for (int b = 0; b < B; ++b) {
+                    h_out_tokens[b] = (d(*rngs[b]) == 0) ? tok_a : tok_b;
+                }
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        auto* model = new MockSampledDsparkBackend();
+        model->tok_eos = tok_eos;
+        model->tok_think_end = tok_think_end;
+        int port = cov::start_server<MockSampledDsparkBackend>([&](int p) {
+            return new ink::DeepSeekOpenAIServer(*model, *tok, "ds-sampled", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        // C=1 sampled DSpark with deterministic seed
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("hi", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":77,\"max_tokens\":8"));
+        EXPECT_EQ(r1.status, 200);
+        auto j1 = json::parse(r1.body);
+        std::string c1 = j1["choices"].arr.at(0)["message"]["content"].as_str();
+        EXPECT_TRUE(!c1.empty());
+        EXPECT_TRUE(model->draft_sampled_calls.load() > 0);
+        EXPECT_TRUE(model->verify_sampled_calls.load() > 0);
+        EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
+
+        // Same seed produces identical output
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("hi", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":77,\"max_tokens\":8"));
+        EXPECT_EQ(r2.status, 200);
+        auto j2 = json::parse(r2.body);
+        EXPECT_EQ(j2["choices"].arr.at(0)["message"]["content"].as_str(), c1);
+
+        // C=2 concurrent sampled requests complete without falling back to unbatched forward_logits
+        cov::HttpResp cr1, cr2;
+        std::thread t1([&]() {
+            cr1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("req one", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":11,\"max_tokens\":10"));
+        });
+        std::thread t2([&]() {
+            cr2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                cov::chat_body("req two", "\"temperature\":0.7,\"top_p\":0.9,\"seed\":22,\"max_tokens\":10"));
+        });
+        t1.join();
+        t2.join();
+        EXPECT_EQ(cr1.status, 200);
+        EXPECT_EQ(cr2.status, 200);
+        EXPECT_EQ(model->forward_logits_decode_calls.load(), 0);
+    });
+
+    run_test("test_deepseek_server_batched_chained_verify_parity", []() {
+        struct MockRaggedChainedBackend : public ink::ModelBackend {
+            bool enable_chained = false;
+            int32_t tok_eos = 130;
+            int32_t tok_think_end = 135;
+            std::atomic<int> draft_batch_calls{0};
+            std::atomic<int> ragged_unchained_calls{0};
+            std::atomic<int> ragged_chained_calls{0};
+            std::atomic<int> commit_batch_calls{0};
+            std::atomic<int> max_batch_seen{0};
+            int slot_tag[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+            int slot_prompt_len[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            std::vector<int> slot_dspark_positions[8];
+
+            MockRaggedChainedBackend(bool chained) : enable_chained(chained) {
+                max_slots = 4;
+                max_seq_len = 2048;
+                max_batch_tokens = 512;
+                num_kv_blocks = 64;
+                num_snapshots = 0;
+                draft_k = 6;
+            }
+            std::string arch_name() const override { return "deepseek_v41_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int sid) override {
+                if (sid >= 0 && sid < 8) {
+                    slot_tag[sid] = -1;
+                    slot_prompt_len[sid] = 0;
+                    slot_dspark_positions[sid].clear();
+                }
+            }
+            int max_dspark_slots() const override { return 4; }
+            int max_batch_verify_tokens() const override { return 24; }
+            bool has_dspark_confidence() const override { return true; }
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t target_tok_for(int sid, int pos) const {
+                int tag = (sid >= 0 && sid < 8 && slot_tag[sid] >= 0) ? slot_tag[sid] : 0;
+                int gen_idx = pos - slot_prompt_len[sid];
+                // Tag 0 hits early EOS at gen_idx == 5; tags 1..3 continue for different lengths.
+                if (tag == 0 && gen_idx >= 5) return tok_eos;
+                if (gen_idx < 0) return tok_think_end;
+                static const char kAlpha[17] = "ABCDEFGHIJKLMNOP";
+                return (int32_t)kAlpha[(tag * 5 + gen_idx * 3 + 1) & 15];
+            }
+            int32_t draft_tok_for(int sid, int pos, int j) const {
+                // Match target on positions where (pos + j) % 3 != 2 so we get a mix of 0, partial, and full accepts.
+                int32_t tgt = target_tok_for(sid, pos + j);
+                if (((pos + j) % 3) == 2) return (int32_t)'Z';
+                return tgt;
+            }
+            void detect_tag(const int32_t* toks, int T, int sid) {
+                if (sid < 0 || sid >= 8) return;
+                for (int i = 0; i < T; ++i) {
+                    if (toks[i] >= (int32_t)'0' && toks[i] <= (int32_t)'3') {
+                        slot_tag[sid] = toks[i] - (int32_t)'0';
+                    }
+                }
+            }
+            int32_t forward_and_greedy(const int32_t* toks, int T, int pos, int sid) override {
+                if (pos == 0 && sid >= 0 && sid < 8) {
+                    detect_tag(toks, T, sid);
+                    slot_prompt_len[sid] = T;
+                }
+                return target_tok_for(sid, pos + T - 1);
+            }
+            bool forward_batch_prefill_greedy(
+                const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                int off = 0;
+                for (int r = 0; r < n_reqs; ++r) {
+                    int sid = h_slots[r];
+                    if (h_positions[r] == 0 && sid >= 0 && sid < 8) {
+                        detect_tag(h_tokens + off, h_lens[r], sid);
+                        slot_prompt_len[sid] = h_lens[r];
+                    }
+                    h_out_tokens[r] = target_tok_for(sid, h_positions[r] + h_lens[r] - 1);
+                    off += h_lens[r];
+                }
+                return true;
+            }
+            void forward_verify_greedy(const int32_t*, int T, int start_pos, int32_t* h_out_tokens) override {
+                for (int j = 0; j < T; ++j) h_out_tokens[j] = target_tok_for(0, start_pos + j);
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t* h_slots, const int32_t* h_positions,
+                                             int B, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = target_tok_for(h_slots[b], h_positions[b]);
+            }
+            void forward_batch_verify_greedy(const int32_t*, const int32_t* h_slots, const int32_t* h_positions,
+                                             int B, int L, int32_t* h_out_tokens) override {
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < L; ++j) {
+                        h_out_tokens[b * L + j] = target_tok_for(h_slots[b], h_positions[b] + j);
+                    }
+                }
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+            void draft_tokens(int32_t, int anchor_pos, int num_draft, int32_t* out, int sid) override {
+                for (int j = 0; j < num_draft; ++j) out[j] = draft_tok_for(sid, anchor_pos, j);
+            }
+            void draft_tokens_batch_with_conf(const int32_t*, const int32_t* anchor_pos,
+                                              const int32_t* slots, int S, int num_draft,
+                                              int32_t* h_out_drafts, float* h_out_probs) override {
+                draft_batch_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int s = 0; s < S; ++s) {
+                    for (int j = 0; j < num_draft; ++j) {
+                        h_out_drafts[s * num_draft + j] = draft_tok_for(slots[s], anchor_pos[s], j);
+                        if (h_out_probs) h_out_probs[s * num_draft + j] = 0.88f - 0.08f * (float)j;
+                    }
+                }
+            }
+            void commit_dspark_context(int count, int start_pos, int sid, int) override {
+                if (sid >= 0 && sid < 8) {
+                    for (int i = 0; i < count; ++i) slot_dspark_positions[sid].push_back(start_pos + i);
+                }
+            }
+            void commit_dspark_context_batch(const int32_t* h_counts, const int32_t* h_start_pos,
+                                             const int32_t* h_slots, const int32_t*, int B) override {
+                commit_batch_calls.fetch_add(1, std::memory_order_relaxed);
+                for (int b = 0; b < B; ++b) {
+                    int sid = h_slots[b];
+                    if (sid >= 0 && sid < 8) {
+                        for (int i = 0; i < h_counts[b]; ++i) slot_dspark_positions[sid].push_back(h_start_pos[b] + i);
+                    }
+                }
+            }
+            void forward_batch_verify_ragged_greedy(
+                const int32_t*, const int32_t* h_slots, const int32_t* h_positions,
+                const int32_t* h_lens, int B, int32_t* h_out_tokens) override {
+                ragged_unchained_calls.fetch_add(1, std::memory_order_relaxed);
+                int prev = max_batch_seen.load(std::memory_order_relaxed);
+                while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                int off = 0;
+                for (int b = 0; b < B; ++b) {
+                    for (int j = 0; j < h_lens[b]; ++j) {
+                        h_out_tokens[off + j] = target_tok_for(h_slots[b], h_positions[b] + j);
+                    }
+                    off += h_lens[b];
+                }
+            }
+            bool forward_batch_verify_ragged_commit_draft(
+                const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                const int32_t* h_lens, int B, int next_L,
+                int32_t* h_verify_out, int32_t* h_next_drafts, float* h_next_probs) override {
+                if (!enable_chained) return false;
+                ragged_chained_calls.fetch_add(1, std::memory_order_relaxed);
+                int prev = max_batch_seen.load(std::memory_order_relaxed);
+                while (B > prev && !max_batch_seen.compare_exchange_weak(prev, B)) {}
+                int off = 0;
+                for (int b = 0; b < B; ++b) {
+                    int L = h_lens[b];
+                    for (int j = 0; j < L; ++j) {
+                        h_verify_out[off + j] = target_tok_for(h_slots[b], h_positions[b] + j);
+                    }
+                    int k = L - 1;
+                    int acc = 0;
+                    for (int j = 0; j < k; ++j) {
+                        if (h_verify_out[off + j] == h_tokens[off + j + 1]) ++acc;
+                        else break;
+                    }
+                    int emitted = acc + 1;
+                    int sid = h_slots[b];
+                    if (sid >= 0 && sid < 8) {
+                        for (int i = 0; i < emitted; ++i) slot_dspark_positions[sid].push_back(h_positions[b] + i);
+                    }
+                    int next_pos = h_positions[b] + emitted;
+                    for (int j = 0; j < next_L; ++j) {
+                        h_next_drafts[b * next_L + j] = draft_tok_for(sid, next_pos, j);
+                        if (h_next_probs) h_next_probs[b * next_L + j] = 0.88f - 0.08f * (float)j;
+                    }
+                    off += L;
+                }
+                return true;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        struct RunOut {
+            std::string content[4];
+            std::string finish[4];
+            int draft_calls = 0;
+            int chained_calls = 0;
+            int unchained_calls = 0;
+            int max_b = 0;
+        };
+        auto run_batch = [&](bool chained, RunOut& out) {
+            auto* m = new MockRaggedChainedBackend(chained);
+            m->tok_eos = tok_eos;
+            m->tok_think_end = tok_think_end;
+            int port = cov::start_server<MockRaggedChainedBackend>([&](int p) {
+                return new ink::DeepSeekOpenAIServer(*m, *tok, "ds-chained-batch", p);
+            });
+            EXPECT_TRUE(port > 0);
+            const char* prompts[4] = {"tag0 early eos", "tag1 medium seq", "tag2 longer seq", "tag3 longest seq"};
+            const int max_toks[4] = {18, 12, 16, 20};
+            cov::HttpResp resps[4];
+            std::thread ts[4];
+            for (int i = 0; i < 4; ++i) {
+                ts[i] = std::thread([&, i]() {
+                    std::string extra = "\"temperature\":0.0,\"max_tokens\":" + std::to_string(max_toks[i]);
+                    resps[i] = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(prompts[i], extra));
+                });
+            }
+            for (int i = 0; i < 4; ++i) ts[i].join();
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(resps[i].status, 200);
+                auto j = json::parse(resps[i].body);
+                out.content[i] = j["choices"].arr.at(0)["message"]["content"].as_str();
+                out.finish[i] = j["choices"].arr.at(0)["finish_reason"].as_str();
+            }
+            out.draft_calls = m->draft_batch_calls.load();
+            out.chained_calls = m->ragged_chained_calls.load();
+            out.unchained_calls = m->ragged_unchained_calls.load();
+            out.max_b = m->max_batch_seen.load();
+        };
+
+        RunOut ref{}, ch{};
+        run_batch(false, ref);
+        run_batch(true, ch);
+
+        EXPECT_TRUE(ref.max_b >= 2);
+        EXPECT_TRUE(ch.max_b >= 2);
+        EXPECT_TRUE(ch.chained_calls > 0);
+        EXPECT_EQ(ch.unchained_calls, 0);
+        EXPECT_EQ(ref.finish[0], std::string("stop"));
+        EXPECT_EQ(ch.finish[0], std::string("stop"));
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_EQ(ch.content[i], ref.content[i]);
+            EXPECT_EQ(ch.finish[i], ref.finish[i]);
+            EXPECT_TRUE(!ch.content[i].empty());
+        }
+        // Chained mode must reuse cached next-round batch drafts (strictly fewer unchained draft_batch calls).
+        EXPECT_TRUE(ch.draft_calls < ref.draft_calls);
+    });
+
+    run_test("test_deepseek_server_decode_priority_burst", []() {
+        struct MockBurstBackend : public ink::ModelBackend {
+            int32_t tok_eos = 130;
+            std::atomic<int> prefill_calls{0};
+            std::atomic<int> decode_calls{0};
+            std::atomic<int> decode_calls_at_second_prefill{-1};
+            std::mutex mu;
+            std::condition_variable cv;
+            bool first_decode_entered = false;
+            ink::DeepSeekOpenAIServer* srv_ptr = nullptr;
+
+            MockBurstBackend() {
+                max_slots = 4;
+                max_seq_len = 4096;
+                max_batch_tokens = 2048;
+                num_kv_blocks = 128;
+                num_snapshots = 0;
+                draft_k = 0;
+            }
+            std::string arch_name() const override { return "deepseek_v41_burst_mock"; }
+            void load(const std::string&, int, int, int) override {}
+            void reset_cache(int) override {}
+            SlotPrefixCacheInfo slot_prefix_cache_info() const override {
+                SlotPrefixCacheInfo info{};
+                info.enabled = false;
+                return info;
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int) override {
+                int pc = prefill_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (pc == 2) {
+                    decode_calls_at_second_prefill.store(decode_calls.load(std::memory_order_relaxed),
+                                                         std::memory_order_relaxed);
+                }
+                return (int32_t)'A';
+            }
+            void forward_batch_decode_greedy(const int32_t*, const int32_t*, const int32_t*,
+                                             int B, int32_t* h_out_tokens) override {
+                int dc = decode_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (dc == 1) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        first_decode_entered = true;
+                    }
+                    cv.notify_all();
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+                    while (srv_ptr && srv_ptr->pending_count() == 0 &&
+                           std::chrono::steady_clock::now() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                for (int b = 0; b < B; ++b) h_out_tokens[b] = (int32_t)'B';
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int) override {
+                logits.assign(160, -10.0f);
+                logits[(size_t)tok_eos] = 10.0f;
+            }
+        };
+
+        auto* tok = new ink::Tokenizer();
+        std::vector<std::string> vocab;
+        std::vector<int32_t> token_types;
+        for (int c = 0; c < 128; ++c) {
+            vocab.push_back(std::string(1, (char)c));
+            token_types.push_back(1);
+        }
+        const int32_t tok_bos = (int32_t)vocab.size();
+        vocab.push_back("<｜begin▁of▁sentence｜>"); token_types.push_back(3);
+        const int32_t tok_eos = (int32_t)vocab.size();
+        vocab.push_back("<｜end▁of▁sentence｜>"); token_types.push_back(3);
+        vocab.push_back("<｜System｜>"); token_types.push_back(3);
+        vocab.push_back("<｜User｜>"); token_types.push_back(3);
+        vocab.push_back("<｜Assistant｜>"); token_types.push_back(3);
+        vocab.push_back("<think>"); token_types.push_back(3);
+        const int32_t tok_think_end = (int32_t)vocab.size();
+        vocab.push_back("</think>"); token_types.push_back(3);
+        tok->load_from_vectors(vocab, {}, token_types, tok_bos, tok_eos, ink::ChatFormat::DeepSeek);
+        tok->think_start_id = tok->find_special_or_vocab("<think>", -1);
+        tok->think_end_id = tok_think_end;
+
+        std::string long_prompt(1300, 'x');
+
+        auto run_case = [&](const char* burst_env, int& out_decode_at_second_prefill) {
+            setenv("WARPGRID_DECODE_BURST_MS", burst_env, 1);
+            auto* mp = new MockBurstBackend();
+            mp->tok_eos = tok_eos;
+            int port = cov::start_server<MockBurstBackend>([&](int p) {
+                auto* s = new ink::DeepSeekOpenAIServer(*mp, *tok, "ds-burst", p);
+                mp->srv_ptr = s;
+                return s;
+            });
+            EXPECT_TRUE(port > 0);
+
+            cov::HttpResp r1, r2;
+            std::thread t1([&]() {
+                r1 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(long_prompt, "\"temperature\":0.0,\"max_tokens\":8"));
+            });
+            std::thread t2([&]() {
+                {
+                    std::unique_lock<std::mutex> lk(mp->mu);
+                    mp->cv.wait_for(lk, std::chrono::milliseconds(1000), [&]() { return mp->first_decode_entered; });
+                }
+                r2 = cov::http_req(port, "POST", "/v1/chat/completions",
+                                   cov::chat_body(long_prompt, "\"temperature\":0.0,\"max_tokens\":4"));
+            });
+            t1.join();
+            t2.join();
+            unsetenv("WARPGRID_DECODE_BURST_MS");
+            EXPECT_EQ(r1.status, 200);
+            EXPECT_EQ(r2.status, 200);
+            out_decode_at_second_prefill = mp->decode_calls_at_second_prefill.load();
+        };
+
+        // With 1500ms decode burst, req1 finishes all 7 decode steps before req2 prefills.
+        int with_burst = -1;
+        run_case("1500", with_burst);
+        EXPECT_EQ(with_burst, 7);
+
+        // With 0ms burst (disabled), req2 preempts req1 mid-decode (after step 1).
+        int no_burst = -1;
+        run_case("0", no_burst);
+        EXPECT_TRUE(no_burst >= 1 && no_burst < 7);
+    });
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -50,6 +50,11 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#endif
+#if defined(_WIN32)
+#include <malloc.h>
 #endif
 
 namespace ink::hw {
@@ -57,8 +62,13 @@ namespace ink::hw {
 inline void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __yield();
 #elif defined(__aarch64__)
     asm volatile("yield");
+#elif defined(__riscv)
+    // RISC-V Zihintpause `pause` hint (decodes as a harmless fence NOP on cores without Zihintpause).
+    asm volatile(".insn i 0x0F, 0, x0, x0, 0x010" ::: "memory");
 #else
     std::this_thread::yield();
 #endif
@@ -98,6 +108,11 @@ struct CpuTopology {
     int physical_p_cores = 0;
     int physical_e_cores = 0;
 
+    int physical_cores() const {
+        const int pc = physical_p_cores + physical_e_cores;
+        return pc > 0 ? pc : static_cast<int>(cores.size());
+    }
+
     int recommended_compute_threads() const {
         if (!p_primary_cpus.empty() || !p_smt_cpus.empty()) {
             if (is_hybrid) {
@@ -130,6 +145,85 @@ struct CpuTopology {
         return std::string(buf);
     }
 };
+
+enum class PortableSocClass : uint8_t {
+    GenericDesktop = 0,
+    SnapdragonX = 1,       // Qualcomm Oryon laptop/desktop ARM64 (Windows/Linux)
+    SnapdragonMobile = 2,  // Qualcomm Snapdragon 8 Gen x / 8 Elite (Prime+Perf+Eff)
+    ArmBigLittleSbc = 3,   // ARM64 Big.LITTLE SBC / Mobile (RK3588, RPi 5, Tensor, Dimensity)
+    RiscvRvvBoard = 4,     // RISC-V 64-bit Vector 1.0 SBC/Workstation (SpacemiT K1, SG2044, P670)
+    RiscvScalarBoard = 5,  // RISC-V 64-bit scalar rv64gc board (JH7110 / VisionFive 2)
+};
+
+inline const char* portable_soc_class_name(PortableSocClass c) {
+    switch (c) {
+        case PortableSocClass::SnapdragonX: return "snapdragon-x";
+        case PortableSocClass::SnapdragonMobile: return "snapdragon-mobile";
+        case PortableSocClass::ArmBigLittleSbc: return "arm-big-little-sbc";
+        case PortableSocClass::RiscvRvvBoard: return "riscv-rvv";
+        case PortableSocClass::RiscvScalarBoard: return "riscv-scalar";
+        default: return "generic";
+    }
+}
+
+struct PortableDevicePlan {
+    PortableSocClass soc_class = PortableSocClass::GenericDesktop;
+    int recommended_decode_threads = 1;
+    int recommended_prefill_threads = 1;
+    bool prefer_uma_zero_copy = false;
+    bool thermal_cap_efficiency_cores = false;
+};
+
+// Pure-function portable device planner (unit-testable across Snapdragon X, Snapdragon 8 Elite,
+// ARM Big.LITTLE SBCs, and RISC-V RVV/scalar boards).
+inline PortableDevicePlan classify_portable_soc_profile(
+    const std::string& arch_name,
+    const std::string& cpu_brand_or_model,
+    const CpuTopology& topo,
+    bool has_rvv_vector = false) {
+    PortableDevicePlan plan;
+    std::string low_arch = arch_name;
+    std::string low_brand = cpu_brand_or_model;
+    for (char& ch : low_arch) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : low_brand) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+    const int p_cnt = std::max(1, topo.physical_p_cores > 0 ? topo.physical_p_cores : (int)topo.p_primary_cpus.size());
+    const int tot_cnt = std::max(1, (int)topo.cores.size());
+    plan.recommended_decode_threads = p_cnt;
+    plan.recommended_prefill_threads = topo.recommended_compute_threads();
+
+    if (low_arch.find("riscv") != std::string::npos) {
+        plan.soc_class = has_rvv_vector ? PortableSocClass::RiscvRvvBoard : PortableSocClass::RiscvScalarBoard;
+        plan.prefer_uma_zero_copy = true;
+        plan.recommended_decode_threads = p_cnt;
+        plan.recommended_prefill_threads = topo.is_hybrid ? p_cnt : tot_cnt;
+        return plan;
+    }
+
+    const bool is_arm = (low_arch.find("aarch64") != std::string::npos || low_arch.find("arm64") != std::string::npos);
+    if (is_arm) {
+        plan.prefer_uma_zero_copy = true;
+        if (low_brand.find("oryon") != std::string::npos || low_brand.find("snapdragon x") != std::string::npos ||
+            low_brand.find("x1e") != std::string::npos || low_brand.find("x1p") != std::string::npos) {
+            plan.soc_class = PortableSocClass::SnapdragonX;
+            plan.recommended_decode_threads = std::min(p_cnt, 8);
+            plan.recommended_prefill_threads = p_cnt;
+        } else if (low_brand.find("snapdragon") != std::string::npos || low_brand.find("qualcomm") != std::string::npos ||
+                   low_brand.find("sm8") != std::string::npos) {
+            plan.soc_class = PortableSocClass::SnapdragonMobile;
+            plan.recommended_decode_threads = std::min(p_cnt, 6);
+            plan.recommended_prefill_threads = p_cnt;
+            plan.thermal_cap_efficiency_cores = true;
+        } else if (topo.is_hybrid || low_brand.find("cortex") != std::string::npos ||
+                   low_brand.find("rk3588") != std::string::npos || low_brand.find("raspberry") != std::string::npos) {
+            plan.soc_class = PortableSocClass::ArmBigLittleSbc;
+            plan.recommended_decode_threads = p_cnt;
+            plan.recommended_prefill_threads = p_cnt;
+            plan.thermal_cap_efficiency_cores = topo.is_hybrid;
+        }
+    }
+    return plan;
+}
 
 // Parse Linux CPU list format like "0-1", "12-15", "0,2,4-5" into sorted unique CPU IDs.
 // Rejects malformed range tokens such as "-1" or "0-".
@@ -412,7 +506,17 @@ inline const CpuTopology& host_cpu_topology() {
     return kTopo;
 }
 
-// Pin calling thread to a specific logical CPU (Linux pthread_setaffinity_np; safe no-op elsewhere).
+#if defined(__linux__)
+inline bool set_current_thread_affinity(size_t sz, const cpu_set_t* set) {
+#if defined(__ANDROID__)
+    return ::sched_setaffinity(0, sz, set) == 0;
+#else
+    return ::pthread_setaffinity_np(::pthread_self(), sz, set) == 0;
+#endif
+}
+#endif
+
+// Pin calling thread to a specific logical CPU (Linux pthread_setaffinity_np / Android sched_setaffinity; safe no-op elsewhere).
 inline bool pin_current_thread(int cpu_id) {
 #if defined(__linux__)
     if (cpu_id < 0 || cpu_id >= 65536) return false;
@@ -420,7 +524,7 @@ inline bool pin_current_thread(int cpu_id) {
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(cpu_id, &set);
-        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        return set_current_thread_affinity(sizeof(set), &set);
     }
     const int ncpus = cpu_id + 1;
     cpu_set_t* set = CPU_ALLOC(ncpus);
@@ -428,7 +532,7 @@ inline bool pin_current_thread(int cpu_id) {
     const size_t sz = CPU_ALLOC_SIZE(ncpus);
     CPU_ZERO_S(sz, set);
     CPU_SET_S(static_cast<size_t>(cpu_id), sz, set);
-    const bool ok = (pthread_setaffinity_np(pthread_self(), sz, set) == 0);
+    const bool ok = set_current_thread_affinity(sz, set);
     CPU_FREE(set);
     return ok;
 #else
@@ -451,7 +555,7 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
         for (int c : cpu_ids) {
             if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
         }
-        return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
+        return set_current_thread_affinity(sizeof(set), &set);
     }
     const int ncpus = max_cpu + 1;
     cpu_set_t* set = CPU_ALLOC(ncpus);
@@ -461,7 +565,7 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
     for (int c : cpu_ids) {
         if (c >= 0 && c < ncpus) CPU_SET_S(static_cast<size_t>(c), sz, set);
     }
-    const bool ok = (pthread_setaffinity_np(pthread_self(), sz, set) == 0);
+    const bool ok = set_current_thread_affinity(sz, set);
     CPU_FREE(set);
     return ok;
 #else
@@ -471,8 +575,9 @@ inline bool pin_current_thread_set(const std::vector<int>& cpu_ids) {
 }
 
 // Query free explicit 2 MiB HugePages on Linux (per-NUMA node when numa_node >= 0, else global).
+// Disabled on Android where SELinux denies /sys/kernel/mm/hugepages and MAP_HUGETLB is unavailable to apps.
 inline uint64_t free_explicit_hugepages_2m(int numa_node = -1) {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     uint64_t free_hp = 0;
     if (numa_node >= 0) {
         const std::string npath = "/sys/devices/system/node/node" + std::to_string(numa_node) +
@@ -491,10 +596,11 @@ inline uint64_t free_explicit_hugepages_2m(int numa_node = -1) {
 }
 
 // Direct Linux SYS_mbind (32/64-bit ABI-safe nodemask supporting up to 1024 NUMA nodes, zero libnuma).
+// Disabled on Android where untrusted_app seccomp policies reject SYS_mbind with SIGSYS.
 // `preferred = true` uses MPOL_PREFERRED (1, safe with MAP_HUGETLB so TOCTOU races never SIGBUS);
 // `preferred = false` uses MPOL_BIND (2, strict local placement for anonymous fallback buffers).
 inline bool bind_memory_numa_node(void* ptr, size_t bytes, int numa_node, bool preferred = false) {
-#if defined(__linux__) && defined(SYS_mbind)
+#if defined(__linux__) && defined(SYS_mbind) && !defined(__ANDROID__)
     constexpr int kBitsPerLong = static_cast<int>(sizeof(unsigned long) * 8);
     constexpr int kMaxNodes = 1024;
     constexpr size_t kWords = (kMaxNodes + kBitsPerLong - 1) / kBitsPerLong;
@@ -613,6 +719,17 @@ public:
         (void)madvise(ptr_, alloc_bytes_, MADV_NOHUGEPAGE);
 #endif
         if (numa_node >= 0) numa_bound_ = bind_memory_numa_node(ptr_, alloc_bytes_, numa_node, /*preferred=*/false);
+#elif defined(_WIN32)
+        (void)prefer_hugepages;
+        void* p = _aligned_malloc(rounded, kHugePage2M);
+        if (!p) throw std::bad_alloc();
+        raw_ = p;
+        raw_bytes_ = rounded;
+        ptr_ = p;
+        size_ = bytes;
+        alloc_bytes_ = rounded;
+        kind_ = AllocKind::Aligned2MNoThp;
+        numa_node_ = numa_node;
 #else
         (void)prefer_hugepages;
         void* p = std::aligned_alloc(kHugePage2M, rounded);
@@ -631,6 +748,8 @@ public:
         if (raw_) {
 #if defined(__linux__)
             munmap(raw_, raw_bytes_);
+#elif defined(_WIN32)
+            _aligned_free(raw_);
 #else
             std::free(raw_);
 #endif

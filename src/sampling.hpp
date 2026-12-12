@@ -341,6 +341,76 @@ inline std::vector<std::vector<std::pair<double, int32_t>>> draft_token_dists_to
     return out;
 }
 
+inline int32_t sample_draft_token_and_dist(
+    const std::vector<std::pair<double, int32_t>>& dist,
+    std::mt19937& rng,
+    DraftTokenDist* out_q,
+    float pre_conf = 0.5f) {
+    if (dist.empty()) {
+        if (out_q) {
+            out_q->count = 0;
+            out_q->pre_conf = pre_conf;
+        }
+        return 0;
+    }
+    std::vector<std::pair<double, int32_t>> top;
+    top.reserve(std::min<size_t>(dist.size(), 16u));
+    for (const auto& kv : dist) {
+        if (kv.first > 0.0) top.push_back(kv);
+    }
+    if (top.empty()) {
+        int32_t fallback_id = dist[0].second;
+        if (out_q) {
+            out_q->count = 1;
+            out_q->probs[0] = 1.0f;
+            out_q->ids[0] = fallback_id;
+            out_q->pre_conf = pre_conf;
+        }
+        return fallback_id;
+    }
+    if (top.size() > 16u) {
+        std::partial_sort(top.begin(), top.begin() + 16, top.end(),
+                          [](const auto& a, const auto& b) {
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                          });
+        top.resize(16u);
+    }
+    double sum = 0.0;
+    for (const auto& kv : top) sum += kv.first;
+    if (sum > 0.0) {
+        double inv = 1.0 / sum;
+        for (auto& kv : top) kv.first *= inv;
+    }
+    if (out_q) {
+        out_q->count = (int32_t)top.size();
+        out_q->pre_conf = pre_conf;
+        for (size_t k = 0; k < top.size(); ++k) {
+            out_q->probs[k] = (float)top[k].first;
+            out_q->ids[k] = top[k].second;
+        }
+    }
+    // Sample from the exact float-rounded normalized distribution stored in DraftTokenDist
+    // so the draft distribution q(x) passed to speculative_verify_from_shards matches 100%.
+    double fsum = 0.0;
+    for (size_t k = 0; k < top.size(); ++k) {
+        double p = (double)(float)top[k].first;
+        top[k].first = p;
+        fsum += p;
+    }
+    if (fsum > 0.0) {
+        double inv = 1.0 / fsum;
+        for (auto& kv : top) kv.first *= inv;
+    }
+    std::uniform_real_distribution<double> udist(0.0, 1.0);
+    double u = udist(rng);
+    double cum = 0.0;
+    for (const auto& kv : top) {
+        cum += kv.first;
+        if (u < cum) return kv.second;
+    }
+    return top.back().second;
+}
+
 inline constexpr int kSampledVerifyMaxCand = 512;
 inline constexpr int kSampledVerifyMaxRows = 512;
 inline constexpr int kMaxDFlash2Slots = 64;
@@ -527,6 +597,27 @@ inline SamplingParams parse_sampling_params(
         p.dry_multiplier = 0.0f;
     }
     return p;
+}
+
+// Compute the effective thinking budget when reserving tokens for the final answer
+// inside the clamped completion window (prevents long reasoning chains from exhausting
+// max_seq_len / max_tokens and returning empty content).
+inline int compute_effective_thinking_budget(int requested_budget, int clamped_max_tokens,
+                                             int reserve_answer_tokens) {
+    const int req = std::max(0, requested_budget);
+    if (reserve_answer_tokens <= 0 || clamped_max_tokens <= 0) return req;
+    const int cap = (clamped_max_tokens > reserve_answer_tokens)
+                        ? (clamped_max_tokens - reserve_answer_tokens)
+                        : std::max(1, clamped_max_tokens / 4);
+    return (req > 0) ? std::min(req, cap) : cap;
+}
+
+inline int parse_reserve_answer_tokens(const json::Value& req, int default_reserve = 0) {
+    int reserve = std::max(0, default_reserve);
+    if (req.contains("reserve_answer_tokens") && req["reserve_answer_tokens"].is_number()) {
+        reserve = std::max(0, req["reserve_answer_tokens"].as_int(reserve));
+    }
+    return reserve;
 }
 
 inline bool can_use_speculative_slot(

@@ -1,7 +1,9 @@
 #pragma once
 #include "models/qwen4/config.hpp"
+#include "models/qwen4/loop_sidecar.hpp"
 #include "models/qwen4/cuda/dflash2.hpp"
 #include "models/qwen4/cuda/kernels.cuh"
+#include "models/qwen4/cuda/tier_manager.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "prefix_cache.hpp"
 #include "qwen4_expert_stream.hpp"
@@ -9,6 +11,7 @@
 #include "sampling.hpp"
 #include "tp_comm.hpp"
 #include "vision_preprocess.hpp"
+#include <array>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
@@ -27,6 +30,7 @@ struct RuntimeProfile;
 struct Qwen4Nvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
+    float global_scale = 1.0f;
     int N = 0;
     int K = 0;
 };
@@ -69,10 +73,17 @@ struct Qwen4PLEWeights {
     std::vector<uint8_t*> h_shard_ptrs;
     int64_t rows_per_shard = 1250028;
     float ngram_weight_scale = 1.0f;
-    std::vector<int64_t> h_multipliers;
-    std::vector<int64_t> h_head_vocab_sizes;
-    std::vector<int64_t> h_head_offsets;
     std::vector<SafetensorsFile::ResolvedSlice> shard_slices;
+
+    // NVMe / Host-RAM PLE mode (0 VRAM for 19.3 GiB FP8 n-gram shards)
+    bool nvme_mode = false;
+    int64_t h_layer_multipliers[3] = {0, 0, 0};
+    int64_t h_head_vocab_sizes[16] = {};
+    int64_t h_head_offsets[16] = {};
+    std::vector<std::string> shard_names;
+    std::vector<const uint8_t*> shard_mmaps;
+    std::vector<int64_t> shard_rows;
+    std::array<uint16_t, 256> fp8_to_bf16_lut{};
 };
 
 /**
@@ -301,21 +312,47 @@ public:
     int e_start_loc = 0;
     int e_count_loc = 256;
     std::string dflash2_dir;
+    std::string loop_sidecar_path;
+    std::string loop_mode = "auto";
+    Qwen4LoopSidecarHost loop_host;
+    Qwen4LoopStats loop_stats;
     bool use_cuda_graph = true;
     bool profile_stages = false;
     double load_time_s = 0.0; // recorded once by load() for the dashboard runtime profile
     bool fast_fp8 = false;
+    bool head_nvfp4 = false;
     bool draft_nvfp4 = false;
     bool batch_spec_enabled = true;
+    bool low_mem = false;
     bool hybrid_moe = false;
     bool no_hybrid_moe = false;
+    bool max_slots_explicit = false;
+    bool max_chunk_explicit = false;
     double vram_budget_gb = 0.0;
+    double ram_budget_gb = 0.0;
+    int cpu_threads = 0;
     bool stream_experts = false;
     /** Pre-gating prefetch of the next layer's experts while streaming; off by default, WARPGRID_Q4_STREAM_PREFETCH=1 turns it on. */
     bool stream_prefetch = false;
     /** Expert reads around the page cache (O_DIRECT) while streaming; WARPGRID_Q4_STREAM_DIRECT_IO=0 reads them buffered. */
     bool stream_direct_io = true;
     Qwen4ExpertStream xstream;
+
+    // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
+    bool checkpoint_moe_q3 = false;
+    bool dense_nvfp4_prequant = false;
+    bool nvme_embed_active = false;
+    bool nvme_ple_active = false;
+    const uint8_t* embed_mmap_ptr = nullptr;
+    uint16_t* h_embed_pinned = nullptr;
+    uint16_t* h_ple_pinned = nullptr;
+    __nv_bfloat16* d_nvfp4_dequant_scratch = nullptr;
+    static constexpr size_t kNvfp4DeqScratchElems = 8192ULL * 4096ULL; // 64 MiB max (covers [8192, 4096] & [256, 8192])
+    std::vector<std::array<int64_t, 2>> h_ple_tok_hist;
+    std::vector<std::array<int64_t, 2>> h_ple_tok_hist_pre;
+    std::vector<std::array<int64_t, 2>> h_snap_ple_tok_hist;
+    std::vector<int32_t> h_active_tokens;
+    Qwen4TierManager tier_mgr;
 
     // Weights
     __nv_bfloat16* embed_w = nullptr;       // [vocab, D]
@@ -340,6 +377,50 @@ public:
     std::vector<int> slot_saved_blocks;
     std::vector<cudaGraphExec_t> decode_graphs;
     std::vector<bool> decode_graph_ready;
+    struct LoopDecodeGraphs {
+        cudaGraphExec_t g0 = nullptr;       // Embed + Prelude + anchor + pre_snap + Pass 0 + syn1
+        cudaGraphExec_t g1 = nullptr;       // s_prev + p1_snap + restore pre + Entry[0] + Pass 1 + syn2
+        cudaGraphExec_t g2 = nullptr;       // s_prev + restore pre + Entry[1] + Pass 2
+        cudaGraphExec_t grestore = nullptr; // restore p1_snap
+        cudaGraphExec_t gcoda = nullptr;    // Coda + final HC + lm_head + argmax
+        bool ready = false;
+    };
+    std::vector<LoopDecodeGraphs> decode_loop_graphs;
+
+    struct LoopCoreSnap {
+        std::vector<__nv_bfloat16*> lin_conv;
+        std::vector<float*> lin_ssm;
+        std::vector<__nv_bfloat16*> qsa_tail;
+    };
+    std::vector<int> loop_core_lin_ids;
+    std::vector<int> loop_core_full_ids;
+    float* d_loop_entry_norm_s_w = nullptr;
+    float* d_loop_entry_norm_a_w = nullptr;
+    __nv_bfloat16* d_loop_entry_a = nullptr;
+    __nv_bfloat16* d_loop_entry_b = nullptr;
+    std::vector<float*> d_loop_entry_gs_tanh;
+    std::vector<float*> d_loop_entry_gm_eff;
+    std::vector<float*> d_loop_mixer_norm_w;
+    std::vector<__nv_bfloat16*> d_loop_mixer_a;
+    std::vector<__nv_bfloat16*> d_loop_mixer_b;
+    std::vector<std::vector<float*>> d_loop_mixer_g_eff;
+    std::vector<std::vector<float*>> d_loop_mixer_dk_eff;
+    __nv_bfloat16* d_loop_anchor = nullptr;
+    __nv_bfloat16* d_loop_s_prev = nullptr;
+    __nv_bfloat16* d_loop_out_adapt = nullptr;
+    float* d_loop_cat = nullptr;
+    float* d_loop_s_hat = nullptr;
+    float* d_loop_mid = nullptr;
+    float* d_loop_delta = nullptr;
+    float* d_loop_af_rms = nullptr;
+    float* d_loop_syndrome = nullptr;
+    uint8_t* d_loop_mask1 = nullptr;
+    uint8_t* d_loop_mask2 = nullptr;
+    std::vector<LoopCoreSnap> loop_pre_snaps;
+    std::vector<LoopCoreSnap> loop_p1_snaps;
+    std::vector<__nv_bfloat16*> loop_p1_k;
+    std::vector<__nv_bfloat16*> loop_p1_v;
+    std::vector<__nv_bfloat16*> loop_p1_idx_comp_k;
     std::vector<std::vector<cudaGraphExec_t>> verify_graphs;       // [slot][L=0..8]
     std::vector<std::vector<cudaGraphExec_t>> rollback_graphs;     // [slot][accepted_len=0..7]
     std::vector<std::vector<cudaGraphExec_t>> batch_verify_graphs; // [B=0..max_slots][L=0..8] dense
@@ -470,6 +551,7 @@ public:
 
     // Owned GPU allocations freed in destructor
     std::vector<void*> owned_allocs;
+    std::vector<void*> owned_host_allocs;
 
     ~Qwen4Model();
 
@@ -556,6 +638,9 @@ public:
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
+    void reset_loop_stats() { loop_stats.reset(); }
+    void print_loop_stats() const { loop_stats.print_summary("warpgrid-qwen4-cuda"); }
+    Qwen4LoopStats get_loop_stats() const { return loop_stats; }
     void run_tp_worker_loop();
     void shutdown_tp_workers();
 
@@ -567,7 +652,7 @@ public:
 
 private:
     void* gpu_alloc(size_t bytes);
-    Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K);
+    Qwen4Nvfp4Weight quantize_nvfp4(const __nv_bfloat16* w_bf16, int N, int K, bool force = false);
     Qwen4Mxfp8Weight quantize_mxfp8(const __nv_bfloat16* w_bf16, int N, int K);
     void gemm_mxfp8(int M, const Qwen4Mxfp8Weight& W, const __nv_bfloat16* A, __nv_bfloat16* C,
                     bool reuse_quant_x = false,
@@ -581,12 +666,26 @@ private:
     void linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                      const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                      const Qwen4Mxfp8Weight* B_mxfp8 = nullptr, bool reuse_quant_x = false);
+    void linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
+                               const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s);
+    void run_embed_lookup(const int32_t* h_tokens, int T);
+    void run_ple_ngram_lookup_single(const Qwen4PLEWeights& ple, const int32_t* h_tokens, int T, int slot_id);
+    void run_ple_ngram_lookup_batch(const Qwen4PLEWeights& ple, const int32_t* h_tokens, const int32_t* h_slots, int B, int L);
+    void run_moe_layer(int l, int T, cudaStream_t s);
     void forward_hidden(const int32_t* h_tokens, int T, int start_pos, int slot_id, bool save_verify_snaps = false);
     void forward_batch_hidden(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                               int B, int L, bool save_verify_snaps = false);
     void forward_batch_hidden_gpu(int B, int L, bool save_verify_snaps, bool all_dense_attn,
                                   const int32_t* h_slots = nullptr, const int32_t* h_positions = nullptr);
     void forward_decode_step_gpu(int slot_id);
+    void init_loop_sidecar();
+    void run_loop_entry(int T, int p_idx, const __nv_bfloat16* anchor, const __nv_bfloat16* s_prev, __nv_bfloat16* out);
+    void run_loop_mixer(int T, int p_idx, int m_idx, __nv_bfloat16* x, const __nv_bfloat16* m_prev);
+    void loop_cache_xfer_single(int slot_id, int start_pos, int T, bool is_restore, bool use_p1_snap, bool include_kv);
+    void loop_cache_xfer_dpos(int slot_id, bool is_restore, bool use_p1_snap, bool include_kv);
+    void loop_cache_xfer_batch(const int32_t* h_slots, const int32_t* h_positions, int B, int L,
+                               bool is_restore, bool use_p1_snap, bool include_kv);
+    void forward_decode_loop_segment_gpu(int slot_id, int seg_id);
     void forward_verify_step_gpu(int slot_id, int L);
     void forward_batch_decode_step_gpu(int B, bool all_dense_attn = true);
     void forward_batch_decode_step(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B);

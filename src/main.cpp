@@ -7,6 +7,8 @@
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
+#include "cuda/deepseek_v41_cuda.hpp"
+#include "deepseek_server.hpp"
 #endif
 #endif
 #include "lifecycle.hpp"
@@ -14,6 +16,7 @@
 #include "model_family.hpp"
 #include "prefill_scout.hpp"
 #include "server.hpp"
+#include "storage_preflight.hpp"
 #include "tokenizer.hpp"
 #include <chrono>
 #include <cstdio>
@@ -24,7 +27,14 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#if !defined(_WIN32)
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -48,7 +58,9 @@ struct GenericRunOptions {
     int max_chunk = 512;
     int max_slots = 8;
     int cpu_threads = 0;
+    int decode_threads = 0;
     bool cpu_pin = true;
+    bool prewarm_mmap = false;
     bool kv_int4 = false;
     bool kv_q8 = false;
     bool bench_mode = false;
@@ -63,6 +75,7 @@ struct GenericRunOptions {
     float default_dry_multiplier = 0.0f, default_dry_base = 0.0f;
     int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
     int default_thinking_budget = 0;
+    int default_reserve_answer_tokens = 0;
     bool verbose = false, loop_stop = true, dashboard = false;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
     bool loop_nudge = false;
@@ -74,6 +87,7 @@ struct GenericRunOptions {
     bool tp_force = false;            // --tp-force: override anti-straggler guard
     bool vulkan_kv_fp16 = false;
     bool prewarm = true;
+    int vk_prefill_min_t = 0;         // --vk-prefill-min-t <N>
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
     double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
@@ -82,6 +96,8 @@ struct GenericRunOptions {
     std::string draft_model_path;     // --draft-model <small.gguf>
     bool spec_ngram = false;          // --spec-ngram
     int draft_k = 0;                  // --draft-k <N>
+    std::string plugin_path;          // --plugin <lib.so|lib.dll>
+    std::string plugin_config;        // --plugin-config <str>
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -89,13 +105,16 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     ink::GenericTransformerModel model;
     model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
     model.n_threads = o.cpu_threads;
+    model.decode_threads = o.decode_threads;
     model.cpu_pin = o.cpu_pin;
+    model.prewarm_mmap = o.prewarm_mmap;
     model.use_vulkan = o.use_vulkan;
     model.vulkan_device = o.vulkan_device;
     model.vulkan_devices = o.vulkan_devices;
     model.tp_force = o.tp_force;
     model.vulkan_kv_fp16 = o.vulkan_kv_fp16;
     if (!o.prewarm) model.prewarm_threads = 0;
+    model.vk_prefill_min_t = o.vk_prefill_min_t;
     model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.ram_budget_gb = o.ram_budget_gb;
     model.kv_budget_gb = o.kv_budget_gb;
@@ -104,6 +123,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.draft_model_path = o.draft_model_path;
     model.spec_ngram = o.spec_ngram;
     model.draft_k = o.draft_k;
+    model.plugin_path = o.plugin_path;
+    model.plugin_config = o.plugin_config;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -241,7 +262,7 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
         o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
         o.dashboard_cors_origin, o.loop_action, o.loop_nudge, o.loop_tool_threshold,
-        o.default_top_k);
+        o.default_top_k, o.default_reserve_answer_tokens);
     server.run();
     return 0;
 }
@@ -258,7 +279,7 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
     };
     auto is_path_flag = [](const std::string& f) {
         return f == "--draft-model" || f == "--draft-vocab-file" || f == "--dflash2" ||
-               f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
+               f == "--loop-sidecar" || f == "--dump-imatrix" || f == "--calib-file" || f == "--ssd-cache";
     };
     for (size_t i = 0; i < in.size(); ++i) {
         if (is_path_flag(in[i]) && i + 1 < in.size()) {
@@ -290,7 +311,11 @@ static std::vector<std::string> normalize_path_flags(std::vector<std::string> in
 // stale env), otherwise fall back to the existing WARPGRID_API_KEY. Recomputes the flag from
 // the effective state so start and restart never persist a stale flag.
 static bool resolve_api_credentials(std::string& api_key) {
+#if !defined(_WIN32)
     if (!api_key.empty()) ::setenv("WARPGRID_API_KEY", api_key.c_str(), 1);
+#else
+    if (!api_key.empty()) _putenv_s("WARPGRID_API_KEY", api_key.c_str());
+#endif
     const char* env = std::getenv("WARPGRID_API_KEY");
     return env != nullptr && env[0] != '\0';
 }
@@ -309,6 +334,10 @@ static std::string self_exe_path() {
     char buf[4097];
     uint32_t size = sizeof(buf);
     if (_NSGetExecutablePath(buf, &size) == 0) return std::string(buf);
+#elif defined(_WIN32)
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::string(buf, n);
 #endif
     return "warpgrid";
 }
@@ -408,7 +437,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             }
             if (ok && !ink::wait_for_log_line(paths.log_file(), "Listening on", start_timeout_ms, launch_offset, pid)) {
                 fprintf(stderr, "Error: daemon started but did not bind port %d (see %s)\n", port, paths.log_file().c_str());
-                if (ink::pid_alive(pid)) ::kill(pid, SIGTERM);
+                if (ink::pid_alive(pid)) ink::terminate_pid(pid, false);
                 ink::remove_file_quiet(paths.state_file());
                 ink::remove_file_quiet(paths.pid_file());
                 return 1;
@@ -422,6 +451,10 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             printf("Started warpgrid (pid %d)\n", pid);
             return 0;
         }
+#if defined(_WIN32)
+        fprintf(stderr, "Error: daemon start is not supported on Windows; run warpgrid directly in foreground or via Start-Process\n");
+        return 1;
+#else
         ink::write_pid_file(paths.pid_file(), (int)getpid());
         instance_lock->close_child();
         instance_lock.reset();
@@ -434,6 +467,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         execv(exe.c_str(), re_argv_ptrs.data());
         fprintf(stderr, "Error: failed to exec warpgrid\n");
         _exit(1);
+#endif
     }
     if (cmd == "stop") {
         int pid = 0;
@@ -450,13 +484,13 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             ink::remove_file_quiet(paths.pid_file());
             return 1;
         }
-        ::kill(pid, SIGTERM);
+        ink::terminate_pid(pid, false);
         for (int i = 0; i < 50; ++i) {
             if (!ink::pid_alive(pid)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         if (ink::pid_alive(pid)) {
-            ::kill(pid, SIGKILL);
+            ink::terminate_pid(pid, true);
             for (int i = 0; i < 20; ++i) {
                 if (!ink::pid_alive(pid)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -535,12 +569,12 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
                 ink::remove_file_quiet(paths.pid_file());
                 return 1;
             }
-            ::kill(pid, SIGTERM);
+            ink::terminate_pid(pid, false);
             for (int i = 0; i < 50; ++i) {
                 if (!ink::pid_alive(pid)) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
-            if (ink::pid_alive(pid)) ::kill(pid, SIGKILL);
+            if (ink::pid_alive(pid)) ink::terminate_pid(pid, true);
             if (!ink::wait_for_confirmed_exit(pid, start_epoch, 5000)) {
                 fprintf(stderr, "Error: pid %d did not exit after SIGKILL (see instance %s)\n", pid, instance.c_str());
                 return 1;
@@ -581,7 +615,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             }
             if (ok && !ink::wait_for_log_line(paths.log_file(), "Listening on", start_timeout_ms, launch_offset, pid2)) {
                 fprintf(stderr, "Error: daemon started but did not bind port %d (see %s)\n", restart_port, paths.log_file().c_str());
-                if (ink::pid_alive(pid2)) ::kill(pid2, SIGTERM);
+                if (ink::pid_alive(pid2)) ink::terminate_pid(pid2, false);
                 ink::remove_file_quiet(paths.state_file());
                 ink::remove_file_quiet(paths.pid_file());
                 return 1;
@@ -595,6 +629,10 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
             printf("Restarted warpgrid (pid %d)\n", pid2);
             return 0;
         }
+#if defined(_WIN32)
+        fprintf(stderr, "Error: daemon restart is not supported on Windows; run warpgrid directly\n");
+        return 1;
+#else
         ink::write_pid_file(paths.pid_file(), (int)getpid());
         instance_lock->close_child();
         instance_lock.reset();
@@ -607,6 +645,7 @@ static int run_lifecycle(const std::string& cmd, int argc, char** argv) {
         execv(exe.c_str(), re_argv_ptrs.data());
         fprintf(stderr, "Error: failed to exec warpgrid\n");
         _exit(1);
+#endif
     }
     if (cmd == "logs") {
         if (!std::filesystem::exists(paths.log_file())) {
@@ -681,11 +720,17 @@ int main(int argc, char** argv) {
     bool use_vulkan = false;
     std::string vulkan_device;
     std::string vulkan_devices;
+    int vk_prefill_min_t = 0;
     bool tp_force = false;
     bool vulkan_kv_fp16 = false;
     bool prewarm = true;
     int cpu_threads = 0;
+    int decode_threads = 0;
     bool cpu_pin = true;
+    bool prewarm_mmap = false;
+    bool turbo_max = false;
+    std::string plugin_path;
+    std::string plugin_config;
     std::string cpu_isa = "auto";
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
@@ -698,6 +743,13 @@ int main(int argc, char** argv) {
     bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string dflash2_dir;
+    std::string dspark_path;
+    std::string engram_path;
+    float router_top_p = 1.0f;
+    int router_min_k = 0;
+    bool served_name_explicit = false;
+    std::string loop_sidecar_path;
+    std::string loop_mode = "auto";
     std::string dump_imatrix_path;
     std::string calib_file;
     std::string otlp_endpoint;
@@ -705,15 +757,16 @@ int main(int argc, char** argv) {
     float default_temp = ink::kDefaultTemperature;
     float default_top_p = ink::kDefaultTopP;
     int default_top_k = ink::kDefaultTopK;
-    bool default_temp_explicit = false;
-    bool default_top_p_explicit = false;
-    bool default_top_k_explicit = false;
+    [[maybe_unused]] bool default_temp_explicit = false;
+    [[maybe_unused]] bool default_top_p_explicit = false;
+    [[maybe_unused]] bool default_top_k_explicit = false;
     float default_min_p = ink::kDefaultMinP;
     float default_dry_multiplier = ink::kDefaultDryMultiplier;
     float default_dry_base = ink::kDefaultDryBase;
     int default_dry_allowed_length = ink::kDefaultDryAllowedLength;
     int default_dry_penalty_last_n = ink::kDefaultDryPenaltyLastN;
     int default_thinking_budget = 0;
+    int default_reserve_answer_tokens = 0;
     bool verbose = false;
     bool loop_stop = true;
     ink::LoopAction loop_action = ink::LoopAction::Stop;
@@ -731,7 +784,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
-        else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
+        else if (a == "--served-model-name" && i + 1 < argc) { served_name = argv[++i]; served_name_explicit = true; }
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) max_seq = std::stoi(argv[++i]);
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
@@ -745,6 +798,38 @@ int main(int argc, char** argv) {
         else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
+        else if (a == "--dspark" && i + 1 < argc) dspark_path = argv[++i];
+        else if ((a == "--engram" || a == "--ple") && i + 1 < argc) engram_path = argv[++i];
+        else if (a == "--router-top-p") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --router-top-p requires a float in (0.0, 1.0]\n");
+                return 1;
+            }
+            try { router_top_p = std::stof(argv[++i]); } catch (...) {
+                fprintf(stderr, "Error: --router-top-p must be a valid float in (0.0, 1.0]\n");
+                return 1;
+            }
+            if (!(router_top_p > 0.0f && router_top_p <= 1.0f)) {
+                fprintf(stderr, "Error: --router-top-p must be in (0.0, 1.0]\n");
+                return 1;
+            }
+        }
+        else if (a == "--router-min-k") {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: --router-min-k requires a non-negative integer\n");
+                return 1;
+            }
+            try { router_min_k = std::stoi(argv[++i]); } catch (...) {
+                fprintf(stderr, "Error: --router-min-k must be a valid non-negative integer\n");
+                return 1;
+            }
+            if (router_min_k < 0) {
+                fprintf(stderr, "Error: --router-min-k must be >= 0\n");
+                return 1;
+            }
+        }
+        else if (a == "--loop-sidecar" && i + 1 < argc) loop_sidecar_path = argv[++i];
+        else if (a == "--loop-mode" && i + 1 < argc) loop_mode = argv[++i];
         else if (a == "--dump-imatrix" && i + 1 < argc) dump_imatrix_path = argv[++i];
         else if (a == "--calib-file" && i + 1 < argc) calib_file = argv[++i];
         else if (a == "--otlp-endpoint" && i + 1 < argc) otlp_endpoint = argv[++i];
@@ -764,6 +849,7 @@ int main(int argc, char** argv) {
         else if (a == "--dry-allowed-length" && i + 1 < argc) default_dry_allowed_length = std::stoi(argv[++i]);
         else if (a == "--dry-penalty-last-n" && i + 1 < argc) default_dry_penalty_last_n = std::stoi(argv[++i]);
         else if (a == "--default-thinking-budget" && i + 1 < argc) default_thinking_budget = std::stoi(argv[++i]);
+        else if (a == "--reserve-answer-tokens" && i + 1 < argc) default_reserve_answer_tokens = std::max(0, std::stoi(argv[++i]));
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop" || a == "--no-loop-guard") loop_stop = false;
         else if (a == "--loop-nudge") loop_nudge = true;
@@ -800,13 +886,19 @@ int main(int argc, char** argv) {
         else if (a == "--vulkan") use_vulkan = true;
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
         else if (a == "--vulkan-devices" && i + 1 < argc) { vulkan_devices = argv[++i]; use_vulkan = true; }
+        else if (a == "--vk-prefill-min-t" && i + 1 < argc) vk_prefill_min_t = std::atoi(argv[++i]);
         else if (a == "--tp-force") tp_force = true;
         else if (a == "--vulkan-kv-fp16") { vulkan_kv_fp16 = true; use_vulkan = true; }
         else if (a == "--no-prewarm") prewarm = false;
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
+        else if (a == "--decode-threads" && i + 1 < argc) decode_threads = std::stoi(argv[++i]);
         else if (a == "--cpu-pin") cpu_pin = true;
         else if (a == "--no-cpu-pin") cpu_pin = false;
+        else if (a == "--prewarm-mmap") prewarm_mmap = true;
+        else if (a == "--turbo-max") turbo_max = true;
+        else if (a == "--plugin" && i + 1 < argc) plugin_path = argv[++i];
+        else if (a == "--plugin-config" && i + 1 < argc) plugin_config = argv[++i];
         else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
@@ -820,6 +912,12 @@ int main(int argc, char** argv) {
                     "  --max-chunk <N>        Prefill chunk size (default: 2048 for Qwen4, 512 otherwise)\n"
                     "  --max-slots <N>        Concurrent sequence slots (default: 4)\n"
                     "  --dflash2 <dir>        DFlash2 speculative drafter directory\n"
+                    "  --dspark <path>        DeepSeek-V4.1 DSpark speculative drafter path\n"
+                    "  --engram <path>        DeepSeek-V4.1 Engram sidecar GGUF path\n"
+                    "  --router-top-p <F>     DeepSeek-V4.1 MoE router top-p expert pruning in (0.0, 1.0] (default: 1.0 = off)\n"
+                    "  --router-min-k <N>     DeepSeek-V4.1 MoE router minimum active experts per token (default: 0)\n"
+                    "  --loop-sidecar <path>  Qwen4 Adaptive-Loop sidecar (.safetensors or directory)\n"
+                    "  --loop-mode <M>        Qwen4 loop mode: auto (default), t1, t2, t3\n"
                     "  --draft-k <N>          Speculative draft width (default: 5..7)\n"
                     "  --draft-nvfp4          Opt-in: quantize DFlash2 drafter + draft LM head to NVFP4 (keeps target lossless)\n"
                     "  --fast-fp8             Opt-in: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV\n"
@@ -836,11 +934,19 @@ int main(int argc, char** argv) {
                     "                         auto-probes BW/PCIe/ReBAR with anti-straggler guard (--tp-force overrides)\n"
                     "  --vulkan-kv-fp16       GGUF engine: keep the resident Vulkan KV in FP16 even when FP32 would fit\n"
                     "  --no-prewarm           GGUF engine: skip reading the model file into the page cache before loading\n"
+                    "  --vk-prefill-min-t <N> Prefill minimum token threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
+                    "  --reserve-answer-tokens <N> Reserve N tokens inside the completion window for final content after reasoning\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
-                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
+                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv\n"
+                    "  --cpu-threads <N>      CPU worker threads for prefill (0 = topology-aware auto)\n"
+                    "  --decode-threads <N>   Dedicated CPU worker threads for T=1 decode (0 = auto; capped for <=2.5 GiB models)\n"
                     "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
+                    "  --prewarm-mmap         Opt-in OS page prefetch (MADV_WILLNEED / PrefetchVirtualMemory) at load\n"
+                    "  --turbo-max            Windows Turbo Max mode: HIGH priority, disable EcoQoS throttling, 1ms timer\n"
+                    "  --plugin <lib>         Load C99 Accelerator / NPU plugin (.so / .dll) via WarpGrid Plugin ABI v1\n"
+                    "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
@@ -867,6 +973,18 @@ int main(int argc, char** argv) {
                         "       Rebuild with: make NO_CUDA=1 VULKAN=1\n");
         return 1;
     }
+#endif
+
+    if (!turbo_max) {
+        if (const char* env_tm = std::getenv("WARPGRID_TURBO_MAX"); env_tm && env_tm[0] == '1') {
+            turbo_max = true;
+        }
+    }
+#ifdef _WIN32
+    ink::win32::TurboMaxGuard win_turbo_guard;
+    if (turbo_max) win_turbo_guard.enable(false);
+#else
+    (void)turbo_max;
 #endif
 
     if (api_key.empty()) {
@@ -909,7 +1027,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool ds_tp_worker_no_model = (tp_size > 1 && tp_rank > 0 && model_dir.empty());
+    (void)ds_tp_worker_no_model;
+    (void)served_name_explicit;
+    (void)dspark_path;
+    (void)engram_path;
+    (void)router_top_p;
+    (void)router_min_k;
+#if !defined(WARPGRID_NO_CUDA) && !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+    if (!ds_tp_worker_no_model && model_dir.empty()) {
+#else
     if (model_dir.empty()) {
+#endif
         fprintf(stderr, "Usage: %s --model <snapshot_dir|model.gguf> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n"
                         "       GGUF / Qwen2-3 / DeepSeek-R1-Distill / Llama: [--kv-q8 | --kv-int4] [--cpu-threads N] [--prompt TEXT]\n", argv[0]);
         fprintf(stderr, "       [--ssd-cache <dir>[,<dir2>,...]] [--ssd-cache-gb 16]\n"
@@ -919,8 +1048,240 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    ink::storage::log_storage_preflight({model_dir, ssd_cache_dir});
+
     try {
 #if !defined(WARPGRID_NO_CUDA)
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        // Detect DeepSeek-V4.1 (EXL3 directory or GGUF with deepseek41 architecture, or TP worker without --model)
+        enum class Ds41Kind { None, Exl3, Gguf };
+        auto detect_ds41 = [&](const std::string& p) -> Ds41Kind {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            if (p.empty()) return ds_tp_worker_no_model ? Ds41Kind::Gguf : Ds41Kind::None;
+            if (!fs::exists(p, ec)) return Ds41Kind::None;
+            auto is_ds41_gguf = [](const std::string& gp) -> bool {
+                try {
+                    ink::GgufFile gf;
+                    gf.open(gp);
+                    std::string arch = gf.get_str("general.architecture", "");
+                    return arch == "deepseek41" || arch == "deepseek_v41";
+                } catch (...) {
+                    return false;
+                }
+            };
+            if (fs::is_regular_file(p, ec)) {
+                return is_ds41_gguf(p) ? Ds41Kind::Gguf : Ds41Kind::None;
+            }
+            if (fs::is_directory(p, ec)) {
+                auto cfg_path = fs::path(p) / "config.json";
+                if (fs::exists(cfg_path, ec)) {
+                    std::ifstream cf(cfg_path);
+                    if (cf) {
+                        std::string text((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+                        try {
+                            auto j = json::parse(text);
+                            bool is_ds41 = false;
+                            if (j.contains("model_type") && j["model_type"].as_str() == "deepseek_v41") is_ds41 = true;
+                            if (j.contains("architectures") && j["architectures"].is_array()) {
+                                for (const auto& a : j["architectures"].arr) {
+                                    if (a.as_str() == "DeepseekV41ForCausalLM") is_ds41 = true;
+                                }
+                            }
+                            bool is_exl3 = j.contains("quantization_config") &&
+                                           j["quantization_config"].contains("quant_method") &&
+                                           j["quantization_config"]["quant_method"].as_str() == "exl3";
+                            if (is_ds41 && is_exl3) return Ds41Kind::Exl3;
+                        } catch (...) {}
+                    }
+                    return Ds41Kind::None;
+                }
+                for (const auto& entry : fs::directory_iterator(p, ec)) {
+                    if (entry.is_regular_file(ec)) {
+                        std::string ep = entry.path().string();
+                        if (ep.size() >= 5) {
+                            std::string ext = ep.substr(ep.size() - 5);
+                            std::transform(ext.begin(), ext.end(), ext.begin(),
+                                           [](unsigned char c) { return (char)std::tolower(c); });
+                            if (ext == ".gguf" && is_ds41_gguf(ep)) return Ds41Kind::Gguf;
+                        }
+                    }
+                }
+            }
+            return Ds41Kind::None;
+        };
+
+        Ds41Kind ds_kind = detect_ds41(model_dir);
+        if (ds_kind != Ds41Kind::None) {
+            if (!served_name_explicit) served_name = "DeepSeek-V4.1-Flash";
+            auto ds = std::make_unique<ink::DeepSeekV41Model>();
+            ds->engram_path = engram_path;
+            ds->dspark_path = dspark_path;
+            ds->draft_k = (!dspark_path.empty() || (ds_kind == Ds41Kind::Exl3 && draft_k > 0))
+                              ? (draft_k > 0 ? draft_k : 5)
+                              : 0;
+            ds->tp_size = tp_size;
+            ds->tp_rank = tp_rank;
+            ds->tp_master = tp_master;
+            ds->router_top_p = router_top_p;
+            ds->router_min_k = router_min_k;
+            ds->load(model_dir, max_seq, max_chunk, max_slots);
+            if (tp_size > 1 && tp_rank > 0) {
+                ds->run_tp_worker();
+                return 0;
+            }
+            ink::Tokenizer tok;
+            if (ds_kind == Ds41Kind::Exl3) {
+                tok.load(model_dir + "/tokenizer.json");
+                tok.configure_deepseek_format();
+            } else {
+                ds->load_tokenizer(tok);
+            }
+
+            if (bench_prefill > 0) {
+                std::vector<int32_t> ptoks(bench_prefill);
+                for (int i = 0; i < bench_prefill; ++i) ptoks[i] = 1000 + (i % 5000);
+                ds->reset_cache();
+                if (profile_mode) { ds->reset_profile(); ds->profile_stages = true; }
+                auto t0 = std::chrono::steady_clock::now();
+                int pos = 0;
+                while (pos < bench_prefill) {
+                    int n = std::min(ds->max_batch_tokens, bench_prefill - pos);
+                    ds->forward_and_greedy(ptoks.data() + pos, n, pos);
+                    pos += n;
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                if (profile_mode) { ds->print_profile(); ds->profile_stages = false; }
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
+                       bench_prefill, ds->max_batch_tokens, s, bench_prefill / s);
+                return 0;
+            }
+
+            if (bench_mode) {
+                json::Value req;
+                req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+                req["messages"].type = json::Value::Array;
+                json::Value m;
+                m["role"] = json::Value{json::Value::String, false, 0, "user"};
+                m["content"] = json::Value{json::Value::String, false, 0, bench_prompt};
+                req["messages"].arr.push_back(std::move(m));
+
+                std::string rendered = tok.render_chat_for_format(req);
+                auto ids = tok.encode(rendered);
+                fprintf(stderr, "[bench] Prompt tokens: %zu\n", ids.size());
+
+                ds->reset_cache();
+                auto t0 = std::chrono::steady_clock::now();
+                int32_t next_tok = ds->forward_and_greedy(ids.data(), (int)ids.size(), 0);
+                if (ds->draft_k > 0) ds->commit_dspark_context((int)ids.size(), 0);
+                auto t1 = std::chrono::steady_clock::now();
+                double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+
+                std::vector<int32_t> gen;
+                gen.push_back(next_tok);
+                int pos = (int)ids.size();
+
+                int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+                double total_draft_ms = 0.0, total_verify_ms = 0.0;
+                auto td0 = std::chrono::steady_clock::now();
+                if (profile_mode) { ds->reset_profile(); ds->profile_stages = true; }
+
+                if (ds->draft_k > 0) {
+                    int k = ds->draft_k;
+                    int32_t drafts[8];
+                    int32_t verify_in[8];
+                    int32_t verify_out[8];
+                    while ((int)gen.size() < bench_tokens) {
+                        if (next_tok == tok.eos_id) break;
+                        int cur_k = std::min(k, bench_tokens - (int)gen.size());
+                        if (cur_k <= 0) break;
+
+                        auto s0 = std::chrono::steady_clock::now();
+                        cur_k = ds->draft_tokens_adaptive(next_tok, pos, cur_k, drafts, 0);
+                        auto s1 = std::chrono::steady_clock::now();
+                        verify_in[0] = next_tok;
+                        for (int j = 0; j < cur_k; ++j) verify_in[j + 1] = drafts[j];
+
+                        ds->forward_verify_greedy(verify_in, cur_k + 1, pos, verify_out);
+                        auto s2 = std::chrono::steady_clock::now();
+                        total_draft_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+                        total_verify_ms += std::chrono::duration<double, std::milli>(s2 - s1).count();
+
+                        int acc = 0;
+                        for (int j = 0; j < cur_k; ++j) {
+                            if (verify_out[j] == drafts[j]) ++acc;
+                            else break;
+                        }
+                        int emitted = acc + 1;
+                        if (emitted < cur_k + 1) ds->rollback_conv_states(emitted);
+                        ds->commit_dspark_context(emitted, pos);
+
+                        spec_steps += 1;
+                        spec_drafted += cur_k;
+                        spec_accepted += acc;
+                        ds->record_dspark_feedback(nullptr, cur_k, acc, 0);
+
+                        bool hit_eos = false;
+                        for (int j = 0; j < acc; ++j) {
+                            gen.push_back(drafts[j]);
+                            if (drafts[j] == tok.eos_id) { hit_eos = true; break; }
+                        }
+                        if (!hit_eos && (int)gen.size() < bench_tokens) {
+                            next_tok = verify_out[acc];
+                            gen.push_back(next_tok);
+                            if (next_tok == tok.eos_id) hit_eos = true;
+                        }
+                        pos += emitted;
+                        if (hit_eos) break;
+                    }
+                } else {
+                    for (int step = 1; step < bench_tokens; ++step) {
+                        if (next_tok == tok.eos_id) break;
+                        next_tok = ds->forward_and_greedy(&next_tok, 1, pos++);
+                        gen.push_back(next_tok);
+                    }
+                }
+                auto td1 = std::chrono::steady_clock::now();
+                if (profile_mode) { ds->print_profile(); ds->profile_stages = false; }
+                double dec_s = std::chrono::duration<double>(td1 - td0).count();
+                int dec_n = (int)gen.size() - 1;
+
+                printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+                printf("=== METRICS ===\n");
+                printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+                if (dec_n > 0) {
+                    printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n",
+                           dec_n, dec_s, dec_n / dec_s, (dec_s * 1000.0) / dec_n);
+                }
+                if (spec_steps > 0) {
+                    printf("DSpark : k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step, step_ms=%.2f (draft=%.2f + verify=%.2f)\n",
+                           ds->draft_k, spec_steps, spec_accepted, spec_drafted,
+                           100.0 * spec_accepted / std::max(1, spec_drafted),
+                           (double)(spec_accepted + spec_steps) / spec_steps,
+                           (dec_s * 1000.0) / spec_steps,
+                           total_draft_ms / spec_steps, total_verify_ms / spec_steps);
+                }
+                return 0;
+            }
+
+            ink::DeepSeekSsdSlotCache ds_ssd_cache;
+            if (!ssd_cache_dir.empty() && ds->supports_slot_state_spill()) {
+                ds_ssd_cache.init(ssd_cache_dir, ds->slot_state_fingerprint(), ssd_cache_gb);
+                if (ds_ssd_cache.enabled()) {
+                    fprintf(stderr, "[warpgrid-ssd] DeepSeek slot spill cache enabled: dir=%s quota=%.1f GiB fingerprint=%016llx entries=%zu\n",
+                            ssd_cache_dir.c_str(), ssd_cache_gb,
+                            (unsigned long long)ds_ssd_cache.model_fingerprint(),
+                            ds_ssd_cache.entry_count());
+                }
+            }
+            ink::DeepSeekOpenAIServer server(*ds, tok, served_name, port, otlp_endpoint, api_key,
+                                             dashboard, dashboard_cors_origin,
+                                             ds_ssd_cache.enabled() ? &ds_ssd_cache : nullptr);
+            server.run();
+            return 0;
+        }
+#endif
         if (ink::Qwen4Config::is_qwen4_model_dir(model_dir)) {
             if (served_name == "Inkling-2-Mini") served_name = "Qwen4-35B-A3B";
             ink::Tokenizer tok;
@@ -933,14 +1294,21 @@ int main(int argc, char** argv) {
 
             ink::Qwen4Model qmodel;
             qmodel.use_cuda_graph = !no_graph;
-            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+            qmodel.fast_fp8 = dense_nvfp4;
+            qmodel.head_nvfp4 = head_nvfp4;
             qmodel.draft_nvfp4 = draft_nvfp4;
+            qmodel.low_mem = low_mem;
             qmodel.hybrid_moe = hybrid_moe;
             qmodel.no_hybrid_moe = no_hybrid_moe;
+            qmodel.max_slots_explicit = max_slots_explicit;
+            qmodel.max_chunk_explicit = max_chunk_explicit;
             qmodel.vram_budget_gb = vram_budget_gb;
+            qmodel.ram_budget_gb = ram_budget_gb;
+            qmodel.cpu_threads = cpu_threads;
             int q4_chunk = max_chunk_explicit ? max_chunk : 4096;
 #elif defined(WARPGRID_METAL)
+            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk_explicit ? max_chunk : 2048;
             qmodel.prefill_topk = std::max(0, prefill_topk);
             qmodel.prefill_exact_tail = std::max(0, prefill_exact_tail);
@@ -951,9 +1319,12 @@ int main(int argc, char** argv) {
             qmodel.ssd_cache_dir = ssd_cache_dir;
             qmodel.ssd_cache_gb = ssd_cache_gb;
 #else
+            qmodel.fast_fp8 = head_nvfp4 || dense_nvfp4;
             int q4_chunk = max_chunk;
 #endif
             qmodel.dflash2_dir = dflash2_dir;
+            qmodel.loop_sidecar_path = loop_sidecar_path;
+            qmodel.loop_mode = loop_mode;
             qmodel.draft_k = draft_k;
             qmodel.tp_size = tp_size;
             qmodel.tp_rank = tp_rank;
@@ -1003,6 +1374,7 @@ int main(int argc, char** argv) {
                     printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                            bench_prefill, step_chunk, s, bench_prefill / s);
                 }
+                qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -1099,6 +1471,7 @@ int main(int argc, char** argv) {
                            (dec_s * 1000.0) / spec_steps,
                            total_draft_ms / spec_steps, total_verify_ms / spec_steps);
                 }
+                qmodel.print_loop_stats();
                 qmodel.shutdown_tp_workers();
                 return 0;
             }
@@ -1115,7 +1488,7 @@ int main(int argc, char** argv) {
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k);
+                default_top_k, default_reserve_answer_tokens);
             server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
@@ -1143,7 +1516,7 @@ int main(int argc, char** argv) {
                 default_min_p, default_dry_multiplier, default_dry_base,
                 default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                 dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                default_top_k);
+                default_top_k, default_reserve_answer_tokens);
             server.set_prefill_scout(scout_cfg);
             server.run();
             return 0;
@@ -1162,7 +1535,9 @@ int main(int argc, char** argv) {
                 o.max_chunk = max_chunk;
                 o.max_slots = max_slots;
                 o.cpu_threads = cpu_threads;
+                o.decode_threads = decode_threads;
                 o.cpu_pin = cpu_pin;
+                o.prewarm_mmap = prewarm_mmap;
                 o.kv_int4 = kv_int4;
                 o.kv_q8 = kv_q8;
                 o.bench_mode = bench_mode;
@@ -1181,6 +1556,7 @@ int main(int argc, char** argv) {
                 o.default_dry_allowed_length = default_dry_allowed_length;
                 o.default_dry_penalty_last_n = default_dry_penalty_last_n;
                 o.default_thinking_budget = default_thinking_budget;
+                o.default_reserve_answer_tokens = default_reserve_answer_tokens;
                 o.verbose = verbose;
                 o.loop_stop = loop_stop;
                 o.loop_action = loop_action;
@@ -1191,6 +1567,7 @@ int main(int argc, char** argv) {
                 o.use_vulkan = use_vulkan;
                 o.vulkan_device = vulkan_device;
                 o.vulkan_devices = vulkan_devices;
+                o.vk_prefill_min_t = vk_prefill_min_t;
                 o.tp_force = tp_force;
                 o.vulkan_kv_fp16 = vulkan_kv_fp16;
                 o.prewarm = prewarm;
@@ -1202,6 +1579,8 @@ int main(int argc, char** argv) {
                 o.draft_model_path = draft_model_path;
                 o.spec_ngram = spec_ngram;
                 o.draft_k = draft_k;
+                o.plugin_path = plugin_path;
+                o.plugin_config = plugin_config;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)
@@ -1211,6 +1590,7 @@ int main(int argc, char** argv) {
             (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_moe_max_m; (void)ssd_cache_dir; (void)ssd_cache_gb;
             (void)kv_budget_gb; (void)draft_vocab_file; (void)dflash2_dir; (void)dump_imatrix_path; (void)calib_file;
             (void)moe_group_thresh; (void)tp_rank; (void)tp_master; (void)draft_k; (void)tp_force; (void)vulkan_kv_fp16; (void)prewarm;
+            (void)decode_threads; (void)prewarm_mmap; (void)plugin_path; (void)plugin_config;
             throw std::runtime_error(
                 "'" + model_dir + "' is not a GGUF / generic-engine checkpoint (detected family: " +
                 ink::model_family_name(fam.family) + (fam.note.empty() ? "" : ", " + fam.note) +
@@ -1500,7 +1880,7 @@ int main(int argc, char** argv) {
                                  default_min_p, default_dry_multiplier, default_dry_base,
                                  default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
                                  dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
-                                 default_top_k);
+                                 default_top_k, default_reserve_answer_tokens);
         server.set_prefill_scout(scout_cfg);
         server.run();
         model.shutdown_tp_workers();

@@ -163,6 +163,41 @@ struct MetalQ4PLEWeights {
     id<MTLBuffer> staged_fp8 = nil;
 };
 
+struct Q4LoopEntryPrepParams {
+    uint32_t T;
+    uint32_t hc;
+    uint32_t H;
+    float eps;
+    uint32_t mul_ref_rms;
+};
+struct Q4LoopProjParams {
+    uint32_t T;
+    uint32_t N;
+    uint32_t K;
+};
+struct Q4LoopCombineParams {
+    uint32_t T;
+    uint32_t hc;
+    uint32_t H;
+    float eps;
+    uint32_t delta_rms_match;
+};
+struct Q4LoopSyndromeParams {
+    uint32_t T;
+    uint32_t hc;
+    uint32_t H;
+};
+struct Q4LoopMaskedCopyParams {
+    uint32_t T;
+    uint32_t SD;
+};
+
+struct MetalQ4LoopCoreSnap {
+    std::vector<id<MTLBuffer>> lin_conv;  // [n_core_lin]
+    std::vector<id<MTLBuffer>> lin_ssm;   // [n_core_lin]
+    std::vector<id<MTLBuffer>> qsa_tail;  // [n_core_full]
+};
+
 struct ColdExpertSlices {
     SafetensorsFile::ResolvedSlice w_gate;
     SafetensorsFile::ResolvedSlice w_gate_sc;
@@ -393,6 +428,46 @@ struct Qwen4Model::Impl {
     id<MTLComputePipelineState> pso_argmax_batch_stage2 = nil;
     id<MTLComputePipelineState> pso_df2_concat_taps = nil;
     id<MTLComputePipelineState> pso_bf16_copy = nil;
+    id<MTLComputePipelineState> pso_loop_entry_prep = nil;
+    id<MTLComputePipelineState> pso_loop_proj = nil;
+    id<MTLComputePipelineState> pso_loop_entry_combine = nil;
+    id<MTLComputePipelineState> pso_loop_mixer_norm = nil;
+    id<MTLComputePipelineState> pso_loop_mixer_combine = nil;
+    id<MTLComputePipelineState> pso_loop_hc_syndrome = nil;
+    id<MTLComputePipelineState> pso_loop_masked_copy = nil;
+
+    // Adaptive-Loop Sidecar state & GPU buffers
+    Qwen4LoopSidecarHost loop_host;
+    Qwen4LoopStats loop_stats;
+    std::vector<int> loop_core_lin_ids;
+    std::vector<int> loop_core_full_ids;
+    id<MTLBuffer> b_loop_entry_norm_s_w = nil;
+    id<MTLBuffer> b_loop_entry_norm_a_w = nil;
+    id<MTLBuffer> b_loop_entry_a = nil;
+    id<MTLBuffer> b_loop_entry_b = nil;
+    std::vector<id<MTLBuffer>> b_loop_entry_gs_tanh;
+    std::vector<id<MTLBuffer>> b_loop_entry_gm_eff;
+    std::vector<id<MTLBuffer>> b_loop_mixer_norm_w;
+    std::vector<id<MTLBuffer>> b_loop_mixer_a;
+    std::vector<id<MTLBuffer>> b_loop_mixer_b;
+    std::vector<std::vector<id<MTLBuffer>>> b_loop_mixer_g_eff;
+    std::vector<std::vector<id<MTLBuffer>>> b_loop_mixer_dk_eff;
+    id<MTLBuffer> b_loop_anchor = nil;
+    id<MTLBuffer> b_loop_s_prev = nil;
+    id<MTLBuffer> b_loop_out_adapt = nil;
+    id<MTLBuffer> b_loop_cat = nil;
+    id<MTLBuffer> b_loop_s_hat = nil;
+    id<MTLBuffer> b_loop_mid = nil;
+    id<MTLBuffer> b_loop_delta = nil;
+    id<MTLBuffer> b_loop_af_rms = nil;
+    id<MTLBuffer> b_loop_syndrome = nil;
+    id<MTLBuffer> b_loop_mask1 = nil;
+    id<MTLBuffer> b_loop_mask2 = nil;
+    std::vector<MetalQ4LoopCoreSnap> loop_pre_snaps; // [max_slots]
+    std::vector<MetalQ4LoopCoreSnap> loop_p1_snaps;  // [max_slots]
+    std::vector<id<MTLBuffer>> loop_p1_k;            // [n_core_full] each [max_T, kv_dim] BF16
+    std::vector<id<MTLBuffer>> loop_p1_v;            // [n_core_full] each [max_T, kv_dim] BF16
+    std::vector<id<MTLBuffer>> loop_p1_idx_comp_k;   // [n_core_full] each [max_T + max_slots, idx_dim] BF16
     id<MTLComputePipelineState> pso_u32_copy = nil;
     id<MTLComputePipelineState> pso_df2_store_ring_kv = nil;
     // Shared kernels from kernels.metal used by DFlash2
@@ -922,6 +997,13 @@ struct Qwen4Model::Impl {
         pso_argmax_batch_stage2 = make_pso("qwen4_argmax_batch_stage2_kernel");
         pso_df2_concat_taps = make_pso("qwen4_df2_concat_taps_kernel");
         pso_bf16_copy = make_pso("qwen4_bf16_copy_kernel");
+        pso_loop_entry_prep = make_pso("qwen4_loop_entry_prep_kernel");
+        pso_loop_proj = make_pso("qwen4_loop_bf16w_f32io_proj_kernel");
+        pso_loop_entry_combine = make_pso("qwen4_loop_entry_combine_kernel");
+        pso_loop_mixer_norm = make_pso("qwen4_loop_mixer_norm_kernel");
+        pso_loop_mixer_combine = make_pso("qwen4_loop_mixer_combine_kernel");
+        pso_loop_hc_syndrome = make_pso("qwen4_loop_hc_syndrome_kernel");
+        pso_loop_masked_copy = make_pso("qwen4_loop_masked_copy_kernel");
         pso_u32_copy = make_pso("qwen4_u32_copy_kernel");
         pso_df2_store_ring_kv = make_pso("qwen4_df2_store_ring_kv_kernel");
         if (const char* tm = std::getenv("WARPGRID_Q4_TAP_MODE")) {
@@ -1518,7 +1600,7 @@ struct Qwen4Model::Impl {
     }
 
     bool cold_depth_first_ready(const Qwen4Config& cfg) const {
-        if (!cold_moe_active || cold_no_depth_first || cold_io_queue == nil || df2_loaded) return false;
+        if (!cold_moe_active || cold_no_depth_first || cold_io_queue == nil || df2_loaded || loop_host.active()) return false;
         const uint32_t D = static_cast<uint32_t>(cfg.hidden_size);
         const uint32_t inter = static_cast<uint32_t>(cfg.moe_intermediate_size);
         const int E = cfg.num_experts;
@@ -2004,6 +2086,7 @@ struct Qwen4Model::Impl {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+
     void encode_copy_u32(id<MTLComputeCommandEncoder> enc,
                          id<MTLBuffer> src, size_t src_off,
                          id<MTLBuffer> dst, size_t dst_off,
@@ -2015,6 +2098,317 @@ struct Qwen4Model::Impl {
         [enc setBytes:&n_elems length:sizeof(n_elems) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake((n_elems + 255u) / 256u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    template <typename TVal>
+    id<MTLBuffer> upload_vec_buf(const std::vector<TVal>& v) {
+        size_t bytes = v.size() * sizeof(TVal);
+        id<MTLBuffer> b = alloc_buf(bytes);
+        if (bytes > 0) std::memcpy(b.contents, v.data(), bytes);
+        return b;
+    }
+
+    void init_loop_sidecar(const Qwen4Config& cfg, const std::string& path,
+                           const std::string& mode_str, int max_T, int n_slots) {
+        loop_host.load(path, mode_str, cfg.hc_count, cfg.hidden_size, cfg.num_hidden_layers);
+        loop_stats.reset();
+        if (!loop_host.loaded) return;
+        fprintf(stderr, "[warpgrid-qwen4-metal] Loaded loop sidecar (%s) | mode=%s T=%d adaptive=%d core=L%d..%d tau=(%.6f, %.6f)\n",
+                loop_host.ckpt_path.c_str(), qwen4_loop_mode_str(loop_host.mode),
+                loop_host.effective_passes, loop_host.adaptive ? 1 : 0,
+                loop_host.cfg.core_start, loop_host.cfg.core_end - 1,
+                loop_host.cfg.tau_p1, loop_host.cfg.tau_p2);
+        if (!loop_host.active()) return;
+        if (kv_nvme_active) {
+            throw std::runtime_error("Adaptive-Loop sidecar (--loop-sidecar) is not supported with KV NVMe offload");
+        }
+
+        b_loop_entry_norm_s_w = upload_vec_buf(loop_host.entry_norm_s_w);
+        b_loop_entry_norm_a_w = upload_vec_buf(loop_host.entry_norm_a_w);
+        b_loop_entry_a = upload_vec_buf(loop_host.entry_a_bf16);
+        b_loop_entry_b = upload_vec_buf(loop_host.entry_b_bf16);
+
+        const int n_extra = (int)loop_host.entry_gs_tanh.size();
+        b_loop_entry_gs_tanh.resize(n_extra);
+        b_loop_entry_gm_eff.resize(n_extra);
+        for (int p = 0; p < n_extra; ++p) {
+            b_loop_entry_gs_tanh[p] = upload_vec_buf(loop_host.entry_gs_tanh[p]);
+            b_loop_entry_gm_eff[p] = upload_vec_buf(loop_host.entry_gm_eff[p]);
+        }
+
+        const size_t M = loop_host.cfg.mixer_layers.size();
+        b_loop_mixer_norm_w.resize(M);
+        b_loop_mixer_a.resize(M);
+        b_loop_mixer_b.resize(M);
+        for (size_t m = 0; m < M; ++m) {
+            b_loop_mixer_norm_w[m] = upload_vec_buf(loop_host.mixer_norm_w[m]);
+            b_loop_mixer_a[m] = upload_vec_buf(loop_host.mixer_a_bf16[m]);
+            b_loop_mixer_b[m] = upload_vec_buf(loop_host.mixer_b_bf16[m]);
+        }
+        b_loop_mixer_g_eff.assign(n_extra, std::vector<id<MTLBuffer>>(M, nil));
+        b_loop_mixer_dk_eff.assign(n_extra, std::vector<id<MTLBuffer>>(M, nil));
+        for (int p = 0; p < n_extra; ++p) {
+            for (size_t m = 0; m < M; ++m) {
+                b_loop_mixer_g_eff[p][m] = upload_vec_buf(loop_host.mixer_g_eff[p][m]);
+                b_loop_mixer_dk_eff[p][m] = upload_vec_buf(loop_host.mixer_dk_eff[p][m]);
+            }
+        }
+
+        const size_t SD = (size_t)loop_host.cfg.stream_dim();
+        const size_t max_R = (size_t)std::max(loop_host.cfg.entry_rank, loop_host.cfg.mixer_rank);
+        const size_t mT = (size_t)std::max(1, max_T);
+        b_loop_anchor    = alloc_buf(mT * SD * sizeof(uint16_t));
+        b_loop_s_prev    = alloc_buf(mT * SD * sizeof(uint16_t));
+        b_loop_out_adapt = alloc_buf(mT * SD * sizeof(uint16_t));
+        b_loop_cat       = alloc_buf(mT * 2 * SD * sizeof(float));
+        b_loop_s_hat     = alloc_buf(mT * SD * sizeof(float));
+        b_loop_mid       = alloc_buf(mT * max_R * sizeof(float));
+        b_loop_delta     = alloc_buf(mT * SD * sizeof(float));
+        b_loop_af_rms    = alloc_buf(mT * (size_t)cfg.hc_count * sizeof(float));
+        b_loop_syndrome  = alloc_buf(mT * sizeof(float));
+        b_loop_mask1     = alloc_buf(mT);
+        b_loop_mask2     = alloc_buf(mT);
+
+        loop_core_lin_ids.clear();
+        loop_core_full_ids.clear();
+        for (int l = loop_host.cfg.core_start; l < loop_host.cfg.core_end; ++l) {
+            if (layers[l].is_linear) loop_core_lin_ids.push_back(layers[l].linear_idx);
+            else loop_core_full_ids.push_back(layers[l].full_idx);
+        }
+
+        const size_t lin_conv_dim = (size_t)cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2 +
+                                    (size_t)cfg.linear_num_value_heads * cfg.linear_value_head_dim;
+        const size_t conv_bytes = (size_t)(cfg.linear_conv_kernel_dim - 1) * lin_conv_dim * sizeof(uint16_t);
+        const size_t ssm_bytes  = (size_t)cfg.linear_num_value_heads * cfg.linear_value_head_dim * cfg.linear_key_head_dim * sizeof(float);
+        const size_t tail_bytes = (size_t)cfg.indexer_compress_ratio * cfg.indexer_head_dim * sizeof(uint16_t);
+        const size_t kv_dim     = (size_t)cfg.num_key_value_heads * cfg.head_dim;
+
+        loop_pre_snaps.resize(n_slots);
+        loop_p1_snaps.resize(n_slots);
+        for (int s = 0; s < n_slots; ++s) {
+            loop_pre_snaps[s].lin_conv.resize(loop_core_lin_ids.size());
+            loop_pre_snaps[s].lin_ssm.resize(loop_core_lin_ids.size());
+            loop_pre_snaps[s].qsa_tail.resize(loop_core_full_ids.size());
+            loop_p1_snaps[s].lin_conv.resize(loop_core_lin_ids.size());
+            loop_p1_snaps[s].lin_ssm.resize(loop_core_lin_ids.size());
+            loop_p1_snaps[s].qsa_tail.resize(loop_core_full_ids.size());
+            for (size_t i = 0; i < loop_core_lin_ids.size(); ++i) {
+                loop_pre_snaps[s].lin_conv[i] = alloc_buf(conv_bytes);
+                loop_pre_snaps[s].lin_ssm[i]  = alloc_buf(ssm_bytes);
+                loop_p1_snaps[s].lin_conv[i]  = alloc_buf(conv_bytes);
+                loop_p1_snaps[s].lin_ssm[i]   = alloc_buf(ssm_bytes);
+            }
+            for (size_t i = 0; i < loop_core_full_ids.size(); ++i) {
+                loop_pre_snaps[s].qsa_tail[i] = alloc_buf(tail_bytes);
+                loop_p1_snaps[s].qsa_tail[i]  = alloc_buf(tail_bytes);
+            }
+        }
+        loop_p1_k.resize(loop_core_full_ids.size());
+        loop_p1_v.resize(loop_core_full_ids.size());
+        loop_p1_idx_comp_k.resize(loop_core_full_ids.size());
+        for (size_t i = 0; i < loop_core_full_ids.size(); ++i) {
+            loop_p1_k[i] = alloc_buf(mT * kv_dim * sizeof(uint16_t));
+            loop_p1_v[i] = alloc_buf(mT * kv_dim * sizeof(uint16_t));
+            loop_p1_idx_comp_k[i] = alloc_buf((mT + (size_t)n_slots) * (size_t)cfg.indexer_head_dim * sizeof(uint16_t));
+        }
+    }
+
+    void encode_loop_entry(id<MTLComputeCommandEncoder> enc, uint32_t T, int p_idx,
+                           id<MTLBuffer> b_anchor, id<MTLBuffer> b_s_prev, id<MTLBuffer> b_out) {
+        const uint32_t hc = (uint32_t)loop_host.cfg.hc_count;
+        const uint32_t H = (uint32_t)loop_host.cfg.hidden_size;
+        const uint32_t SD = hc * H;
+        const uint32_t R = (uint32_t)loop_host.cfg.entry_rank;
+        const uint32_t t_blocks = (T + 7u) / 8u;
+        {
+            Q4LoopEntryPrepParams p{T, hc, H, loop_host.cfg.rms_eps,
+                                    loop_host.cfg.s_hat_mode == "mul_ref_rms" ? 1u : 0u};
+            [enc setComputePipelineState:pso_loop_entry_prep];
+            [enc setBuffer:b_anchor offset:0 atIndex:0];
+            [enc setBuffer:b_s_prev offset:0 atIndex:1];
+            [enc setBuffer:b_loop_entry_norm_s_w offset:0 atIndex:2];
+            [enc setBuffer:b_loop_entry_norm_a_w offset:0 atIndex:3];
+            [enc setBuffer:b_loop_cat offset:0 atIndex:4];
+            [enc setBuffer:b_loop_s_hat offset:0 atIndex:5];
+            [enc setBuffer:b_loop_af_rms offset:0 atIndex:6];
+            [enc setBytes:&p length:sizeof(p) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        {
+            Q4LoopProjParams p{T, R, 2u * SD};
+            [enc setComputePipelineState:pso_loop_proj];
+            [enc setBuffer:b_loop_cat offset:0 atIndex:0];
+            [enc setBuffer:b_loop_entry_a offset:0 atIndex:1];
+            [enc setBuffer:b_loop_mid offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(R, t_blocks, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        {
+            Q4LoopProjParams p{T, SD, R};
+            [enc setComputePipelineState:pso_loop_proj];
+            [enc setBuffer:b_loop_mid offset:0 atIndex:0];
+            [enc setBuffer:b_loop_entry_b offset:0 atIndex:1];
+            [enc setBuffer:b_loop_delta offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(SD, t_blocks, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        {
+            Q4LoopCombineParams p{T, hc, H, loop_host.cfg.rms_eps, loop_host.cfg.delta_rms_match ? 1u : 0u};
+            [enc setComputePipelineState:pso_loop_entry_combine];
+            [enc setBuffer:b_anchor offset:0 atIndex:0];
+            [enc setBuffer:b_loop_s_hat offset:0 atIndex:1];
+            [enc setBuffer:b_loop_delta offset:0 atIndex:2];
+            [enc setBuffer:b_loop_af_rms offset:0 atIndex:3];
+            [enc setBuffer:b_loop_entry_gs_tanh[p_idx] offset:0 atIndex:4];
+            [enc setBuffer:b_loop_entry_gm_eff[p_idx] offset:0 atIndex:5];
+            [enc setBuffer:b_out offset:0 atIndex:6];
+            [enc setBytes:&p length:sizeof(p) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    void encode_loop_mixer(id<MTLComputeCommandEncoder> enc, uint32_t T, int p_idx, int m_idx,
+                           id<MTLBuffer> b_x, id<MTLBuffer> b_m_prev) {
+        const uint32_t hc = (uint32_t)loop_host.cfg.hc_count;
+        const uint32_t H = (uint32_t)loop_host.cfg.hidden_size;
+        const uint32_t SD = hc * H;
+        const uint32_t R = (uint32_t)loop_host.cfg.mixer_rank;
+        const uint32_t t_blocks = (T + 7u) / 8u;
+        {
+            Q4LoopCombineParams p{T, hc, H, loop_host.cfg.rms_eps, 0u};
+            [enc setComputePipelineState:pso_loop_mixer_norm];
+            [enc setBuffer:b_m_prev offset:0 atIndex:0];
+            [enc setBuffer:b_loop_mixer_norm_w[m_idx] offset:0 atIndex:1];
+            [enc setBuffer:b_loop_s_hat offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        {
+            Q4LoopProjParams p{T, R, SD};
+            [enc setComputePipelineState:pso_loop_proj];
+            [enc setBuffer:b_loop_s_hat offset:0 atIndex:0];
+            [enc setBuffer:b_loop_mixer_a[m_idx] offset:0 atIndex:1];
+            [enc setBuffer:b_loop_mid offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(R, t_blocks, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        {
+            Q4LoopProjParams p{T, SD, R};
+            [enc setComputePipelineState:pso_loop_proj];
+            [enc setBuffer:b_loop_mid offset:0 atIndex:0];
+            [enc setBuffer:b_loop_mixer_b[m_idx] offset:0 atIndex:1];
+            [enc setBuffer:b_loop_delta offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(SD, t_blocks, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        {
+            Q4LoopCombineParams p{T, hc, H, loop_host.cfg.rms_eps, loop_host.cfg.delta_rms_match ? 1u : 0u};
+            [enc setComputePipelineState:pso_loop_mixer_combine];
+            [enc setBuffer:b_x offset:0 atIndex:0];
+            [enc setBuffer:b_loop_delta offset:0 atIndex:1];
+            [enc setBuffer:b_loop_mixer_g_eff[p_idx][m_idx] offset:0 atIndex:2];
+            [enc setBuffer:b_loop_mixer_dk_eff[p_idx][m_idx] offset:0 atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    void encode_loop_syndrome(id<MTLComputeCommandEncoder> enc, uint32_t T,
+                              id<MTLBuffer> b_h, id<MTLBuffer> b_syn) {
+        Q4LoopSyndromeParams p{T, (uint32_t)loop_host.cfg.hc_count, (uint32_t)loop_host.cfg.hidden_size};
+        [enc setComputePipelineState:pso_loop_hc_syndrome];
+        [enc setBuffer:b_h offset:0 atIndex:0];
+        [enc setBuffer:b_syn offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    struct LoopSegDesc {
+        int slot_id;
+        uint32_t start_pos;
+        uint32_t tok_off;
+        uint32_t len;
+    };
+
+    void encode_loop_cache_xfer(__strong id<MTLCommandBuffer>& cb,
+                                __strong id<MTLComputeCommandEncoder>& enc,
+                                const Qwen4Config& cfg,
+                                bool is_restore,
+                                bool use_p1_snap,
+                                bool include_kv,
+                                const std::vector<LoopSegDesc>& segs) {
+        [enc endEncoding];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        auto& snap_vec = use_p1_snap ? loop_p1_snaps : loop_pre_snaps;
+        const size_t kv_row_bytes = (size_t)cfg.num_key_value_heads * cfg.head_dim * sizeof(uint16_t);
+        const size_t idx_row_bytes = (size_t)cfg.indexer_head_dim * sizeof(uint16_t);
+        const uint32_t cr = (uint32_t)cfg.indexer_compress_ratio;
+
+        for (const auto& sg : segs) {
+            auto& sl = slots[sg.slot_id];
+            auto& sn = snap_vec[sg.slot_id];
+            for (size_t i = 0; i < loop_core_lin_ids.size(); ++i) {
+                int li = loop_core_lin_ids[i];
+                if (!is_restore) {
+                    [blit copyFromBuffer:sl.lin_conv_state[li] sourceOffset:0
+                                toBuffer:sn.lin_conv[i] destinationOffset:0 size:sn.lin_conv[i].length];
+                    [blit copyFromBuffer:sl.lin_ssm_state[li] sourceOffset:0
+                                toBuffer:sn.lin_ssm[i] destinationOffset:0 size:sn.lin_ssm[i].length];
+                } else {
+                    [blit copyFromBuffer:sn.lin_conv[i] sourceOffset:0
+                                toBuffer:sl.lin_conv_state[li] destinationOffset:0 size:sn.lin_conv[i].length];
+                    [blit copyFromBuffer:sn.lin_ssm[i] sourceOffset:0
+                                toBuffer:sl.lin_ssm_state[li] destinationOffset:0 size:sn.lin_ssm[i].length];
+                }
+            }
+            for (size_t i = 0; i < loop_core_full_ids.size(); ++i) {
+                int fi = loop_core_full_ids[i];
+                if (!is_restore) {
+                    [blit copyFromBuffer:sl.idx_k_tail[fi] sourceOffset:0
+                                toBuffer:sn.qsa_tail[i] destinationOffset:0 size:sn.qsa_tail[i].length];
+                } else {
+                    [blit copyFromBuffer:sn.qsa_tail[i] sourceOffset:0
+                                toBuffer:sl.idx_k_tail[fi] destinationOffset:0 size:sn.qsa_tail[i].length];
+                }
+            }
+        }
+
+        if (include_kv && !kv_nvme_active) {
+            for (size_t i = 0; i < loop_core_full_ids.size(); ++i) {
+                int fi = loop_core_full_ids[i];
+                size_t comp_off_rows = 0;
+                for (const auto& sg : segs) {
+                    if (sg.len == 0u) continue;
+                    auto& sl = slots[sg.slot_id];
+                    size_t cache_off = (size_t)sg.start_pos * kv_row_bytes;
+                    size_t snap_off  = (size_t)sg.tok_off * kv_row_bytes;
+                    size_t kv_bytes  = (size_t)sg.len * kv_row_bytes;
+                    uint32_t g0 = sg.start_pos / cr;
+                    uint32_t g1 = (sg.start_pos + sg.len - 1u) / cr;
+                    size_t comp_rows = (size_t)(g1 - g0 + 1u);
+                    if (!is_restore) {
+                        [blit copyFromBuffer:sl.k_cache[fi] sourceOffset:cache_off
+                                    toBuffer:loop_p1_k[i] destinationOffset:snap_off size:kv_bytes];
+                        [blit copyFromBuffer:sl.v_cache[fi] sourceOffset:cache_off
+                                    toBuffer:loop_p1_v[i] destinationOffset:snap_off size:kv_bytes];
+                        [blit copyFromBuffer:sl.idx_comp_k[fi] sourceOffset:(size_t)g0 * idx_row_bytes
+                                    toBuffer:loop_p1_idx_comp_k[i] destinationOffset:comp_off_rows * idx_row_bytes
+                                        size:comp_rows * idx_row_bytes];
+                    } else {
+                        [blit copyFromBuffer:loop_p1_k[i] sourceOffset:snap_off
+                                    toBuffer:sl.k_cache[fi] destinationOffset:cache_off size:kv_bytes];
+                        [blit copyFromBuffer:loop_p1_v[i] sourceOffset:snap_off
+                                    toBuffer:sl.v_cache[fi] destinationOffset:cache_off size:kv_bytes];
+                        [blit copyFromBuffer:loop_p1_idx_comp_k[i] sourceOffset:comp_off_rows * idx_row_bytes
+                                    toBuffer:sl.idx_comp_k[fi] destinationOffset:(size_t)g0 * idx_row_bytes
+                                        size:comp_rows * idx_row_bytes];
+                    }
+                    comp_off_rows += comp_rows;
+                }
+            }
+        }
+        [blit endEncoding];
+        enc = [cb computeCommandEncoder];
     }
 
     void encode_forward_hidden(__strong id<MTLCommandBuffer>& cb,
@@ -2115,7 +2509,8 @@ struct Qwen4Model::Impl {
         prof_mark(kProfEmbed);
 
         hc_next_norm_fused = false;
-        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto run_layer_range = [&](int start_l, int end_l, bool allow_exit_norm_fusion) {
+        for (int l = start_l; l < end_l; ++l) {
             const auto& lw = layers[l];
 
             // 1. Optional PLE N-gram injection (layer 1)
@@ -3439,10 +3834,14 @@ struct Qwen4Model::Impl {
 
             // 7. MLP HC inject (fused with next layer's Attn HC RMSNorm or final HC RMSNorm!)
             id<MTLBuffer> next_norm = nil;
-            if (l + 1 < cfg.num_hidden_layers) {
+            if (l + 1 < end_l) {
                 if (!layers[l + 1].ple.present) next_norm = layers[l + 1].attn_hc.hc_norm;
-            } else {
-                next_norm = final_hc.hc_norm;
+            } else if (allow_exit_norm_fusion) {
+                if (end_l < cfg.num_hidden_layers) {
+                    if (!layers[end_l].ple.present) next_norm = layers[end_l].attn_hc.hc_norm;
+                } else {
+                    next_norm = final_hc.hc_norm;
+                }
             }
             encode_hc_inject(enc, cfg, T, next_norm);
             if (df2_loaded && b_aux_taps != nil && df2_tap_mode != 1 &&
@@ -3473,6 +3872,163 @@ struct Qwen4Model::Impl {
                 cb = [queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
+        }
+        }; // end run_layer_range
+
+        if (!loop_host.active()) {
+            run_layer_range(0, cfg.num_hidden_layers, true);
+        } else {
+            const int cs = loop_host.cfg.core_start;
+            const int ce = loop_host.cfg.core_end;
+            const int eff_T = loop_host.effective_passes;
+            const bool use_adapt = loop_host.adaptive;
+            const uint32_t sd_elems = T * hc_D;
+
+            std::vector<LoopSegDesc> active_segs;
+            if (multi_seg) {
+                active_segs.reserve(eff_segs);
+                for (uint32_t b = 0u; b < eff_segs; ++b) {
+                    active_segs.push_back({seg_slots[b], (uint32_t)seg_positions[b], seg_off_fn(b), seg_len_fn(b)});
+                }
+            } else {
+                active_segs.push_back({slot_id, start_pos, 0u, T});
+            }
+
+            // 1. Prelude L0..cs-1 (materialize clean HC streams)
+            run_layer_range(0, cs, false);
+            hc_next_norm_fused = false;
+
+            // Copy anchor_h and snapshot pre-Pass-0 core cache
+            encode_copy_bf16(enc, b_hyper, 0, b_loop_anchor, 0, sd_elems);
+            encode_loop_cache_xfer(cb, enc, cfg, /*is_restore=*/false, /*use_p1_snap=*/false, /*include_kv=*/false, active_segs);
+
+            // 2. Core Pass 0 (cs..ce-1)
+            run_layer_range(cs, ce, false);
+            hc_next_norm_fused = false;
+
+            std::vector<uint8_t> done1(T, 0u), done2(T, 0u);
+            bool run_extra = true;
+
+            if (use_adapt) {
+                encode_loop_syndrome(enc, T, b_hyper, b_loop_syndrome);
+                [enc endEncoding];
+                commit_and_wait(cb);
+                const float* syn1 = static_cast<const float*>(b_loop_syndrome.contents);
+                bool all_done1 = true;
+                for (uint32_t t = 0u; t < T; ++t) {
+                    if (syn1[t] <= loop_host.cfg.tau_p1) {
+                        done1[t] = 1u;
+                    } else {
+                        all_done1 = false;
+                    }
+                }
+                cb = [queue commandBuffer];
+                enc = [cb computeCommandEncoder];
+                if (all_done1) {
+                    for (uint32_t t = 0u; t < T; ++t) loop_stats.record(1);
+                    run_extra = false;
+                } else {
+                    encode_copy_bf16(enc, b_hyper, 0, b_loop_out_adapt, 0, sd_elems);
+                }
+            }
+
+            if (run_extra) {
+                encode_copy_bf16(enc, b_hyper, 0, b_loop_s_prev, 0, sd_elems);
+                // Snapshot post-Pass-0 state (commit_p1)
+                encode_loop_cache_xfer(cb, enc, cfg, /*is_restore=*/false, /*use_p1_snap=*/true, /*include_kv=*/true, active_segs);
+
+                // Preserve Pass-0 anchor verification snapshots across extra passes
+                const bool orig_save_verify = save_verify_snaps;
+                save_verify_snaps = false;
+                for (int p = 1; p < eff_T; ++p) {
+                    const int p_idx = p - 1;
+                    encode_loop_cache_xfer(cb, enc, cfg, /*is_restore=*/true, /*use_p1_snap=*/false, /*include_kv=*/false, active_segs);
+                    encode_loop_entry(enc, T, p_idx, b_loop_anchor, b_loop_s_prev, b_hyper);
+                    hc_next_norm_fused = false;
+
+                    int seg_start = cs;
+                    for (size_t mi = 0; mi < loop_host.cfg.mixer_layers.size(); ++mi) {
+                        int m_lid = loop_host.cfg.mixer_layers[mi];
+                        if (m_lid < cs || m_lid >= ce) continue;
+                        if (m_lid > seg_start) {
+                            run_layer_range(seg_start, m_lid, false);
+                            hc_next_norm_fused = false;
+                        }
+                        encode_loop_mixer(enc, T, p_idx, (int)mi, b_hyper, b_loop_s_prev);
+                        run_layer_range(m_lid, m_lid + 1, false);
+                        hc_next_norm_fused = false;
+                        seg_start = m_lid + 1;
+                    }
+                    if (seg_start < ce) {
+                        run_layer_range(seg_start, ce, false);
+                        hc_next_norm_fused = false;
+                    }
+                    encode_copy_bf16(enc, b_hyper, 0, b_loop_s_prev, 0, sd_elems);
+
+                    if (use_adapt) {
+                        if (p == 1) {
+                            encode_loop_syndrome(enc, T, b_hyper, b_loop_syndrome);
+                            [enc endEncoding];
+                            commit_and_wait(cb);
+                            const float* syn2 = static_cast<const float*>(b_loop_syndrome.contents);
+                            uint8_t* m1 = static_cast<uint8_t*>(b_loop_mask1.contents);
+                            bool all_done12 = true;
+                            for (uint32_t t = 0u; t < T; ++t) {
+                                if (!done1[t] && syn2[t] <= loop_host.cfg.tau_p2) {
+                                    done2[t] = 1u;
+                                    m1[t] = 1u;
+                                } else {
+                                    m1[t] = 0u;
+                                }
+                                if (!done1[t] && !done2[t]) all_done12 = false;
+                            }
+                            cb = [queue commandBuffer];
+                            enc = [cb computeCommandEncoder];
+                            Q4LoopMaskedCopyParams mp{T, hc_D};
+                            [enc setComputePipelineState:pso_loop_masked_copy];
+                            [enc setBuffer:b_hyper offset:0 atIndex:0];
+                            [enc setBuffer:b_loop_mask1 offset:0 atIndex:1];
+                            [enc setBuffer:b_loop_out_adapt offset:0 atIndex:2];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake((sd_elems + 255u) / 256u, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            if (all_done12) {
+                                for (uint32_t t = 0u; t < T; ++t) loop_stats.record(done1[t] ? 1 : 2);
+                                break;
+                            }
+                        } else if (p == 2) {
+                            uint8_t* m2 = static_cast<uint8_t*>(b_loop_mask2.contents);
+                            for (uint32_t t = 0u; t < T; ++t) {
+                                m2[t] = (!done1[t] && !done2[t]) ? 1u : 0u;
+                                loop_stats.record(done1[t] ? 1 : (done2[t] ? 2 : 3));
+                            }
+                            Q4LoopMaskedCopyParams mp{T, hc_D};
+                            [enc setComputePipelineState:pso_loop_masked_copy];
+                            [enc setBuffer:b_hyper offset:0 atIndex:0];
+                            [enc setBuffer:b_loop_mask2 offset:0 atIndex:1];
+                            [enc setBuffer:b_loop_out_adapt offset:0 atIndex:2];
+                            [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake((sd_elems + 255u) / 256u, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                    }
+                }
+
+                save_verify_snaps = orig_save_verify;
+                if (!use_adapt) {
+                    for (uint32_t t = 0u; t < T; ++t) loop_stats.record(eff_T);
+                }
+
+                // Commit Pass-1 Anchor state (1.00x cache commit_p1)
+                encode_loop_cache_xfer(cb, enc, cfg, /*is_restore=*/true, /*use_p1_snap=*/true, /*include_kv=*/true, active_segs);
+                if (use_adapt) {
+                    encode_copy_bf16(enc, b_loop_out_adapt, 0, b_hyper, 0, sd_elems);
+                }
+            }
+
+            // 3. Coda ce..num_hidden_layers-1 (fuse final HC norm)
+            hc_next_norm_fused = false;
+            run_layer_range(ce, cfg.num_hidden_layers, true);
         }
 
         // Final HC mixer -> b_mixed [T, D]
@@ -5525,6 +6081,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                                      (impl_->dense_nvfp4_active ? "+NVFP4" :
                                      (impl_->fp8_dense_active ? (impl_->head_nvfp4_active ? "+FP8/H4" : "+FP8")
                                                               : (impl_->head_nvfp4_active ? "+BF16/H4" : "+BF16")));
+        if (!loop_sidecar_path.empty()) {
+            impl_->init_loop_sidecar(cfg, loop_sidecar_path, loop_mode, max_batch_tokens, max_slots);
+        }
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         impl_->load_time_s = load_s;
         fprintf(stderr, "[warpgrid-qwen4-metal] Loaded in %.2f s\n", load_s);
@@ -7341,5 +7900,9 @@ void Qwen4Model::print_profile() {
                 impl_->prof_lm_head_gpu_ms / s, 100.0 * impl_->prof_lm_head_gpu_ms / std::max(1e-6, tot_ms));
     }
 }
+
+void Qwen4Model::reset_loop_stats() { impl_->loop_stats.reset(); }
+void Qwen4Model::print_loop_stats() const { impl_->loop_stats.print_summary("warpgrid-qwen4-metal"); }
+Qwen4LoopStats Qwen4Model::get_loop_stats() const { return impl_->loop_stats; }
 
 } // namespace ink

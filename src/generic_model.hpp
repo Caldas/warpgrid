@@ -36,6 +36,7 @@
 #include "hw_affinity.hpp"
 #include "memory_budget.hpp"
 #include "model_family.hpp"
+#include "plugin_loader.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
 #include "sampling.hpp"
@@ -61,7 +62,11 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace ink {
@@ -93,7 +98,9 @@ public:
         n_threads = std::clamp(n_threads, 1, max_t);
         n_threads_ = n_threads;
 #if defined(__linux__)
-        pin_workers_ = pin_workers && n_threads_ > 1 && !topo.compute_cpus.empty();
+        const int phys_cores = topo.physical_cores();
+        pin_workers_ = pin_workers && n_threads_ > 1 && !topo.compute_cpus.empty() &&
+                       (phys_cores <= 0 || n_threads_ <= phys_cores);
 #else
         (void)pin_workers;
         pin_workers_ = false;
@@ -593,7 +600,25 @@ public:
     // Engine options (set before load())
     KvCacheType kv_type = KvCacheType::F16;
     int n_threads = 0;            // 0 = topology-aware auto (P-cores on hybrid, NUMA-interleaved)
+    int decode_threads = 0;       // > 0: dedicated T==1 decode thread pool; 0 = auto (capped for <=2.5 GiB models)
     bool cpu_pin = true;          // pin CPU pool workers to P-cores / NUMA-interleaved compute CPUs
+    bool prewarm_mmap = false;    // opt-in MADV_WILLNEED / PrefetchVirtualMemory at load() to avoid cold paging stall
+    int vk_prefill_min_t = 0;     // --vk-prefill-min-t: prefill threshold for Vulkan offload (0 = auto: 16 dGPU, 64 UMA iGPU)
+    int32_t think_id_ = -1;
+    int32_t think_end_id_ = -1;
+    void set_think_tokens(int32_t t_id, int32_t te_id) { think_id_ = t_id; think_end_id_ = te_id; }
+    bool ngram_in_thinking(int slot_id = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return false;
+        return ngram_gate_[(size_t)slot_id].in_thinking;
+    }
+    int effective_prefill_min_t() const {
+#ifdef WARPGRID_VULKAN
+        if (vk_prefill_min_t > 0) return vk_prefill_min_t;
+        if (vk_) return vk_->prefill_min_t();
+#endif
+        return 16;
+    }
     int kv_page_tokens = 256;     // KV page granularity (tokens)
     int attn_split_min_len = 512; // split-K attention only for spans longer than this
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
@@ -617,6 +642,9 @@ public:
     // prompt-lookup N-gram drafting (--spec-ngram). draft_k is clamped to [0, 7].
     std::string draft_model_path;
     bool spec_ngram = false;
+    // Optional C99 Accelerator / NPU plugin (--plugin <lib.so|lib.dll> [--plugin-config <str>]).
+    std::string plugin_path;
+    std::string plugin_config;
 
     // Weights
     GgufMatrix tok_embd, output;
@@ -632,6 +660,8 @@ public:
     void load(const std::string& path, int max_seq = 32768, int max_chunk = 512, int n_slots = 4) {
         std::lock_guard<std::mutex> lk(mu_);
         const auto load_t0 = std::chrono::steady_clock::now();
+        think_id_ = -1;
+        think_end_id_ = -1;
         std::string file = path;
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
@@ -641,8 +671,30 @@ public:
                                          " (safetensors checkpoints of this family must be converted to GGUF first)");
             }
         }
+        plugin_.reset();
+        plugin_ids_.clear();
+        plugin_out_ = -1;
+#ifdef WARPGRID_VULKAN
+        // Release any zero-copy imported Vulkan host mappings before gguf.open() unmaps the previous file.
+        vk_.reset();
+        vk_pool_.reset();
+#endif
         gguf.open(file);
-        if (prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
+        const uint64_t avail_at_open = read_host_avail_bytes();
+        if (!quiet && avail_at_open > 0 && gguf.file_size() > (avail_at_open * 9ull) / 10ull) {
+            fprintf(stderr,
+                    "[generic] WARNING: model file (%.2f GiB) exceeds 90%% of MemAvailable (%.2f GiB); "
+                    "page-cache thrashing or OOM may occur (consider --kv-int4, smaller --max-seq-len, or a smaller quant)\n",
+                    (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0),
+                    (double)avail_at_open / (1024.0 * 1024.0 * 1024.0));
+        }
+        if (prewarm_mmap) {
+            if (!quiet) {
+                fprintf(stderr, "[generic] prewarming mmap weight pages (%.2f GiB)...\n",
+                        (double)gguf.file_size() / (1024.0 * 1024.0 * 1024.0));
+            }
+            gguf.prewarm();
+        } else if (prewarm_threads > 0 && should_prewarm_file(gguf.file_size(), read_mem_available_bytes(), read_mem_total_bytes())) {
             const auto pw0 = std::chrono::steady_clock::now();
             const size_t pw_bytes = gguf.prewarm_page_cache(prewarm_threads);
             const double pw_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - pw0).count();
@@ -660,11 +712,41 @@ public:
         }
         read_config();
         load_weights();
+        {
+            const auto* tok_arr = gguf.get_arr_str("tokenizer.ggml.tokens");
+            if (tok_arr) {
+                for (size_t i = 0; i < tok_arr->size(); ++i) {
+                    const std::string& s = (*tok_arr)[i];
+                    if (s == "<think>") {
+                        think_id_ = (int32_t)i;
+                    } else if (s == "</think>") {
+                        think_end_id_ = (int32_t)i;
+                    }
+                }
+            }
+        }
+        {
+            bool has_qkv_bias = false;
+            for (const auto& L : layers) {
+                if (!L.bq.empty() || !L.bk.empty() || !L.bv.empty()) {
+                    has_qkv_bias = true;
+                    break;
+                }
+            }
+            if ((use_vulkan || !vulkan_devices.empty()) && has_qkv_bias && kv_type == KvCacheType::Q4) {
+                kv_type = KvCacheType::Q8;
+                if (!quiet) {
+                    fprintf(stderr, "[generic-vulkan] Detected QKV-bias outlier architecture (%s): auto-upgraded KV cache to Q8 for coherence and SSD cache parity\n",
+                            cfg.arch.c_str());
+                }
+            }
+        }
         rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
         // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
         const uint64_t host_env = compute_host_ram_envelope();
         const int req_max_seq = (max_seq <= 0) ? 4096 : std::min(max_seq, kGenericMaxContext);
         init_vulkan(host_env, req_max_seq);
+        init_plugin(host_env);
 
         if (max_seq <= 0) max_seq = 4096;
         if (max_seq > kGenericMaxContext) {
@@ -701,7 +783,9 @@ public:
         uint64_t vk_host_used = 0;
 #ifdef WARPGRID_VULKAN
         if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
-            vk_host_used = vk_->resident_bytes() + (256ull << 20);
+            // Only count newly allocated Vulkan buffers (KV, scratch, non-zero-copy matrices);
+            // zero-copy UMA weights share the mmap page cache without duplicating RAM.
+            vk_host_used = vk_->allocated_bytes() + (256ull << 20);
         } else if (vk_pool_ && vk_pool_->ready() && vk_pool_->uma_resident_bytes() > 0) {
             vk_host_used = vk_pool_->uma_resident_bytes() + (256ull << 20);
         }
@@ -787,9 +871,32 @@ public:
                     num_kv_blocks, (double)num_kv_blocks * (double)block_bytes() / 1e9, max_slots, max_seq_len);
         }
 
-        pool_.resize(n_threads, cpu_pin);
+        const auto& topo = hw::host_cpu_topology();
+        const int phys_cores = topo.physical_cores();
+        const int eff_prefill = (n_threads > 0) ? n_threads : std::max(1, topo.recommended_compute_threads());
+        const bool pool_pin = cpu_pin && (phys_cores <= 0 || eff_prefill <= phys_cores);
+        pool_.resize(n_threads, pool_pin);
+        {
+            int eff_dec = pool_.size();
+            if (decode_threads > 0) {
+                eff_dec = decode_threads;
+            } else if (n_threads <= 0 && gguf.file_size() <= (2500ull << 20)) {
+                const int phys_p = topo.physical_p_cores;
+                const int phys_all = std::max(1, topo.physical_p_cores + topo.physical_e_cores);
+                const int target_dec = (phys_p >= 4) ? std::min(8, phys_p) : std::min(8, std::max(4, phys_all));
+                eff_dec = std::clamp(target_dec, 1, pool_.size());
+            }
+            const bool dec_pin = cpu_pin && (phys_cores <= 0 || eff_dec <= phys_cores);
+            use_decode_pool_ = (eff_dec != pool_.size()) || (dec_pin != pool_.pinned());
+            if (use_decode_pool_) {
+                decode_pool_.resize(eff_dec, dec_pin);
+            } else {
+                decode_pool_.resize(1, false);
+            }
+        }
         slot_history_.assign((size_t)max_slots, {});
         draft_pos_.assign((size_t)max_slots, 0);
+        ngram_gate_.assign((size_t)max_slots, NgramGateState{});
 
         // Persistent NVMe prefix cache (optional --ssd-cache)
         model_sha256_ = compute_model_sha256();
@@ -806,8 +913,10 @@ public:
         }
         load_time_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
         if (!quiet) {
-            fprintf(stderr, "[generic] cpu topology: %s | pool=%d threads (pin=%s)\n",
-                    hw::host_cpu_topology().summary().c_str(), pool_.size(), pool_.pinned() ? "on" : "off");
+            fprintf(stderr, "[generic] cpu topology: %s | pool=%d threads%s (pin=%s)\n",
+                    hw::host_cpu_topology().summary().c_str(), pool_.size(),
+                    use_decode_pool_ ? (" (decode=" + std::to_string(decode_pool_.size()) + ")").c_str() : "",
+                    pool_.pinned() ? "on" : "off");
             fprintf(stderr,
                     "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s%s%s%s\n",
                     cfg.name.c_str(), model_family_name(cfg.family), cfg.arch.c_str(), cfg.hidden_size, cfg.num_layers,
@@ -1084,9 +1193,51 @@ public:
         for (const auto& v : vk_ids_) n += (v.q >= 0) + (v.k >= 0) + (v.v >= 0) + (v.o >= 0) + (v.gate >= 0) + (v.up >= 0) + (v.down >= 0);
         return n + (vk_out_ >= 0);
     }
+    int prefill_pool_size() const { return pool_.size(); }
+    int decode_pool_size() const { return use_decode_pool_ ? decode_pool_.size() : pool_.size(); }
+    bool decode_pool_pinned() const { return use_decode_pool_ ? decode_pool_.pinned() : pool_.pinned(); }
+    bool plugin_ready() const { return plugin_ && plugin_->ready(); }
+    int plugin_offloaded_matrices() const {
+        int n = 0;
+        for (const auto& v : plugin_ids_) n += (v.q >= 0) + (v.k >= 0) + (v.v >= 0) + (v.o >= 0) + (v.gate >= 0) + (v.up >= 0) + (v.down >= 0);
+        return n + (plugin_out_ >= 0);
+    }
+    int ngram_cooldown_remaining(int slot_id = 0) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return 0;
+        return ngram_gate_[(size_t)slot_id].cooldown;
+    }
     int vulkan_resident_layers() const {
 #ifdef WARPGRID_VULKAN
         return vk_ ? vk_->resident_layers() : 0;
+#else
+        return 0;
+#endif
+    }
+    bool vulkan_zero_copy_uma() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ && vk_->zero_copy_uma();
+#else
+        return false;
+#endif
+    }
+    int vulkan_zero_copy_matrices() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ ? vk_->zero_copy_matrices() : 0;
+#else
+        return 0;
+#endif
+    }
+    uint64_t vulkan_zero_copy_bytes() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ ? vk_->zero_copy_bytes() : 0;
+#else
+        return 0;
+#endif
+    }
+    uint64_t vulkan_allocated_bytes() const {
+#ifdef WARPGRID_VULKAN
+        return vk_ ? vk_->allocated_bytes() : 0;
 #else
         return 0;
 #endif
@@ -1238,6 +1389,14 @@ public:
         if (slot_id < 0 || slot_id >= (int)slot_history_.size() || n < 0) return;
         slot_history_[(size_t)slot_id].assign(tokens, tokens + n);
         draft_pos_[(size_t)slot_id] = 0;
+        if (slot_id < (int)ngram_gate_.size()) {
+            ngram_gate_[(size_t)slot_id] = NgramGateState{};
+            auto& ng = ngram_gate_[(size_t)slot_id];
+            for (int i = 0; i < n; ++i) {
+                if (think_id_ >= 0 && tokens[i] == think_id_) ng.in_thinking = true;
+                if (think_end_id_ >= 0 && tokens[i] == think_end_id_) ng.in_thinking = false;
+            }
+        }
     }
 
     void commit_dspark_context(int n_tokens, int start_pos, int slot_id = 0, int /*aux_off*/ = 0) {
@@ -1248,6 +1407,16 @@ public:
             slot_history_[(size_t)slot_id].resize((size_t)end_pos);
         }
         if (draft_pos_[(size_t)slot_id] > end_pos) draft_pos_[(size_t)slot_id] = end_pos;
+        if (slot_id < (int)ngram_gate_.size() && (think_id_ >= 0 || think_end_id_ >= 0)) {
+            const auto& h = slot_history_[(size_t)slot_id];
+            auto& ng = ngram_gate_[(size_t)slot_id];
+            const int s_idx = std::max(0, start_pos);
+            for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
+                if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
+                if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+            }
+        }
+        record_ngram_commit_unlocked(slot_id, n_tokens);
     }
 
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* starts, const int32_t* slots,
@@ -1261,6 +1430,16 @@ public:
                 slot_history_[(size_t)sid].resize((size_t)end_pos);
             }
             if (draft_pos_[(size_t)sid] > end_pos) draft_pos_[(size_t)sid] = end_pos;
+            if (sid < (int)ngram_gate_.size() && (think_id_ >= 0 || think_end_id_ >= 0)) {
+                const auto& h = slot_history_[(size_t)sid];
+                auto& ng = ngram_gate_[(size_t)sid];
+                const int s_idx = std::max(0, starts[b]);
+                for (int i = s_idx; i < end_pos && i < (int)h.size(); ++i) {
+                    if (think_id_ >= 0 && h[(size_t)i] == think_id_) ng.in_thinking = true;
+                    if (think_end_id_ >= 0 && h[(size_t)i] == think_end_id_) ng.in_thinking = false;
+                }
+            }
+            record_ngram_commit_unlocked(sid, counts[b]);
         }
     }
 
@@ -1268,13 +1447,13 @@ public:
     // callers can run a single 1-token decode step with zero speculative overhead; draft_tokens() fills all k.
     int try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0) {
         std::lock_guard<std::mutex> lk(mu_);
-        return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id);
+        return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, /*allow_gate=*/true);
     }
 
     void draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0,
                       const void* /*sel_params*/ = nullptr, void* /*out_q_dists*/ = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
-        (void)draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id);
+        (void)draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id, /*allow_gate=*/false);
     }
 
     void draft_tokens_batch(const int32_t* anchors, const int32_t* positions, const int32_t* slots,
@@ -1282,7 +1461,7 @@ public:
                             const void* /*sel_params*/ = nullptr, void* /*out_q_dists*/ = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         for (int b = 0; b < B; ++b) {
-            draft_tokens_unlocked(anchors[b], positions[b], k, out_drafts_flat + (size_t)b * k, slots[b]);
+            draft_tokens_unlocked(anchors[b], positions[b], k, out_drafts_flat + (size_t)b * k, slots[b], /*allow_gate=*/false);
         }
     }
 
@@ -1427,10 +1606,24 @@ private:
 
     mutable std::mutex mu_; // serializes every public entry point (scratch buffers, KV, thread pool)
     CpuThreadPool pool_{1};
+    CpuThreadPool decode_pool_{1};
+    bool use_decode_pool_ = false;
     // Vulkan ids of each layer's projections (-1 = CPU); empty / -1 everywhere without --vulkan.
     struct VkLayerIds { int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1; };
     std::vector<VkLayerIds> vk_ids_;
     int vk_out_ = -1;
+    std::unique_ptr<AcceleratorPlugin> plugin_;
+    std::vector<VkLayerIds> plugin_ids_;
+    int plugin_out_ = -1;
+    struct NgramGateState {
+        int last_drafted = 0;
+        int steps = 0;
+        int cooldown = 0;
+        bool probe_next = false;
+        bool in_thinking = false;
+        float accept_ema = 1.0f;
+    };
+    std::vector<NgramGateState> ngram_gate_;
     int vk_gpu_kv_len_ = 0;
     int vk_gpu_kv_synced_len_ = 0;
     std::vector<int32_t> vk_gpu_kv_blocks_;
@@ -1547,7 +1740,31 @@ private:
         return h.finalize();
     }
 
-    int draft_tokens_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id) {
+    void record_ngram_commit_unlocked(int slot_id, int n_tokens) {
+        if (draft_model_ || !spec_ngram || slot_id < 0 || slot_id >= (int)ngram_gate_.size()) return;
+        auto& ng = ngram_gate_[(size_t)slot_id];
+        if (ng.last_drafted <= 0) return;
+        const int acc = std::clamp(n_tokens - 1, 0, ng.last_drafted);
+        const float rate = static_cast<float>(acc) / static_cast<float>(ng.last_drafted);
+        ng.last_drafted = 0;
+        ng.steps += 1;
+        if (ng.probe_next) {
+            ng.probe_next = false;
+            if (rate < 0.35f) {
+                ng.accept_ema = rate;
+                ng.cooldown = 16;
+            } else {
+                ng.accept_ema = std::max(0.5f, rate);
+            }
+            return;
+        }
+        ng.accept_ema = (ng.steps == 1) ? rate : (0.65f * ng.accept_ema + 0.35f * rate);
+        if (ng.steps >= 3 && ng.accept_ema < 0.35f) {
+            ng.cooldown = 16;
+        }
+    }
+
+    int draft_tokens_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id, bool allow_gate) {
         if (k <= 0) return 0;
         const int32_t safe_tok = (anchor_tok >= 0 && anchor_tok < cfg.n_vocab_tokens) ? anchor_tok : 0;
         for (int j = 0; j < k; ++j) out_drafts[j] = safe_tok;
@@ -1586,10 +1803,35 @@ private:
             return produced;
         }
 
+        // Adaptive N-gram gating: during free-form reasoning prose (e.g. <think>) where acceptance
+        // drops below 35%, pause speculative drafting for 16 tokens then run a cheap k<=2 probe.
+        int eff_k = k;
+        NgramGateState* ng = (allow_gate && spec_ngram && slot_id < (int)ngram_gate_.size())
+                                 ? &ngram_gate_[(size_t)slot_id]
+                                 : nullptr;
+        if (ng) {
+            if (think_id_ >= 0 && anchor_tok == think_id_) ng->in_thinking = true;
+            if (think_end_id_ >= 0 && anchor_tok == think_end_id_) ng->in_thinking = false;
+            if (ng->in_thinking) {
+                ng->last_drafted = 0;
+                return 0;
+            }
+            if (ng->cooldown > 0) {
+                --ng->cooldown;
+                if (ng->cooldown == 0) ng->probe_next = true;
+                ng->last_drafted = 0;
+                return 0;
+            }
+            if (ng->probe_next) eff_k = std::min(k, 2);
+        }
+
         // Zero-RAM Prompt-Lookup / N-gram drafting: search backward for longest matching suffix (n = 4, 3, 2)
         // ending with `anchor_tok` at position `pos` inside slot_history_[0..pos-1]. Returns 0 on miss.
         const int hlen = (int)hist.size();
-        if (hlen < 3) return 0;
+        if (hlen < 3) {
+            if (ng) ng->last_drafted = 0;
+            return 0;
+        }
         for (int n = 4; n >= 2; --n) {
             if (hlen < n) continue;
             for (int start = hlen - n; start >= 0; --start) {
@@ -1600,13 +1842,15 @@ private:
                     if (hist[(size_t)(start + m)] != hist[(size_t)(hlen - (n - 1) + m)]) { ok = false; break; }
                 }
                 if (ok) {
-                    int avail = std::min(k, hlen - (start + n));
+                    int avail = std::min(eff_k, hlen - (start + n));
                     for (int j = 0; j < avail; ++j) out_drafts[j] = hist[(size_t)(start + n + j)];
                     for (int j = avail; j < k; ++j) out_drafts[j] = hist[(size_t)(hlen - 1)];
+                    if (ng) ng->last_drafted = avail;
                     return avail;
                 }
             }
         }
+        if (ng) ng->last_drafted = 0;
         return 0;
     }
 
@@ -1916,6 +2160,7 @@ private:
         s.sink.reset();
         if (slot_id < (int)slot_history_.size()) slot_history_[(size_t)slot_id].clear();
         if (slot_id < (int)draft_pos_.size()) draft_pos_[(size_t)slot_id] = 0;
+        if (slot_id < (int)ngram_gate_.size()) ngram_gate_[(size_t)slot_id] = NgramGateState{};
         if (slot_id == 0) {
             vk_gpu_kv_len_ = 0;
             vk_gpu_kv_synced_len_ = 0;
@@ -2012,6 +2257,10 @@ private:
     // and packs it for the 4x8 GEMM.
     void quantize_act(const float* x, int T, int64_t K, gguf::Q8ActBuffer& buf) {
         buf.resize(T, K);
+        if (T == 1) {
+            buf.quantize_rows(x, 0, 1);
+            return;
+        }
         if (T >= gguf::kQ8PackMinT) {
             pool_.run(buf.panels(), [&](int p, int) {
                 buf.quantize_rows(x, p * gguf::kQ8Panel, std::min(T, (p + 1) * gguf::kQ8Panel));
@@ -2029,7 +2278,8 @@ private:
     void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
                 const gguf::Q8ActBuffer* xq = nullptr) {
         const int64_t N = W.N, K = W.K;
-        const int nthr = pool_.size();
+        CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+        const int nthr = active_pool.size();
         int64_t chunk = std::max<int64_t>(8, (N + (int64_t)nthr * 4 - 1) / ((int64_t)nthr * 4));
         if (T > 1) chunk = std::min<int64_t>(chunk, 64); // keep the weight tile in L2 across token blocks
         const int n_tasks = (int)((N + chunk - 1) / chunk);
@@ -2051,7 +2301,7 @@ private:
                 const int64_t gchunk = std::clamp<int64_t>((want + 3) / 4 * 4, 16, 64);
                 const int g_tasks = (int)((N + gchunk - 1) / gchunk);
                 const int panels = (T + gguf::kQ8Panel - 1) / gguf::kQ8Panel;
-                pool_.run(g_tasks, [&](int task, int) {
+                active_pool.run(g_tasks, [&](int task, int) {
                     const int64_t n0 = (int64_t)task * gchunk, n1 = std::min(N, n0 + gchunk);
                     alignas(32) float out[4 * gguf::kQ8Panel];
                     const uint8_t* rows[4];
@@ -2075,7 +2325,7 @@ private:
             gguf::Q8DotFn fns[gguf::kQ8MaxTile + 1] = {nullptr};
             for (int nt = 1; nt <= gguf::kQ8MaxTile; ++nt) fns[nt] = gguf::q8_dot_fn(W.type, nt);
             const gguf::Q8ActBuffer& A = *xq;
-            pool_.run(n_tasks, [&](int task, int) {
+            active_pool.run(n_tasks, [&](int task, int) {
                 const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
                 gguf::Q8ActRow xs[gguf::kQ8MaxTile];
                 float out[gguf::kQ8MaxTile];
@@ -2095,7 +2345,7 @@ private:
             });
             return;
         }
-        pool_.run(n_tasks, [&](int task, int) {
+        active_pool.run(n_tasks, [&](int task, int) {
             const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
             for (int tb = 0; tb < T; tb += kTokBlock) {
                 const int te = std::min(T, tb + kTokBlock);
@@ -2110,6 +2360,9 @@ private:
     }
 
     static uint64_t read_host_avail_bytes() {
+#ifdef _WIN32
+        return ink::win32::available_ram_bytes();
+#else
         if (FILE* f = std::fopen("/proc/meminfo", "r")) {
             char line[256];
             uint64_t avail = 0;
@@ -2126,6 +2379,7 @@ private:
         }
         const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
         return (pages > 0 && psz > 0) ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz) / 2 : 0;
+#endif
     }
 
     uint64_t compute_host_ram_envelope() const {
@@ -2197,6 +2451,26 @@ private:
         auto vk = std::make_unique<VkGgufBackend>();
         vk->init(single_dev_spec, vulkan_budget_gb, host_env);
         vk->set_weight_source(gguf.path(), gguf.raw_data(), gguf.file_size());
+        if (vk_prefill_min_t > 0) vk->set_prefill_min_t(vk_prefill_min_t);
+
+        bool has_qkv_bias = false;
+        for (const auto& L : layers) {
+            if (!L.bq.empty() || !L.bk.empty() || !L.bv.empty()) {
+                has_qkv_bias = true;
+                break;
+            }
+        }
+        if (has_qkv_bias && kv_type == KvCacheType::Q4) {
+            kv_type = KvCacheType::Q8;
+            if (!quiet) {
+                fprintf(stderr, "[generic-vulkan] Detected QKV-bias outlier architecture (%s): auto-upgraded KV cache to Q8 for coherence and SSD cache parity\n",
+                        cfg.arch.c_str());
+            }
+        }
+        if (vk->can_zero_copy_uma() && gguf.is_open() && gguf.raw_data() && gguf.file_size() > 0 &&
+            gguf.enable_private_cow_for_gpu_import()) {
+            vk->attach_host_mapping(gguf.raw_data(), gguf.file_size(), /*page_backed_mmap=*/true);
+        }
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), reserving GPU KV room for dense resident layers before spending
         // the last bytes of budget on tail projections so full-layer 1-submit/token residency activates cleanly.
@@ -2210,11 +2484,12 @@ private:
                 if (w->data) b += (uint64_t)w->N * w->row_bytes;
             return b;
         };
+        size_t chosen_kl = 0;
         if (!cfg.is_mla && cfg.expert_count == 0 && !layers.empty() && kvd > 0 && req_max_seq > 0 &&
             cfg.head_dim % 4 == 0 && cfg.head_dim <= (int)warpgrid::vulkan::spirv::kAttnMaxHeadDim) {
             const bool can_quant = (cfg.head_dim % (int)warpgrid::vulkan::spirv::kKvQuantBlockElems) == 0;
             const std::vector<warpgrid::vulkan::VkKvFmt> candidates = vkb::resident_kv_candidates(
-                can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0);
+                can_quant, kv_type == KvCacheType::Q4, kv_type == KvCacheType::Q8, vulkan_kv_fp16, kvd % 2 == 0, has_qkv_bias);
             // Measure how many dense layers (+ LM head) fit purely as weights so KV residency prefers keeping
             // all max_w_layers (+ head) resident first, and never cannibalizes > 4 GPU layers into CPU fallback.
             std::vector<uint64_t> prefix_w(layers.size() + 1, 0);
@@ -2226,7 +2501,6 @@ private:
                 if (prefix_w[l + 1] <= vk->remaining_bytes()) max_w_layers = l + 1;
             }
             const uint64_t head_w_est = output.data ? (uint64_t)output.N * output.row_bytes : 0;
-            const size_t min_keep = (max_w_layers > 4) ? (max_w_layers - 4) : max_w_layers;
             auto try_pick = [&](size_t keep_layers, uint64_t extra_w) -> bool {
                 if (keep_layers == 0) return false;
                 const uint64_t need_w = prefix_w[keep_layers] + extra_w;
@@ -2247,15 +2521,31 @@ private:
                 }
                 return false;
             };
-            // Pass 1: preserve ALL max_w_layers + LM head (zero CPU fallback); Pass 2: all max_w_layers; Pass 3: <=4 layer trade.
-            if (!try_pick(max_w_layers, (max_w_layers == layers.size()) ? head_w_est : 0ull)) {
-                if (!try_pick(max_w_layers, 0ull)) {
-                    try_pick(min_keep, 0ull);
+            // Budget partial resident layers: search downward from max_w_layers to prevent the
+            // 32/32 -> 0/32 all-or-nothing cliff, prioritizing offloading the LM head when all layers fit.
+            bool picked = false;
+            for (size_t kl = max_w_layers; kl >= 1; --kl) {
+                const uint64_t extra = (kl == layers.size()) ? head_w_est : 0ull;
+                if (try_pick(kl, extra)) {
+                    picked = true;
+                    chosen_kl = kl;
+                    break;
+                }
+            }
+            if (!picked) {
+                for (size_t kl = max_w_layers; kl >= 1; --kl) {
+                    if (try_pick(kl, 0ull)) {
+                        picked = true;
+                        chosen_kl = kl;
+                        break;
+                    }
                 }
             }
         }
         uint64_t kv_reserved = 0;
+        const size_t upload_limit = (chosen_kl > 0) ? chosen_kl : layers.size();
         for (size_t l = 0; l < layers.size(); ++l) {
+            if (chosen_kl > 0 && l >= upload_limit && kv_reserved > 0) break;
             const GenericLayer& L = layers[l];
             VkLayerIds& id = vk_ids_[l];
             // Check if keeping KV headroom for already-resident layers + this layer fits.
@@ -2316,15 +2606,19 @@ private:
             rc.vocab_size = cfg.vocab_size;
             rc.max_kv_seq = gpu_kv_seq;
             rc.kv_fmt = gpu_kv_fmt;
+            rc.has_qkv_bias = has_qkv_bias;
             n_res = vk->setup_resident(rc, rdescs, rope.inv_freq, out_norm_id, vk_out_);
         }
         vk_ = std::move(vk);
         if (!quiet) {
-            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices, resident=%d/%d layers%s (kv=%s %dctx, %.2f GB)\n",
+            fprintf(stderr,
+                    "[generic-vulkan] device=%s offloaded=%d/%d matrices (zero_copy=%d), resident=%d/%d layers%s "
+                    "(kv=%s %dctx, %.2f GB total: %.2f GB zero-copy + %.2f GB alloc)\n",
                     vk_->device_name().c_str(), vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1,
-                    n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
+                    vk_->zero_copy_matrices(), n_res, (int)layers.size(), vk_->resident_has_head() ? "+head" : "",
                     warpgrid::vulkan::kv_fmt_name(vk_->resident_kv_fmt()), vk_->resident_max_seq(),
-                    (double)vk_->resident_bytes() / 1e9);
+                    (double)vk_->resident_bytes() / 1e9, (double)vk_->zero_copy_bytes() / 1e9,
+                    (double)vk_->allocated_bytes() / 1e9);
         }
 #else
         (void)host_env;
@@ -2335,9 +2629,45 @@ private:
 #endif
     }
 
-    // y = W x for T tokens: on the Vulkan device(s) when W is resident there (vk_id >= 0), else the CPU matmul.
+    // ---- C99 Accelerator / NPU plugin offload ----
+    void init_plugin(uint64_t host_env) {
+        plugin_ids_.assign(layers.size(), VkLayerIds{});
+        plugin_out_ = -1;
+        plugin_.reset();
+        if (plugin_path.empty()) return;
+        auto pl = std::make_unique<AcceleratorPlugin>();
+        pl->load(plugin_path, plugin_config, host_env);
+        auto up_if = [&](const GgufMatrix& m, int vk_id) -> int {
+            if (!m.data || vk_id >= 0) return -1;
+            const size_t raw_bytes = (size_t)m.N * (size_t)m.row_bytes;
+            return pl->upload_matrix(m.type, m.data, raw_bytes, m.K, m.N);
+        };
+        for (size_t l = 0; l < layers.size(); ++l) {
+            const GenericLayer& L = layers[l];
+            const VkLayerIds& vid = vk_ids_[l];
+            VkLayerIds& pid = plugin_ids_[l];
+            pid.q = up_if(L.wq, vid.q);
+            pid.k = up_if(L.wk, vid.k);
+            pid.v = up_if(L.wv, vid.v);
+            pid.o = up_if(L.wo, vid.o);
+            pid.gate = up_if(L.w_gate, vid.gate);
+            pid.up = up_if(L.w_up, vid.up);
+            pid.down = up_if(L.w_down, vid.down);
+        }
+        plugin_out_ = up_if(output, vk_out_);
+        plugin_ = std::move(pl);
+        if (!quiet) {
+            fprintf(stderr,
+                    "[generic-plugin] loaded '%s' (vendor=%s, caps=0x%x, min_prefill_t=%d) | offloaded=%d/%d matrices\n",
+                    plugin_->info().name, plugin_->info().vendor, plugin_->info().caps, plugin_->min_prefill_t(),
+                    plugin_offloaded_matrices(), (int)layers.size() * 7 + 1);
+        }
+    }
+
+    // y = W x for T tokens: on the Vulkan device(s) when W is resident there (vk_id >= 0),
+    // else on the optional C99 Accelerator/NPU plugin when enabled for this T, else the CPU matmul.
     void project(const GgufMatrix& W, int vk_id, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
-                 const gguf::Q8ActBuffer* xq = nullptr) {
+                 const gguf::Q8ActBuffer* xq = nullptr, int plugin_id = -1) {
 #ifdef WARPGRID_VULKAN
         if (vk_pool_ && vk_id >= 0) {
             vk_pool_->matmul(vk_id, x, T, y, bias);
@@ -2349,13 +2679,16 @@ private:
         }
 #endif
         (void)vk_id;
+        if (plugin_ && plugin_id >= 0 && plugin_->should_offload(T)) {
+            if (plugin_->matmul(plugin_id, x, T, y, bias)) return;
+        }
         matmul(W, x, T, y, bias, xq);
     }
 
     // n projections (Q/K/V or gate/up) of the same x: one fused Vulkan submit when all are resident, else
     // per-matrix (CPU ones share one quantized activation buffer).
     void project_group(int n, const GgufMatrix* const* W, const int* vk_id, const float* x, int T, int64_t K,
-                       float* const* y, const std::vector<float>* const* bias) {
+                       float* const* y, const std::vector<float>* const* bias, const int* plugin_id = nullptr) {
 #ifdef WARPGRID_VULKAN
         bool all = vk_ != nullptr;
         for (int i = 0; i < n; ++i) all = all && vk_id[i] >= 0;
@@ -2365,9 +2698,14 @@ private:
         }
 #endif
         bool q8 = false;
-        for (int i = 0; i < n; ++i) q8 = q8 || (vk_id[i] < 0 && uses_q8(*W[i]));
+        for (int i = 0; i < n; ++i) {
+            const bool on_plugin = (plugin_ && plugin_id && plugin_id[i] >= 0 && plugin_->should_offload(T));
+            q8 = q8 || (vk_id[i] < 0 && !on_plugin && uses_q8(*W[i]));
+        }
         if (q8) quantize_act(x, T, K, actq_);
-        for (int i = 0; i < n; ++i) project(*W[i], vk_id[i], x, T, y[i], bias[i], q8 ? &actq_ : nullptr);
+        for (int i = 0; i < n; ++i) {
+            project(*W[i], vk_id[i], x, T, y[i], bias[i], q8 ? &actq_ : nullptr, plugin_id ? plugin_id[i] : -1);
+        }
     }
 
     void store_kv_row(const float* src, uint8_t* dst, int kv, int pos) const {
@@ -2392,7 +2730,8 @@ private:
     void attention(int layer, const int32_t* slots, const int32_t* pos, int T) {
         const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
         const float scale = 1.0f / std::sqrt((float)hd);
-        const int nthr = pool_.size();
+        CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+        const int nthr = active_pool.size();
         // Sliding window: the query at position p sees keys [p + 1 - window, p] (clamped at 0).
         const int window = cfg.sliding_window_size;
         auto first_key = [window](int p) { return window > 0 ? std::max(0, p + 1 - window) : 0; };
@@ -2410,7 +2749,7 @@ private:
         if ((int)thr_vrow_.size() < nthr) thr_vrow_.resize((size_t)nthr);
         if ((int)thr_ml_.size() < nthr) thr_ml_.resize((size_t)nthr);
 
-        pool_.run(n_tasks, [&](int task, int tid) {
+        active_pool.run(n_tasks, [&](int task, int tid) {
             const int split = task % nsplit;
             const int kvh = (task / nsplit) % Hkv;
             const int t = task / (nsplit * Hkv);
@@ -2531,12 +2870,13 @@ private:
                                 : L.wv_b.row((int64_t)h * d_v + d);
         };
 
-        const int nthr = pool_.size();
+        CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+        const int nthr = active_pool.size();
         if ((int)thr_scores_.size() < nthr) thr_scores_.resize((size_t)nthr);
         if ((int)thr_vrow_.size() < nthr) thr_vrow_.resize((size_t)nthr);
         if ((int)thr_ml_.size() < nthr) thr_ml_.resize((size_t)nthr);
 
-        pool_.run(T * Hq, [&](int task, int tid) {
+        active_pool.run(T * Hq, [&](int task, int tid) {
             const int t = task / Hq;
             const int h = task % Hq;
             const int slot = slots[t];
@@ -2665,10 +3005,11 @@ private:
             }
         }
 
-        const int nthr = pool_.size();
+        CpuThreadPool& active_pool = (T == 1 && use_decode_pool_) ? decode_pool_ : pool_;
+        const int nthr = active_pool.size();
         if ((int)thr_scores_.size() < nthr) thr_scores_.resize((size_t)nthr);
 
-        pool_.run(T * Hq, [&](int task, int tid) {
+        active_pool.run(T * Hq, [&](int task, int tid) {
             const int t = task / Hq;
             const int h = task % Hq;
             const int lo = first_key(pos[t]);
@@ -3033,6 +3374,7 @@ private:
         for (int l = start_layer; l < cfg.num_layers; ++l) {
             const GenericLayer& L = layers[(size_t)l];
             const VkLayerIds& vid = vk_ids_[(size_t)l];
+            const VkLayerIds& pid = plugin_ids_[(size_t)l];
             auto t0 = clk::now();
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
@@ -3049,7 +3391,7 @@ private:
                         rms_norm_row(q_a_.data() + (size_t)t * d_q, L.q_a_norm.data(), q_a_.data() + (size_t)t * d_q, d_q, cfg.rms_eps);
                     matmul(L.wq_b, q_a_.data(), T, q_.data(), L.bq.empty() ? nullptr : &L.bq);
                 } else {
-                    project(L.wq, vid.q, xn_.data(), T, q_.data(), L.bq.empty() ? nullptr : &L.bq, q8_xn ? &actq_ : nullptr);
+                    project(L.wq, vid.q, xn_.data(), T, q_.data(), L.bq.empty() ? nullptr : &L.bq, q8_xn ? &actq_ : nullptr, pid.q);
                 }
                 matmul(L.wkv_a, xn_.data(), T, kv_a_.data(), nullptr, q8_xn ? &actq_ : nullptr);
                 for (int t = 0; t < T; ++t) {
@@ -3067,9 +3409,10 @@ private:
                 {
                     const GgufMatrix* W[3] = {&L.wq, &L.wk, &L.wv};
                     const int ids[3] = {vid.q, vid.k, vid.v};
+                    const int pids[3] = {pid.q, pid.k, pid.v};
                     float* ys[3] = {q_.data(), k_.data(), v_.data()};
                     const std::vector<float>* bs[3] = {&L.bq, &L.bk, &L.bv};
-                    project_group(3, W, ids, xn_.data(), T, D, ys, bs);
+                    project_group(3, W, ids, xn_.data(), T, D, ys, bs, pids);
                 }
                 for (int t = 0; t < T; ++t) {
                     const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
@@ -3094,7 +3437,7 @@ private:
                 attention(l, slots, pos, T);
             }
             auto t2 = clk::now();
-            project(L.wo, vid.o, att_.data(), T, tmp_d_.data());
+            project(L.wo, vid.o, att_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.o);
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
@@ -3104,14 +3447,15 @@ private:
             } else {
                 const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
                 const int ids[2] = {vid.gate, vid.up};
+                const int pids[2] = {pid.gate, pid.up};
                 float* ys[2] = {gate_.data(), up_.data()};
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
-                project_group(2, W, ids, xn_.data(), T, D, ys, bs);
+                project_group(2, W, ids, xn_.data(), T, D, ys, bs, pids);
                 for (size_t i = 0; i < (size_t)T * I; ++i) {
                     float gv = gate_[i];
                     gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
                 }
-                project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data());
+                project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data(), nullptr, nullptr, pid.down);
                 for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             }
             auto t4 = clk::now();
@@ -3127,7 +3471,7 @@ private:
         for (int i = 0; i < n_logits; ++i)
             rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps);
         logits_.resize((size_t)n_logits * cfg.vocab_size);
-        project(output, vk_out_, hn.data(), n_logits, logits_.data());
+        project(output, vk_out_, hn.data(), n_logits, logits_.data(), nullptr, nullptr, plugin_out_);
         for (int i = 0; i < n_logits; ++i) {
             float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
             for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();

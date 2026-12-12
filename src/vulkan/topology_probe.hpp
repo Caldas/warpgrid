@@ -350,12 +350,20 @@ inline std::vector<GpuTopologyEntry> probe_gpu_topology(Instance& inst, const st
         return out;
     }
     // Probe all candidate GPUs concurrently so total startup latency is max(gpu_i), not sum(gpu_i).
+    // Uses RAII-joined std::thread (portable to Android NDK libc++ without experimental std::jthread).
     std::vector<std::exception_ptr> errs(n, nullptr);
     {
-        std::vector<std::jthread> th;
-        th.reserve(n);
+        struct ThreadJoinGuard {
+            std::vector<std::thread> threads;
+            ~ThreadJoinGuard() {
+                for (auto& t : threads) {
+                    if (t.joinable()) t.join();
+                }
+            }
+        } guard;
+        guard.threads.reserve(n);
         for (size_t i = 0; i < n; ++i) {
-            th.emplace_back([&, i] {
+            guard.threads.emplace_back([&, i] {
                 try {
                     out[i] = probe_single_gpu(inst, inst.devices()[device_indices[i]]);
                 } catch (...) {
@@ -363,7 +371,7 @@ inline std::vector<GpuTopologyEntry> probe_gpu_topology(Instance& inst, const st
                 }
             });
         }
-    }  // std::jthread joins cleanly even if an earlier construction threw
+    }
     for (auto& ep : errs) {
         if (ep) std::rethrow_exception(ep);
     }

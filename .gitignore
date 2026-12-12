@@ -1,5 +1,7 @@
 warpgrid
 warpgrid-nocuda
+warpgrid-android-*
+libwarpgrid_android.so
 *.o
 *.air
 *.metallib

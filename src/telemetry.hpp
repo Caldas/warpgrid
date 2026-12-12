@@ -2,12 +2,15 @@
 #include "json.hpp"
 #include "memory_budget.hpp"
 #include "runtime_profile.hpp"
+#include "win32_compat.hpp"
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__CUDA_ARCH__)
 #include <cpuid.h>
 #endif
@@ -920,6 +923,9 @@ class OtlpExporter {
     }
 
     void post_json(const std::string& body) const {
+#ifdef _WIN32
+        ink::win32::ensure_winsock();
+#endif
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -928,24 +934,30 @@ class OtlpExporter {
         if (::getaddrinfo(url_.host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
             return;
         }
-        int fd = -1;
+        socket_t fd = kInvalidSocket;
         for (addrinfo* p = res; p != nullptr; p = p->ai_next) {
             fd = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-            if (fd < 0) continue;
+            if (fd == kInvalidSocket) continue;
+#ifdef _WIN32
+            DWORD tv_ms = 2000;
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
             timeval tv{};
             tv.tv_sec = 2;
             ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
-            if (::connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
-            ::close(fd);
-            fd = -1;
+            if (::connect(fd, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
+            ink::win32::close_socket(fd);
+            fd = kInvalidSocket;
         }
         ::freeaddrinfo(res);
-        if (fd < 0) return;
+        if (fd == kInvalidSocket) return;
 
         std::string host_hdr = (url_.host.find(':') != std::string::npos)
             ? ("[" + url_.host + "]") : url_.host;
@@ -961,13 +973,13 @@ class OtlpExporter {
 #else
             int flags = 0;
 #endif
-            ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, flags);
+            ssize_t n = ::send(fd, req.data() + sent, static_cast<int>(req.size() - sent), flags);
             if (n <= 0) break;
             sent += (size_t)n;
         }
         char drain[256];
         (void)::recv(fd, drain, sizeof(drain), 0);
-        ::close(fd);
+        ink::win32::close_socket(fd);
     }
 
     void run_loop() {

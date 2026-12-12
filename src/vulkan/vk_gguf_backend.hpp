@@ -33,7 +33,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include "../win32_compat.hpp"
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace ink {
@@ -105,18 +109,24 @@ inline uint32_t pick_device(const std::vector<DeviceInfo>& devs, const std::stri
 
 // Weight budget in bytes coordinated with the host RAM envelope.
 // host_envelope_bytes: remaining host RAM envelope (from --ram-budget or 70% of MemAvailable); 0 = uncoordinated.
-inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint64_t host_envelope_bytes) {
+// zero_copy_uma: true when UMA weights are imported zero-copy from mmap (VK_EXT_external_memory_host),
+// eliminating the 2x host RAM duplication and unlocking ~85% of the host envelope instead of 50%.
+inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint64_t host_envelope_bytes,
+                                    bool zero_copy_uma = false) {
     uint64_t b;
     if (budget_gb > 0.0) {
         b = static_cast<uint64_t>(budget_gb * 1e9);
     } else {
-        b = d.device_local_bytes / 10 * 7;
+        b = zero_copy_uma ? (d.device_local_bytes / 20 * 17) : (d.device_local_bytes / 10 * 7);
         if (d.device_local_budget > 0) b = std::min<uint64_t>(b, d.device_local_budget / 10 * 9);
     }
     const bool shares_ram = d.unified_memory || d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                             d.type == VK_PHYSICAL_DEVICE_TYPE_CPU;
     if (shares_ram && host_envelope_bytes > 0) {
-        b = std::min<uint64_t>(b, host_envelope_bytes / 4 * 3);
+        // Without zero-copy, copying mmap weights into VkBuf duplicates them in RAM (cap at 50%).
+        // With zero-copy UMA import, mmap pages are shared directly with the GPU (safe up to 85%).
+        const uint64_t uma_cap = zero_copy_uma ? ((host_envelope_bytes * 17ull) / 20ull) : (host_envelope_bytes / 2ull);
+        b = std::min<uint64_t>(b, uma_cap);
     }
     if (d.device_local_bytes > 0) b = std::min<uint64_t>(b, d.device_local_bytes);
     return b;
@@ -141,16 +151,17 @@ inline uint64_t resident_kv_cap_bytes(bool shares_ram, uint64_t budget, uint64_t
  * is the last resort.
  */
 inline std::vector<warpgrid::vulkan::VkKvFmt> resident_kv_candidates(bool can_quant, bool want_q4, bool want_q8,
-                                                                      bool force_f16, bool even_kvd) {
+                                                                      bool force_f16, bool even_kvd,
+                                                                      bool disallow_q4 = false) {
     using F = warpgrid::vulkan::VkKvFmt;
-    if (can_quant && want_q4) return {F::Q4};
-    if (can_quant && want_q8) return {F::Q8, F::Q4};
+    if (can_quant && want_q4) return disallow_q4 ? std::vector<F>{F::Q8} : std::vector<F>{F::Q4};
+    if (can_quant && want_q8) return disallow_q4 ? std::vector<F>{F::Q8} : std::vector<F>{F::Q8, F::Q4};
     std::vector<F> out;
     if (!force_f16) out.push_back(F::F32);
     if (can_quant && even_kvd) out.push_back(F::F16);
     if (can_quant) {
         out.push_back(F::Q8);
-        out.push_back(F::Q4);
+        if (!disallow_q4) out.push_back(F::Q4);
     }
     if (out.empty()) out.push_back(F::F32);
     return out;
@@ -170,11 +181,18 @@ inline uint64_t resident_kv_budget(warpgrid::vulkan::VkKvFmt fmt, bool shares_ra
 }
 
 inline uint64_t host_ram_bytes() {
+#ifdef _WIN32
+    return ink::win32::total_ram_bytes();
+#else
     const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
     return pages > 0 && psz > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz) : 0;
+#endif
 }
 
 inline uint64_t host_available_ram_bytes() {
+#ifdef _WIN32
+    return ink::win32::available_ram_bytes();
+#else
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
         uint64_t avail = 0;
@@ -190,6 +208,7 @@ inline uint64_t host_available_ram_bytes() {
         if (avail > 0) return avail;
     }
     return host_ram_bytes() / 2;
+#endif
 }
 
 // Vulkan kernel for a GGUF tensor type, or false when the type / shape is not offloadable.
@@ -230,11 +249,91 @@ public:
         k_ = std::make_unique<wv::VkKernels>(*ctx_);
         batch_ = std::make_unique<wv::VkBatch>(*ctx_, 16);
         const uint64_t env = host_envelope_bytes > 0 ? host_envelope_bytes : (vkb::host_available_ram_bytes() * 7 / 10);
-        budget_ = vkb::weight_budget_bytes(di, budget_gb, env);
+        budget_gb_ = budget_gb;
+        host_env_ = env;
+        budget_ = vkb::weight_budget_bytes(di, budget_gb, env, /*zero_copy_uma=*/false);
         // Scratch for activations comes out of the same pool (<= ~32 MiB at tmax=128); keep a 96 MiB reserve.
         reserve_ = std::min<uint64_t>(budget_ / 32, 96ull << 20);
         used_ = 0;
+        zero_copy_bytes_ = 0;
+        zero_copy_matrices_ = 0;
+        zero_copy_uma_ = false;
+        host_map_base_ = nullptr;
+        host_map_end_ = 0;
         mats_.clear();
+        imported_slices_.clear();
+        if (di.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || di.unified_memory) {
+            prefill_min_t_ = 64;
+        } else {
+            prefill_min_t_ = 16;
+        }
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(prefill_min_t_);
+    }
+
+    int prefill_min_t() const { return k_ ? static_cast<int>(k_->effective_prefill_min_t()) : prefill_min_t_; }
+    void set_prefill_min_t(int t) {
+        prefill_min_t_ = std::max(0, t);
+        if (k_) k_->prefill_min_t = static_cast<uint32_t>(prefill_min_t_);
+    }
+
+    // Attach an existing page-aligned host weight mapping (such as a read-only mmap'd GGUF file)
+    // for zero-copy UMA GPU execution via VK_EXT_external_memory_host. Only activates on unified-memory
+    // devices (Intel/AMD iGPU/APU); discrete GPUs keep copying weights to fast device-local VRAM.
+    // Returns true if zero-copy import succeeded. Caller must keep [base, base + file_size) alive
+    // until this VkGgufBackend is destroyed.
+    bool attach_host_mapping(const uint8_t* base, size_t file_size, bool page_backed_mmap = true) {
+        namespace wv = warpgrid::vulkan;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ctx_ || !base || file_size == 0) return false;
+        const wv::DeviceInfo& di = ctx_->info();
+        if (!di.unified_memory || !ctx_->has_ext_memory_host()) return false;
+
+        const uint64_t align = std::max<uint64_t>(4096ull, di.min_imported_host_ptr_align);
+        if ((align & (align - 1)) != 0) return false;
+        if ((reinterpret_cast<uintptr_t>(base) % align) != 0) return false;
+
+        uint64_t safe_end = 0;
+        if (page_backed_mmap) {
+#ifdef _WIN32
+            const uint64_t page_sz = 4096ull;
+#else
+            const long psz = ::sysconf(_SC_PAGE_SIZE);
+            const uint64_t page_sz = (psz > 0) ? static_cast<uint64_t>(psz) : 4096ull;
+#endif
+            if (align <= page_sz) {
+                safe_end = ((static_cast<uint64_t>(file_size) + align - 1ull) / align) * align;
+            } else {
+                safe_end = (static_cast<uint64_t>(file_size) / align) * align;
+            }
+        } else {
+            safe_end = (static_cast<uint64_t>(file_size) / align) * align;
+        }
+        if (safe_end < align) return false;
+
+        const uint64_t max_range = std::min<uint64_t>(di.max_storage_buffer_range, 1ull << 30);
+        const uint64_t chunk_bytes = (max_range / align) * align;
+        if (chunk_bytes < align) return false;
+
+        std::vector<ImportedSlice> slices;
+        try {
+            for (uint64_t off = 0; off < safe_end; off += chunk_bytes) {
+                const uint64_t len = std::min<uint64_t>(chunk_bytes, safe_end - off);
+                auto buf = std::make_unique<wv::VkBuf>(wv::VkBuf::import_host_readonly(*ctx_, base + off, len));
+                slices.push_back(ImportedSlice{off, len, std::move(buf)});
+            }
+        } catch (const std::exception&) {
+            return false;  // Driver rejected host-pointer import: fall back cleanly to copy path.
+        }
+        if (slices.empty()) return false;
+
+        imported_slices_ = std::move(slices);
+        host_map_base_ = base;
+        host_map_end_ = safe_end;
+        zero_copy_uma_ = true;
+        // Recompute UMA budget now that weights do not duplicate host RAM.
+        budget_ = vkb::weight_budget_bytes(di, budget_gb_, host_env_, /*zero_copy_uma=*/true);
+        reserve_ = std::min<uint64_t>(budget_ / 32, 96ull << 20);
+        return true;
     }
 
     /**
@@ -260,20 +359,30 @@ public:
     uint64_t file_upload_bytes() const { return file_upload_bytes_.load(std::memory_order_relaxed); }
 
     bool ready() const { return ctx_ != nullptr; }
+    bool can_zero_copy_uma() const {
+        return ctx_ != nullptr && ctx_->info().unified_memory && ctx_->has_ext_memory_host();
+    }
     bool shares_host_ram() const {
         if (!ctx_) return false;
         const auto& d = ctx_->info();
         return d.unified_memory || d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                d.type == VK_PHYSICAL_DEVICE_TYPE_CPU;
     }
+    bool zero_copy_uma() const { return zero_copy_uma_; }
     const std::string& device_name() const { return ctx_->info().name; }
     const warpgrid::vulkan::DeviceInfo& device_info() const { return ctx_->info(); }
     uint64_t budget_bytes() const { return budget_; }
     bool resident_kv_fp16() const { return res_cfg_.kv_fmt == warpgrid::vulkan::VkKvFmt::F16; }
     uint64_t reserve_bytes() const { return reserve_; }
-    uint64_t resident_bytes() const { return used_; }
-    uint64_t remaining_bytes() const { return budget_ > used_ + reserve_ ? (budget_ - used_ - reserve_) : 0; }
+    uint64_t allocated_bytes() const { return used_; }
+    uint64_t zero_copy_bytes() const { return zero_copy_bytes_; }
+    uint64_t resident_bytes() const { return used_ + zero_copy_bytes_; }
+    uint64_t remaining_bytes() const {
+        const uint64_t total = used_ + zero_copy_bytes_;
+        return budget_ > total + reserve_ ? (budget_ - total - reserve_) : 0;
+    }
     int resident_matrices() const { return static_cast<int>(mats_.size()); }
+    int zero_copy_matrices() const { return zero_copy_matrices_; }
     int resident_layers() const { return resident_layers_; }
     bool resident_has_head() const { return resident_layers_ > 0 && out_norm_id_ >= 0 && out_mat_id_ >= 0; }
     int resident_max_seq() const { return res_cfg_.max_kv_seq; }
@@ -369,7 +478,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (!ctx_ || v.empty()) return -1;
         const uint64_t raw = static_cast<uint64_t>(v.size()) * 4;
-        if (used_ + raw + reserve_ > budget_) return -1;
+        if (used_ + zero_copy_bytes_ + raw + reserve_ > budget_) return -1;
         try {
             auto buf = std::make_unique<wv::VkBuf>(*ctx_, raw);
             buf->upload(v);
@@ -393,6 +502,7 @@ public:
         int vocab_size = 0;
         int max_kv_seq = 0;
         warpgrid::vulkan::VkKvFmt kv_fmt = warpgrid::vulkan::VkKvFmt::F32;
+        bool has_qkv_bias = false;
     };
     struct ResidentLayerDesc {
         int wq = -1, wk = -1, wv = -1, wo = -1, wg = -1, wu = -1, wd = -1;
@@ -418,7 +528,9 @@ public:
         out_mat_id_ = -1;
         if (!ctx_ || descs.empty() || rc.max_kv_seq <= 0) return 0;
         if (rc.head_dim % 4 != 0 || rc.head_dim > (int)wv::spirv::kAttnMaxHeadDim) return 0;
-        if (rc.kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
+        const warpgrid::vulkan::VkKvFmt eff_kv_fmt =
+            (rc.kv_fmt == wv::VkKvFmt::Q4 && rc.has_qkv_bias) ? wv::VkKvFmt::Q8 : rc.kv_fmt;
+        if (eff_kv_fmt != wv::VkKvFmt::F32 && (rc.head_dim % (int)wv::spirv::kKvQuantBlockElems) != 0) return 0;
         if (rc.num_kv_heads <= 0 || rc.num_heads % rc.num_kv_heads != 0) return 0;
 
         // Upload double-split (hi, lo) RoPE frequency table (preserves YaRN/linear/Llama-3 scaling).
@@ -435,7 +547,7 @@ public:
         }
 
         const uint64_t kv_dim = static_cast<uint64_t>(rc.num_kv_heads) * static_cast<uint64_t>(rc.head_dim);
-        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(rc.kv_fmt, kv_dim);
+        const uint64_t kv_one_bytes = static_cast<uint64_t>(rc.max_kv_seq) * wv::kv_token_bytes(eff_kv_fmt, kv_dim);
         if (kv_one_bytes == 0 || kv_one_bytes > ctx_->info().max_storage_buffer_range) return 0;
 
         for (size_t l = 0; l < descs.size(); ++l) {
@@ -444,7 +556,7 @@ public:
                 d.attn_norm < 0 || d.ffn_norm < 0) {
                 break;
             }
-            if (used_ + 2 * kv_one_bytes + reserve_ > budget_) break;
+            if (used_ + zero_copy_bytes_ + 2 * kv_one_bytes + reserve_ > budget_) break;
             try {
                 wv::VkBuf bk(*ctx_, kv_one_bytes);
                 wv::VkBuf bv(*ctx_, kv_one_bytes);
@@ -459,6 +571,7 @@ public:
         resident_layers_ = static_cast<int>(res_layers_.size());
         if (resident_layers_ == 0) return 0;
         res_cfg_ = rc;
+        res_cfg_.kv_fmt = eff_kv_fmt;
         if (resident_layers_ == (int)descs.size() && out_norm_id >= 0 && out_mat_id >= 0) {
             out_norm_id_ = out_norm_id;
             out_mat_id_ = out_mat_id;
@@ -499,8 +612,8 @@ public:
 
         auto dispatch_gemv = [&](int mat_id, wv::BufView xv, wv::BufView yv, bool acc, uint32_t tc) {
             const Mat& m = *mats_[static_cast<size_t>(mat_id)];
-            if (m.f32) k_->gemv_f32(*res_batch_, m.buf, xv, yv, m.N, m.K, acc, tc);
-            else k_->gemv_gguf(*res_batch_, m.fmt, m.buf, xv, yv, m.N, m.K, acc, tc);
+            if (m.f32) k_->gemv_f32(*res_batch_, m.view(), xv, yv, m.N, m.K, acc, tc);
+            else k_->gemv_gguf(*res_batch_, m.fmt, m.view(), xv, yv, m.N, m.K, acc, tc);
         };
 
         bool produced_logits = false;
@@ -657,21 +770,73 @@ public:
         const uint64_t raw = f32 ? uint64_t(N) * uint64_t(K) * 4 : wv::gguf_fmt_bytes(fmt, size_t(N), size_t(K));
         const uint64_t padded = wv::pad4(raw);
         if (padded > ctx_->info().max_storage_buffer_range) return -1;
-        if (used_ + padded + reserve_ > budget_) return -1;
+        if (used_ + zero_copy_bytes_ + padded + reserve_ > budget_) return -1;
         auto m = std::make_unique<Mat>();
-        try {
-            m->buf = wv::VkBuf(*ctx_, padded);
-            if (!upload_from_source(m->buf, data, raw)) {
-                for (uint64_t off = 0; off < raw; off += kUploadChunk) m->buf.upload(data + off, std::min(kUploadChunk, raw - off), off);
+        bool bound_zero_copy = false;
+        if (zero_copy_uma_ && host_map_base_) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(data);
+            const uintptr_t base = reinterpret_cast<uintptr_t>(host_map_base_);
+            const uint64_t ssbo_align = std::max<uint64_t>(1ull, ctx_->info().min_storage_offset_align);
+            if (p >= base && (p - base) <= host_map_end_ && padded <= host_map_end_ - (p - base)) {
+                const uint64_t rel = static_cast<uint64_t>(p - base);
+                for (const auto& sl : imported_slices_) {
+                    if (rel >= sl.base_off && (rel - sl.base_off) + padded <= sl.len) {
+                        const uint64_t sub_off = rel - sl.base_off;
+                        if ((sub_off % ssbo_align) == 0) {
+                            m->alias = sl.buf.get();
+                            m->offset = sub_off;
+                            m->range = padded;
+                            m->zero_copy = true;
+                            bound_zero_copy = true;
+                        }
+                        break;
+                    }
+                }
+                // Handle a tensor that straddles a 1 GiB chunk boundary by importing a dedicated aligned slice.
+                if (!bound_zero_copy) {
+                    const uint64_t host_align = std::max<uint64_t>(4096ull, ctx_->info().min_imported_host_ptr_align);
+                    const uint64_t sl_off = (rel / host_align) * host_align;
+                    const uint64_t sub_off = rel - sl_off;
+                    const uint64_t sl_len = ((sub_off + padded + host_align - 1ull) / host_align) * host_align;
+                    if ((sub_off % ssbo_align) == 0 && sl_off + sl_len <= host_map_end_ &&
+                        sl_len <= ctx_->info().max_storage_buffer_range) {
+                        try {
+                            auto sbuf = std::make_unique<wv::VkBuf>(
+                                wv::VkBuf::import_host_readonly(*ctx_, host_map_base_ + sl_off, sl_len));
+                            m->alias = sbuf.get();
+                            m->offset = sub_off;
+                            m->range = padded;
+                            m->zero_copy = true;
+                            imported_slices_.push_back(ImportedSlice{sl_off, sl_len, std::move(sbuf)});
+                            bound_zero_copy = true;
+                        } catch (const std::exception&) {
+                            bound_zero_copy = false;
+                        }
+                    }
+                }
             }
-        } catch (const std::exception&) {
-            return -1;  // e.g. VK_ERROR_OUT_OF_DEVICE_MEMORY: this matrix stays on the CPU
+        }
+        if (!bound_zero_copy) {
+            try {
+                m->buf = wv::VkBuf(*ctx_, padded);
+                if (!upload_from_source(m->buf, data, raw)) {
+                    for (uint64_t off = 0; off < raw; off += kUploadChunk)
+                        m->buf.upload(data + off, std::min(kUploadChunk, raw - off), off);
+                }
+            } catch (const std::exception&) {
+                return -1;  // e.g. VK_ERROR_OUT_OF_DEVICE_MEMORY: this matrix stays on the CPU
+            }
         }
         m->f32 = f32;
         m->fmt = fmt;
         m->K = static_cast<uint32_t>(K);
         m->N = static_cast<uint32_t>(N);
-        used_ += padded;
+        if (bound_zero_copy) {
+            zero_copy_bytes_ += padded;
+            ++zero_copy_matrices_;
+        } else {
+            used_ += padded;
+        }
         mats_.push_back(std::move(m));
         return static_cast<int>(mats_.size()) - 1;
     }
@@ -726,8 +891,8 @@ public:
             for (int i = 0; i < n; ++i) {
                 const Mat& m = *mats[i];
                 const wv::BufView xv(dx_, 0, xb), yv(dy_[i], 0, uint64_t(tc) * m.N * 4);
-                if (m.f32) k_->gemv_f32(*batch_, m.buf, xv, yv, m.N, m.K, false, tc);
-                else k_->gemv_gguf(*batch_, m.fmt, m.buf, xv, yv, m.N, m.K, false, tc);
+                if (m.f32) k_->gemv_f32(*batch_, m.view(), xv, yv, m.N, m.K, false, tc);
+                else k_->gemv_gguf(*batch_, m.fmt, m.view(), xv, yv, m.N, m.K, false, tc);
             }
             for (int i = 0; i < n; ++i)
                 if (!dy_[i].host_mapped()) batch_->copy(dy_[i], sy_[i], uint64_t(tc) * mats[i]->N * 4);
@@ -788,11 +953,25 @@ private:
         return true;
     }
 
+    struct ImportedSlice {
+        uint64_t base_off = 0;
+        uint64_t len = 0;
+        std::unique_ptr<warpgrid::vulkan::VkBuf> buf;
+    };
     struct Mat {
         warpgrid::vulkan::VkBuf buf;
+        const warpgrid::vulkan::VkBuf* alias = nullptr;
+        uint64_t offset = 0;
+        uint64_t range = 0;
+        bool zero_copy = false;
         bool f32 = false;
         warpgrid::vulkan::GgufFmt fmt = warpgrid::vulkan::GgufFmt::Q4_0;
         uint32_t K = 0, N = 0;
+
+        warpgrid::vulkan::BufView view() const {
+            return zero_copy ? warpgrid::vulkan::BufView(*alias, offset, range)
+                             : warpgrid::vulkan::BufView(buf, 0, VK_WHOLE_SIZE);
+        }
     };
 
     // Grows a scratch buffer to >= bytes (power-of-two steps, >= 64 KiB): allocations only at new
@@ -810,6 +989,7 @@ private:
     std::unique_ptr<warpgrid::vulkan::VkContext> ctx_;
     std::unique_ptr<warpgrid::vulkan::VkKernels> k_;
     std::unique_ptr<warpgrid::vulkan::VkBatch> batch_;
+    std::vector<ImportedSlice> imported_slices_;
     std::vector<std::unique_ptr<Mat>> mats_;
     std::vector<std::unique_ptr<warpgrid::vulkan::VkBuf>> vecs_;
     ResidentConfig res_cfg_{};
@@ -817,6 +997,7 @@ private:
     std::vector<warpgrid::vulkan::VkBuf> kv_k_, kv_v_;
     warpgrid::vulkan::VkBuf rope_freqs_buf_;
     int resident_layers_ = 0;
+    int prefill_min_t_ = 16;
     int out_norm_id_ = -1, out_mat_id_ = -1;
     std::atomic<uint64_t> resident_submits_{0};
     int src_fd_ = -1;
@@ -826,7 +1007,13 @@ private:
     std::unique_ptr<warpgrid::vulkan::VkBatch> res_batch_;
     warpgrid::vulkan::VkBuf rx_, rxn_, rq_, rk_, rv_, ratt_, rg_, ru_, ract_, rlog_, rsx_, rslog_;
     warpgrid::vulkan::VkBuf dx_, sx_, dy_[kMaxGroup], sy_[kMaxGroup];
-    uint64_t budget_ = 0, reserve_ = 0, used_ = 0;
+    double budget_gb_ = 0.0;
+    uint64_t host_env_ = 0;
+    uint64_t budget_ = 0, reserve_ = 0, used_ = 0, zero_copy_bytes_ = 0;
+    int zero_copy_matrices_ = 0;
+    bool zero_copy_uma_ = false;
+    const uint8_t* host_map_base_ = nullptr;
+    uint64_t host_map_end_ = 0;
     std::mutex mu_;
 };
 

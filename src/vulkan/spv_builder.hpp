@@ -67,6 +67,16 @@ inline constexpr uint32_t kGgufQ6_KBlockBytes = 210;  // ggml block_q6_K: ql[128
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kMagic = 0x07230203u;
 inline constexpr uint32_t kVersion1_0 = 0x00010000u;
+inline constexpr uint32_t kVersion1_3 = 0x00010300u;
+
+namespace cap {
+enum : uint32_t { Shader = 1, GroupNonUniform = 61, GroupNonUniformArithmetic = 63 };
+}
+
+inline bool& tls_use_subgroups() {
+    thread_local bool v = false;
+    return v;
+}
 
 namespace op {
 enum : uint32_t {
@@ -84,6 +94,7 @@ enum : uint32_t {
     FOrdGreaterThan = 186, ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197,
     BitwiseAnd = 199, ControlBarrier = 224, LoopMerge = 246, SelectionMerge = 247, Label = 248,
     Branch = 249, BranchConditional = 250, Return = 253,
+    GroupNonUniformFAdd = 350, GroupNonUniformFMax = 358,
 };
 }  // namespace op
 
@@ -97,7 +108,10 @@ enum : uint32_t {
 };
 }
 namespace builtin {
-enum : uint32_t { NumWorkgroups = 24, WorkgroupId = 26, LocalInvocationId = 27, GlobalInvocationId = 28 };
+enum : uint32_t {
+    NumWorkgroups = 24, WorkgroupId = 26, LocalInvocationId = 27, GlobalInvocationId = 28,
+    SubgroupSize = 36, NumSubgroups = 38, SubgroupId = 40, SubgroupLocalInvocationId = 41,
+};
 }
 namespace glsl {  // GLSL.std.450 extended instruction numbers
 enum : uint32_t {
@@ -108,7 +122,10 @@ enum : uint32_t {
 inline constexpr uint32_t kExecModelGLCompute = 5;
 inline constexpr uint32_t kExecModeLocalSize = 17;
 inline constexpr uint32_t kScopeWorkgroup = 2;
+inline constexpr uint32_t kScopeSubgroup = 3;
+inline constexpr uint32_t kGroupOpReduce = 0;
 inline constexpr uint32_t kSemAcqRelWorkgroup = 0x8 | 0x100;  // AcquireRelease | WorkgroupMemory
+inline constexpr uint32_t kMaxSubgroupsPerWg = kLocalSize / 8;  // 16 (supports SIMD8, 16, 32, 64)
 
 // ---------------------------------------------------------------------------
 // Typed SSA value DSL
@@ -191,7 +208,8 @@ struct PushField {
 // ---------------------------------------------------------------------------
 class Module {
 public:
-    explicit Module(const char* name, uint32_t local_x = kLocalSize) : name_(name), local_x_(local_x) {
+    explicit Module(const char* name, uint32_t local_x = kLocalSize)
+        : name_(name), local_x_(local_x), use_subgroups_(tls_use_subgroups()) {
         for (auto& s : {&debug_, &annot_, &globals_, &fvars_, &body_}) s->reserve(512);
         body_.reserve(4096);
         glsl_ = new_id();
@@ -208,6 +226,7 @@ public:
     const char* name() const { return name_; }
     uint32_t num_bindings() const { return num_bindings_; }
     uint32_t push_bytes() const { return push_bytes_; }
+    bool use_subgroups() const { return use_subgroups_; }
 
     // ---- ids / types ----------------------------------------------------------
     uint32_t new_id() { return bound_++; }
@@ -438,6 +457,32 @@ public:
         return v;
     }
 
+    Val builtin_u32(uint32_t which) {
+        for (const auto& [w, v] : builtins_)
+            if (w == which) return v;
+        if (which == builtin::SubgroupSize || which == builtin::NumSubgroups ||
+            which == builtin::SubgroupId || which == builtin::SubgroupLocalInvocationId) {
+            needs_subgroups_ = true;
+        }
+        const uint32_t var_id = new_id();
+        inst(globals_, op::Variable, {ptr_type(sc::Input, type_id(Ty::U32)), var_id, sc::Input});
+        inst(annot_, op::Decorate, {var_id, dec::BuiltIn, which});
+        interface_.push_back(var_id);
+        const Val v = load({var_id, Ty::U32});
+        builtins_.emplace_back(which, v);
+        return v;
+    }
+
+    Val subgroup_reduce(Val v, bool sum) {
+        if (v.t != Ty::F32) throw std::logic_error(std::string(name_) + ": subgroup_reduce requires F32");
+        needs_subgroups_ = true;
+        const Val scope = cu(kScopeSubgroup);
+        const uint32_t rid = new_id();
+        const uint32_t opc = sum ? op::GroupNonUniformFAdd : op::GroupNonUniformFMax;
+        emit({type_id(Ty::F32), rid, scope.id, kGroupOpReduce, v.id}, opc);
+        return {this, rid, Ty::F32};
+    }
+
     // ---- helpers --------------------------------------------------------------
     Val select(Val cond, Val a, Val b) { return op(op::Select, a.t, {cond, a, b}); }
     Val select(Val cond, Val a, double b) {
@@ -514,8 +559,12 @@ public:
         }
         std::vector<uint32_t> w;
         w.reserve(64 + debug_.size() + annot_.size() + globals_.size() + fvars_.size() + body_.size());
-        w.insert(w.end(), {kMagic, kVersion1_0, 0u, bound_, 0u});
-        inst(w, op::Capability, {1});  // Shader
+        w.insert(w.end(), {kMagic, needs_subgroups_ ? kVersion1_3 : kVersion1_0, 0u, bound_, 0u});
+        inst(w, op::Capability, {cap::Shader});
+        if (needs_subgroups_) {
+            inst(w, op::Capability, {cap::GroupNonUniform});
+            inst(w, op::Capability, {cap::GroupNonUniformArithmetic});
+        }
         inst_str(w, op::ExtInstImport, {glsl_}, "GLSL.std.450");
         inst(w, op::MemoryModel, {0, 1});  // Logical GLSL450
         {
@@ -600,6 +649,8 @@ private:
     uint32_t num_bindings_ = 0, push_bytes_ = 0;
     bool terminated_ = false;
     bool exact_ = false;
+    bool use_subgroups_ = false;
+    bool needs_subgroups_ = false;
 };
 
 // ---- out-of-class DSL definitions -------------------------------------------------
@@ -663,6 +714,24 @@ inline Val operator>(Val a, Val b) { return detail::cmp(a, b, op::UGreaterThan, 
 inline Val operator>(Val a, double b) { return a > a.m->lit(a.t, b); }
 
 inline Val Module::reduce(const Shared& sh, Val lid, Val value, bool sum) {
+    if (use_subgroups_) {
+        const Val sg_id = builtin_u32(builtin::SubgroupId);
+        const Val sg_lane = builtin_u32(builtin::SubgroupLocalInvocationId);
+        const Val num_sg = builtin_u32(builtin::NumSubgroups);
+        const Val sg_sz = builtin_u32(builtin::SubgroupSize);
+        const Val sg_val = subgroup_reduce(value, sum);
+        if_(eq(sg_lane, 0), [&] { store(sh[sg_id], sg_val); });
+        barrier();  // publishes all subgroup partials (and psh in attention)
+        const Var acc2 = var(Ty::F32, sum ? 0.0 : -1.0e30);
+        for_range(sg_lane, num_sg, sg_sz, [&](Val k) {
+            const Val v = load(sh[k]);
+            const Val a = acc2.get();
+            acc2.set(sum ? (a + v) : ext(glsl::FMax, Ty::F32, {a, v}));
+        });
+        const Val out = subgroup_reduce(acc2.get(), sum);
+        barrier();  // allows sh to be reused immediately by caller
+        return out;
+    }
     store(sh[lid], value);
     barrier();
     for (uint32_t s = kLocalSize / 2; s > 0; s /= 2) {
@@ -950,8 +1019,8 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
     // Row partials live at sh[r*STRIDE + lid]; the +T pad puts the T lanes of each of the rows a
     // 32-wide warp/SIMD reads in stage 1 on distinct banks.
     constexpr uint32_t STRIDE = kLocalSize + T;
-    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
-    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Shared sh = m.shared(Ty::F32, m.use_subgroups() ? (R * kMaxSubgroupsPerWg) : (R * STRIDE), "part");
+    const Shared sh2 = m.use_subgroups() ? sh : m.shared(Ty::F32, kLocalSize, "part2");
     const Val lid = m.builtin(builtin::LocalInvocationId)[0];
     const Val wg = m.builtin(builtin::WorkgroupId);
     const Val nwg = m.builtin(builtin::NumWorkgroups);
@@ -1023,8 +1092,17 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
                 const Val dh = dw >> s16;
                 d = half_to_f32(m, dh);
                 const Val wb = wi + w0;
+                const Var w0_var = m.var(Ty::U32);
+                w0_var.set(dw);
+                // Only load W[wb] when odd == 0 and w0 != 0 (25% of cases);
+                // when odd == 1, qs starts at W[wi + 1 + w0] (4-byte aligned, words[0] unused);
+                // when w0 == 0, W[wb] == W[wi] == dw (already in register).
+                m.if_(m.eq(odd, 0) & m.ne(w0, 0), [&] {
+                    w0_var.set(m.load(W[wb]));
+                });
                 Val words[WPL + 1];
-                for (uint32_t k = 0; k <= WPL; ++k) words[k] = m.load(W[wb + k]);
+                words[0] = w0_var.get();
+                for (uint32_t k = 1; k <= WPL; ++k) words[k] = m.load(W[wb + k]);
                 for (uint32_t j = 0; j < WPL; ++j) {
                     // qs word j of this lane = bytes [2 + 4*(w0+j), 6 + 4*(w0+j)) of the block
                     const Val lo16 = words[j] >> 16u;
@@ -1064,34 +1142,61 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
             accs[r].set(m.ext(glsl::Fma, Ty::F32, {d, t, a}));
         }
     });
-    for (uint32_t r = 0; r < R; ++r) {
-        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
-        m.store(dst, accs[r].get());
+    if (m.use_subgroups()) {
+        const Val sg_id = m.builtin_u32(builtin::SubgroupId);
+        const Val sg_lane = m.builtin_u32(builtin::SubgroupLocalInvocationId);
+        const Val num_sg = m.builtin_u32(builtin::NumSubgroups);
+        for (uint32_t r = 0; r < R; ++r) {
+            const Val sg_sum = m.subgroup_reduce(accs[r].get(), true);
+            m.if_(m.eq(sg_lane, 0), [&] {
+                const Ptr dst = sh[static_cast<double>(r * kMaxSubgroupsPerWg) + sg_id];
+                m.store(dst, sg_sum);
+            });
+        }
+        m.barrier();
+        const Val row = row0 + lid;
+        const Val c1 = lid < R;
+        const Val c2 = row < pc[0];
+        m.if_(c1 & c2, [&] {
+            const Val b2 = lid * kMaxSubgroupsPerWg;
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, num_sg, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[b2 + s])); });
+            const Val c = m.ne(pc[2], 0);
+            const Val yrow = batched ? row + yoff : row;
+            const Val yv = m.load(y[yrow]);
+            const Val prev = m.select(c, yv, 0.0);
+            m.store(y[yrow], tot.get() + prev);
+        });
+    } else {
+        for (uint32_t r = 0; r < R; ++r) {
+            const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+            m.store(dst, accs[r].get());
+        }
+        m.barrier();
+        // stage 1: lane t sums row t/T's partials p, p+T, ..., p+(R-1)T (p = t%T) -> sh2[t]
+        const Val rr = lid >> log2u(T);
+        const Val p = lid & (T - 1);
+        const Val base = (rr * STRIDE) + p;
+        Val s = m.load(sh[base]);
+        for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+        m.store(sh2[lid], s);
+        m.barrier();
+        // stage 2: lane r < R sums the T stage-1 sums of row row0 + r
+        const Val row = row0 + lid;
+        const Val c1 = lid < R;
+        const Val c2 = row < pc[0];
+        m.if_(c1 & c2, [&] {
+            const Val b2 = lid * T;
+            Val tot = m.load(sh2[b2]);
+            for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+            const Val c = m.ne(pc[2], 0);
+            const Val yrow = batched ? row + yoff : row;
+            const Val yv = m.load(y[yrow]);
+            const Val prev = m.select(c, yv, 0.0);
+            const Ptr dst = y[yrow];
+            m.store(dst, tot + prev);
+        });
     }
-    m.barrier();
-    // stage 1: lane t sums row t/T's partials p, p+T, ..., p+(R-1)T (p = t%T) -> sh2[t]
-    const Val rr = lid >> log2u(T);
-    const Val p = lid & (T - 1);
-    const Val base = (rr * STRIDE) + p;
-    Val s = m.load(sh[base]);
-    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
-    m.store(sh2[lid], s);
-    m.barrier();
-    // stage 2: lane r < R sums the T stage-1 sums of row row0 + r
-    const Val row = row0 + lid;
-    const Val c1 = lid < R;
-    const Val c2 = row < pc[0];
-    m.if_(c1 & c2, [&] {
-        const Val b2 = lid * T;
-        Val tot = m.load(sh2[b2]);
-        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
-        const Val c = m.ne(pc[2], 0);
-        const Val yrow = batched ? row + yoff : row;
-        const Val yv = m.load(y[yrow]);
-        const Val prev = m.select(c, yv, 0.0);
-        const Ptr dst = y[yrow];
-        m.store(dst, tot + prev);
-    });
     if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
 }
@@ -1116,8 +1221,8 @@ inline std::vector<uint32_t> k_gemv_tiled(const char* name, uint32_t block_elems
     constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
     if ((lpb & (lpb - 1)) || lpb > kLocalSize || (block_elems & (block_elems - 1)))
         throw std::logic_error(std::string(name) + ": lanes per block and block size must be powers of two");
-    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
-    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Shared sh = m.shared(Ty::F32, m.use_subgroups() ? (R * kMaxSubgroupsPerWg) : (R * STRIDE), "part");
+    const Shared sh2 = m.use_subgroups() ? sh : m.shared(Ty::F32, kLocalSize, "part2");
     const Val lid = m.builtin(builtin::LocalInvocationId)[0];
     const Val wg = m.builtin(builtin::WorkgroupId);
     const Val nwg = m.builtin(builtin::NumWorkgroups);
@@ -1147,32 +1252,59 @@ inline std::vector<uint32_t> k_gemv_tiled(const char* name, uint32_t block_elems
             accs[r].set(row_dot(m, W, g, sub, xs, a));
         }
     });
-    for (uint32_t r = 0; r < R; ++r) {
-        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
-        m.store(dst, accs[r].get());
+    if (m.use_subgroups()) {
+        const Val sg_id = m.builtin_u32(builtin::SubgroupId);
+        const Val sg_lane = m.builtin_u32(builtin::SubgroupLocalInvocationId);
+        const Val num_sg = m.builtin_u32(builtin::NumSubgroups);
+        for (uint32_t r = 0; r < R; ++r) {
+            const Val sg_sum = m.subgroup_reduce(accs[r].get(), true);
+            m.if_(m.eq(sg_lane, 0), [&] {
+                const Ptr dst = sh[static_cast<double>(r * kMaxSubgroupsPerWg) + sg_id];
+                m.store(dst, sg_sum);
+            });
+        }
+        m.barrier();
+        const Val row = row0 + lid;
+        const Val c1 = lid < R;
+        const Val c2 = row < pc[0];
+        m.if_(c1 & c2, [&] {
+            const Val b2 = lid * kMaxSubgroupsPerWg;
+            const Var tot = m.var(Ty::F32, 0.0);
+            m.for_range(0u, num_sg, 1u, [&](Val s) { tot.set(tot.get() + m.load(sh[b2 + s])); });
+            const Val c = m.ne(pc[2], 0);
+            const Val yrow = row + yoff;
+            const Val yv = m.load(y[yrow]);
+            const Val prev = m.select(c, yv, 0.0);
+            m.store(y[yrow], tot.get() + prev);
+        });
+    } else {
+        for (uint32_t r = 0; r < R; ++r) {
+            const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+            m.store(dst, accs[r].get());
+        }
+        m.barrier();
+        const Val rr = lid >> log2u(T);
+        const Val p = lid & (T - 1);
+        const Val base = (rr * STRIDE) + p;
+        Val s = m.load(sh[base]);
+        for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+        m.store(sh2[lid], s);
+        m.barrier();
+        const Val row = row0 + lid;
+        const Val c1 = lid < R;
+        const Val c2 = row < pc[0];
+        m.if_(c1 & c2, [&] {
+            const Val b2 = lid * T;
+            Val tot = m.load(sh2[b2]);
+            for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+            const Val c = m.ne(pc[2], 0);
+            const Val yrow = row + yoff;
+            const Val yv = m.load(y[yrow]);
+            const Val prev = m.select(c, yv, 0.0);
+            const Ptr dst = y[yrow];
+            m.store(dst, tot + prev);
+        });
     }
-    m.barrier();
-    const Val rr = lid >> log2u(T);
-    const Val p = lid & (T - 1);
-    const Val base = (rr * STRIDE) + p;
-    Val s = m.load(sh[base]);
-    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
-    m.store(sh2[lid], s);
-    m.barrier();
-    const Val row = row0 + lid;
-    const Val c1 = lid < R;
-    const Val c2 = row < pc[0];
-    m.if_(c1 & c2, [&] {
-        const Val b2 = lid * T;
-        Val tot = m.load(sh2[b2]);
-        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
-        const Val c = m.ne(pc[2], 0);
-        const Val yrow = row + yoff;
-        const Val yv = m.load(y[yrow]);
-        const Val prev = m.select(c, yv, 0.0);
-        const Ptr dst = y[yrow];
-        m.store(dst, tot + prev);
-    });
     if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
 }
@@ -1635,11 +1767,18 @@ inline std::vector<uint32_t> k_gemm_q4_gguf(Q4Fmt fmt, uint32_t* nb = nullptr, u
         if (fmt == Q4Fmt::GgufQ4_0) {
             const Val g9 = g * 9u;
             const Val wi = g9 >> 1u;
-            const Val s16 = (g & 1u) << 4u;
+            const Val odd = g & 1u;
+            const Val s16 = odd << 4u;
             const Val ns = 16.0 - s16;
-            d = half_to_f32(m, m.load(W[wi]) >> s16);
+            const Val dw = m.load(W[wi]);
+            d = half_to_f32(m, dw >> s16);
             const Val wb = wi + w0;
-            const Val wd0 = m.load(W[wb]);
+            const Var wd0_var = m.var(Ty::U32);
+            wd0_var.set(dw);
+            m.if_(m.eq(odd, 0) & m.ne(p_ld, 0), [&] {
+                wd0_var.set(m.load(W[wb]));
+            });
+            const Val wd0 = wd0_var.get();
             const Val wd1 = m.load(W[wb + 1u]);
             const Val wd2 = m.load(W[wb + 2u]);
             qw0 = ((wd0 >> 16u) >> s16) | (wd1 << ns);
@@ -2667,8 +2806,14 @@ inline const char* kernel_name(Kernel k) {
     return names[static_cast<uint32_t>(k)];
 }
 
-/** Builds every kernel (uncached). Well under a few milliseconds for all of them on a desktop CPU. */
-inline std::vector<Shader> build_all() {
+// Builds every kernel (uncached). When use_subgroups is true, reduction kernels emit SPIR-V 1.3
+// GroupNonUniformArithmetic ops (2-barrier workgroup reduce, 1-barrier 512 B SLM quantized GEMV).
+inline std::vector<Shader> build_all(bool use_subgroups = false) {
+    struct ScopeReset {
+        bool prev;
+        explicit ScopeReset(bool v) : prev(tls_use_subgroups()) { tls_use_subgroups() = v; }
+        ~ScopeReset() { tls_use_subgroups() = prev; }
+    } guard(use_subgroups);
     std::vector<Shader> out(static_cast<size_t>(Kernel::count));
     for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
         Shader& s = out[i];
@@ -2712,9 +2857,13 @@ inline std::vector<Shader> build_all() {
     return out;
 }
 
-// Process-wide table, built once on first use (thread-safe static initialisation).
-inline const std::vector<Shader>& shaders() {
-    static const std::vector<Shader> table = build_all();
+// Process-wide tables, built once on first use (thread-safe static initialisation).
+inline const std::vector<Shader>& shaders(bool use_subgroups = false) {
+    if (use_subgroups) {
+        static const std::vector<Shader> sg_table = build_all(true);
+        return sg_table;
+    }
+    static const std::vector<Shader> table = build_all(false);
     return table;
 }
 
@@ -2725,7 +2874,7 @@ inline const std::vector<Shader>& shaders() {
 inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_x = kLocalSize) {
     if (w.size() < 5) return "module shorter than header";
     if (w[0] != kMagic) return "bad magic";
-    if (w[1] != kVersion1_0) return "version != SPIR-V 1.0";
+    if (w[1] != kVersion1_0 && w[1] != kVersion1_3) return "version != SPIR-V 1.0/1.3";
     if (w[4] != 0) return "schema != 0";
     const uint32_t bound = w[3];
     std::vector<uint8_t> defined(bound, 0);

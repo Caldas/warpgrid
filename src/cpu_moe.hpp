@@ -569,7 +569,11 @@ inline void pin_thread_to_cpus(const std::vector<int>& cpus) {
         }
     }
     if (any) {
+#if defined(__ANDROID__)
+        (void)sched_setaffinity(0, sizeof(cpu_set_t), &set);
+#else
         (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+#endif
     }
 #else
     (void)cpus;

@@ -28,9 +28,13 @@
 #include <memory>
 #include <string>
 #include <fstream>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <thread>
 #include <tuple>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -95,7 +99,23 @@ void host_tests() {
                       cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
         report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
     }
-    // SPIR-V table sanity + structural validation of every module
+    // SPIR-V table sanity + structural validation of every module (both SPIR-V 1.0 and SPIR-V 1.3 subgroup variants)
+    for (bool sg : {false, true}) {
+        const auto& shs = spirv::shaders(sg);
+        report(shs.size() == static_cast<size_t>(Kernel::count),
+               std::string("SPIR-V ") + (sg ? "1.3-subgroup" : "1.0") + " table size == Kernel::count");
+        bool all_ok = true;
+        std::string first_err;
+        for (const auto& s : shs) {
+            std::string e = spirv::validate(s.code);
+            if (!e.empty()) {
+                all_ok = false;
+                if (first_err.empty()) first_err = std::string(s.name) + ": " + e;
+            }
+        }
+        report(all_ok, std::string("SPIR-V ") + (sg ? "1.3-subgroup" : "1.0") + " structural validation" +
+                           (first_err.empty() ? "" : (" (" + first_err + ")")));
+    }
     const auto& shaders = spirv::shaders();
     bool ok = static_cast<uint32_t>(Kernel::count) == 30 && shaders.size() == 30;
     std::string why;
@@ -519,11 +539,11 @@ void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
                    by.download_vec<float>(y0.size()), want);
         }
     }
-    // T < kPrefillMinT uses batched GEMV (bit-exact with T=1); T >= kPrefillMinT uses 2D 64x64x16 tiled GEMM
+    // T < k.effective_prefill_min_t() uses batched GEMV (bit-exact with T=1); T >= k.effective_prefill_min_t() uses 2D 64x64x16 tiled GEMM
     {
         const uint32_t M = 67, K = 512;
-        const uint32_t t_min = spirv::kPrefillMinT;
-        const uint32_t t_big = 67;  // crosses BN=64 tile boundary (2 token tiles) and BM=64 row boundary (2 row tiles)
+        const uint32_t t_min = k.effective_prefill_min_t();
+        const uint32_t t_big = std::max(67u, t_min + 3);  // crosses BN=64 tile boundary and BM=64 row boundary
         auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(t_big) * K, -1.0f, 1.0f);
         std::vector<uint8_t> q(pad4(gguf_fmt_bytes(GgufFmt::Q6_K, M, K)), 0);
         const size_t rb = ink::gguf::row_bytes(ink::gguf::GGML_Q6_K, K);
@@ -948,6 +968,144 @@ void backend_file_upload_test(const DeviceInfo& di) {
     report(ok, "VkGgufBackend uploads F32 and Q4_K weights inside the registered GGUF mapping by file read, bit-identical to a memory upload");
 }
 
+void test_vulkan_vs_cpu_fp32_transformer_layer_parity(VkContext& ctx, const VkKernels& k) {
+    Rng rng(4242);
+    const uint32_t T = 4;
+    const uint32_t D = 64;
+    const uint32_t I = 128;
+    const uint32_t Hq = 4;
+    const uint32_t Hkv = 2;
+    const uint32_t hd = 16;
+    const uint32_t qd = Hq * hd;
+    const uint32_t kvd = Hkv * hd;
+    const float eps = 1e-5f;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    const float theta = 10000.0f;
+
+    auto x_in = rand_vec(rng, size_t(T) * D, -1.0f, 1.0f);
+    auto w_attn_norm = rand_vec(rng, D, 0.5f, 1.5f);
+    auto w_ffn_norm = rand_vec(rng, D, 0.5f, 1.5f);
+    auto wq = rand_vec(rng, size_t(qd) * D, -0.2f, 0.2f);
+    auto wk = rand_vec(rng, size_t(kvd) * D, -0.2f, 0.2f);
+    auto wv = rand_vec(rng, size_t(kvd) * D, -0.2f, 0.2f);
+    auto wo = rand_vec(rng, size_t(D) * qd, -0.2f, 0.2f);
+    auto wg = rand_vec(rng, size_t(I) * D, -0.2f, 0.2f);
+    auto wu = rand_vec(rng, size_t(I) * D, -0.2f, 0.2f);
+    auto wd = rand_vec(rng, size_t(D) * I, -0.2f, 0.2f);
+
+    // Run on Vulkan GPU using VkKernels step-by-step
+    VkBuf bx(ctx, x_in.size() * 4), bxn(ctx, x_in.size() * 4);
+    VkBuf bq(ctx, size_t(T) * qd * 4), bk(ctx, size_t(T) * kvd * 4), bv(ctx, size_t(T) * kvd * 4);
+    VkBuf bK_pool(ctx, size_t(T) * kvd * 4), bV_pool(ctx, size_t(T) * kvd * 4);
+    VkBuf batt(ctx, size_t(T) * qd * 4);
+    VkBuf bg(ctx, size_t(T) * I * 4), bu(ctx, size_t(T) * I * 4), bact(ctx, size_t(T) * I * 4);
+
+    VkBuf bw_attn_norm(ctx, D * 4), bw_ffn_norm(ctx, D * 4);
+    VkBuf bwq(ctx, wq.size() * 4), bwk(ctx, wk.size() * 4), bwv(ctx, wv.size() * 4), bwo(ctx, wo.size() * 4);
+    VkBuf bwg(ctx, wg.size() * 4), bwu(ctx, wu.size() * 4), bwd(ctx, wd.size() * 4);
+
+    bx.upload(x_in);
+    bw_attn_norm.upload(w_attn_norm);
+    bw_ffn_norm.upload(w_ffn_norm);
+    bwq.upload(wq);
+    bwk.upload(wk);
+    bwv.upload(wv);
+    bwo.upload(wo);
+    bwg.upload(wg);
+    bwu.upload(wu);
+    bwd.upload(wd);
+
+    auto fr = VkKernels::rope_freq_table(hd, theta);
+    VkBuf bfr(ctx, fr.size() * 4);
+    bfr.upload(fr);
+
+    VkBatch batch(ctx, 32);
+    batch.begin();
+    // 1. Attention RMSNorm
+    k.rmsnorm(batch, bx, bw_attn_norm, bxn, T, D, eps);
+    batch.barrier();
+    // 2. Q, K, V projections
+    k.gemv_f32(batch, bwq, bxn, bq, qd, D, false, T);
+    k.gemv_f32(batch, bwk, bxn, bk, kvd, D, false, T);
+    k.gemv_f32(batch, bwv, bxn, bv, kvd, D, false, T);
+    batch.barrier();
+    // 3. RoPE on Q & K (NeoX split-half convention)
+    k.rope_batch(batch, bq, bfr, 0, hd, Hq, hd, true, 1.0f, T);
+    k.rope_batch(batch, bk, bfr, 0, hd, Hkv, hd, true, 1.0f, T);
+    batch.barrier();
+    // 4. KV write & Attention causal
+    k.kv_write(batch, bk, bv, bK_pool, bV_pool, 0, kvd, T, VkKvFmt::F32);
+    batch.barrier();
+    k.attn_causal(batch, bq, bK_pool, bV_pool, batt, 0, Hq, Hkv, hd, 0, scale, T, VkKvFmt::F32);
+    batch.barrier();
+    // 5. Wo projection (accumulate directly onto bx for residual add x = x + attn_out!)
+    k.gemv_f32(batch, bwo, batt, bx, D, qd, true, T);
+    batch.barrier();
+    // 6. FFN RMSNorm
+    k.rmsnorm(batch, bx, bw_ffn_norm, bxn, T, D, eps);
+    batch.barrier();
+    // 7. Gate, Up, SiLU-Mul, Down (accumulate directly onto bx for residual add!)
+    k.gemv_f32(batch, bwg, bxn, bg, I, D, false, T);
+    k.gemv_f32(batch, bwu, bxn, bu, I, D, false, T);
+    batch.barrier();
+    k.silu_mul(batch, bg, bu, bact, T * I);
+    batch.barrier();
+    k.gemv_f32(batch, bwd, bact, bx, D, I, true, T);
+    batch.end();
+    batch.submit_wait();
+
+    auto got = bx.download_vec<float>(x_in.size());
+
+    // Compute CPU FP32 reference (q8_activations = false)
+    std::vector<float> want_x = x_in;
+    // 1. RMSNorm
+    std::vector<float> ref_xn(T * D);
+    ref::rmsnorm(want_x.data(), w_attn_norm.data(), ref_xn.data(), T, D, eps);
+    // 2. Q, K, V
+    std::vector<float> ref_q(T * qd, 0.0f), ref_k(T * kvd, 0.0f), ref_v(T * kvd, 0.0f);
+    for (uint32_t t = 0; t < T; ++t) {
+        ref::gemv(wq.data(), ref_xn.data() + size_t(t) * D, ref_q.data() + size_t(t) * qd, qd, D);
+        ref::gemv(wk.data(), ref_xn.data() + size_t(t) * D, ref_k.data() + size_t(t) * kvd, kvd, D);
+        ref::gemv(wv.data(), ref_xn.data() + size_t(t) * D, ref_v.data() + size_t(t) * kvd, kvd, D);
+    }
+    // 3. RoPE
+    for (uint32_t t = 0; t < T; ++t) {
+        ref::rope(ref_q.data() + size_t(t) * qd, t, hd, Hq, theta);
+        ref::rope(ref_k.data() + size_t(t) * kvd, t, hd, Hkv, theta);
+    }
+    // 4. Attn causal
+    std::vector<float> ref_att(T * qd, 0.0f);
+    for (uint32_t t = 0; t < T; ++t) {
+        ref::attn_decode(ref_q.data() + size_t(t) * qd, ref_k.data(), ref_v.data(),
+                         ref_att.data() + size_t(t) * qd, t + 1, Hq, Hkv, hd, scale);
+    }
+    // 5. Wo + residual
+    for (uint32_t t = 0; t < T; ++t) {
+        ref::gemv(wo.data(), ref_att.data() + size_t(t) * qd, want_x.data() + size_t(t) * D, D, qd, true);
+    }
+    // 6. FFN RMSNorm
+    ref::rmsnorm(want_x.data(), w_ffn_norm.data(), ref_xn.data(), T, D, eps);
+    // 7. Gate, Up, SiLU, Down
+    std::vector<float> ref_g(T * I, 0.0f), ref_u(T * I, 0.0f), ref_act(T * I, 0.0f);
+    for (uint32_t t = 0; t < T; ++t) {
+        ref::gemv(wg.data(), ref_xn.data() + size_t(t) * D, ref_g.data() + size_t(t) * I, I, D);
+        ref::gemv(wu.data(), ref_xn.data() + size_t(t) * D, ref_u.data() + size_t(t) * I, I, D);
+    }
+    ref::silu_mul(ref_g.data(), ref_u.data(), ref_act.data(), T * I);
+    for (uint32_t t = 0; t < T; ++t) {
+        ref::gemv(wd.data(), ref_act.data() + size_t(t) * I, want_x.data() + size_t(t) * D, D, I, true);
+    }
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < got.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(got[i] - want_x[i]));
+    }
+    char pmsg[160];
+    std::snprintf(pmsg, sizeof(pmsg), "Vulkan full-layer transformer forward vs CPU FP32 parity (T=%u D=%u, max_err=%.2e <= 1e-4)",
+                  T, D, max_err);
+    parity(pmsg, got, want_x, 1e-4);
+}
+
 void concurrency_test(VkContext& ctx, const VkKernels& k) {
     constexpr int kThreads = 4, kIters = 6;
     std::vector<int> bad(kThreads, 0);
@@ -984,6 +1142,133 @@ void concurrency_test(VkContext& ctx, const VkKernels& k) {
     }
     report(total_bad == 0, std::to_string(kThreads) + " threads x " + std::to_string(kIters) +
                                " concurrent rope+submit on one context (queue/pool/RoPE-cache mutexes)" + msg);
+}
+
+// V1: Zero-Copy UMA via VK_EXT_external_memory_host (direct read-only mmap import on unified memory).
+void zero_copy_uma_test_and_bench(VkContext& ctx, const VkKernels& k, bool do_bench) {
+    const DeviceInfo& di = ctx.info();
+    if (!di.unified_memory || !ctx.has_ext_memory_host()) return;
+
+    const uint64_t align = std::max<uint64_t>(4096ull, di.min_imported_host_ptr_align);
+    const uint32_t M = 256, K = 512;
+    Rng rng(314159);
+    auto wf = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f);
+    auto x = rand_vec(rng, K, -1.0f, 1.0f);
+    auto q4 = quantize_gguf_q4(GgufQ4::Q4_0, wf.data(), M, K);
+    std::vector<float> want(M);
+    ref::gemv_gguf_q4(GgufQ4::Q4_0, q4.data(), x.data(), want.data(), M, K);
+
+    // 1) File-backed PROT_READ MAP_PRIVATE mmap import parity (exact path used by GgufFile).
+    const size_t file_sz = ((q4.size() + 64 + align - 1) / align) * align;
+    std::string tmp_path = "/tmp/wg_vk_zerocopy_" + std::to_string(::getpid()) + "_" + std::to_string(di.index) + ".bin";
+    int fd = ::open(tmp_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0) {
+        report(false, "V1 zero-copy UMA: failed to create temp mmap file");
+        return;
+    }
+    std::vector<uint8_t> disk(file_sz, 0);
+    // Put matrix at a non-zero GGUF-like offset (aligned to min_storage_offset_align, e.g. 64 bytes).
+    const size_t off = std::max<size_t>(64, di.min_storage_offset_align);
+    std::memcpy(disk.data() + off, q4.data(), q4.size());
+    const ssize_t wr = ::write(fd, disk.data(), disk.size());
+    (void)wr;
+    void* mapped = ::mmap(nullptr, file_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    ::unlink(tmp_path.c_str());
+    if (mapped == MAP_FAILED) {
+        report(false, "V1 zero-copy UMA: mmap failed");
+        return;
+    }
+    if (::mprotect(mapped, file_sz, PROT_READ | PROT_WRITE) != 0) {
+        ::munmap(mapped, file_sz);
+        report(false, "V1 zero-copy UMA: mprotect(PROT_READ|PROT_WRITE) failed");
+        return;
+    }
+    try {
+        VkBuf zbuf = VkBuf::import_host_readonly(ctx, mapped, file_sz);
+        VkBuf bx(ctx, size_t(K) * 4), by(ctx, size_t(M) * 4);
+        bx.upload(x);
+        BufView wv(zbuf, off, pad4(gguf_q4_bytes(GgufQ4::Q4_0, M, K)));
+        run_one(ctx, [&](VkBatch& b) { k.gemv_q4_0_gguf(b, wv, bx, by, M, K); });
+        auto got = by.download_vec<float>(M);
+        parity("V1 zero-copy UMA file mmap PROT_READ gemv_q4_0_gguf (offset=" + std::to_string(off) + ")", got, want);
+        report(zbuf.is_imported_host() && !zbuf.host_mapped(), "V1 VkBuf::import_host_readonly flags & lifecycle");
+
+        // 2) VkGgufBackend budget expansion & zero-copy matrix binding check.
+        const uint64_t fake_env = 16ull << 30;
+        const uint64_t b_copy = ink::vkb::weight_budget_bytes(di, 0.0, fake_env, false);
+        const uint64_t b_zc = ink::vkb::weight_budget_bytes(di, 0.0, fake_env, true);
+        report(b_zc > b_copy, "V1 UMA weight budget expands with zero-copy (" +
+                                  std::to_string(b_copy >> 20) + " MiB -> " + std::to_string(b_zc >> 20) + " MiB)");
+
+        ink::VkGgufBackend vkb;
+        vkb.init(std::to_string(di.index), 0.0, fake_env);
+        const bool attached = vkb.attach_host_mapping(static_cast<const uint8_t*>(mapped), file_sz, true);
+        const int mid = vkb.upload(ink::gguf::GGML_Q4_0, static_cast<const uint8_t*>(mapped) + off, K, M);
+        std::vector<float> y_vkb(M, 0.0f);
+        if (mid >= 0) vkb.matmul(mid, x.data(), 1, y_vkb.data());
+        report(attached && vkb.zero_copy_uma() && mid >= 0 && vkb.zero_copy_matrices() == 1 &&
+                   vkb.allocated_bytes() == 0 && vkb.zero_copy_bytes() == pad4(gguf_q4_bytes(GgufQ4::Q4_0, M, K)),
+               "V1 VkGgufBackend zero-copy attach + 0-byte alloc matmul");
+        parity("V1 VkGgufBackend zero-copy matmul parity", y_vkb, want);
+    } catch (const std::exception& e) {
+        report(false, std::string("V1 zero-copy UMA exception: ") + e.what());
+    }
+    ::munmap(mapped, file_sz);
+
+    // 3) Real hardware A/B benchmark (Copy vs Zero-Copy UMA) on 128 MiB of GGUF Q4_0 weights.
+    if (do_bench && di.is_gpu() && (128ull << 20) <= di.max_storage_buffer_range) {
+        const uint32_t BM = 16384, BK = 14336;  // 16384 * (14336/32) * 18 = 132.1 MB (~126 MiB)
+        const size_t raw_bytes = gguf_q4_bytes(GgufQ4::Q4_0, BM, BK);
+        const size_t map_bytes = ((pad4(raw_bytes) + align - 1) / align) * align;
+        void* host_mem = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (host_mem != MAP_FAILED) {
+            // Touch every page once so page faults are excluded from both Copy and Zero-Copy timings.
+            auto* u32 = static_cast<uint32_t*>(host_mem);
+            for (size_t i = 0; i < map_bytes / 4; ++i) u32[i] = 0x38003800u;
+
+            VkBuf bx(ctx, size_t(BK) * 4), by(ctx, size_t(BM) * 4);
+            bx.upload(rand_vec(rng, BK, -1.0f, 1.0f));
+
+            auto t0 = std::chrono::steady_clock::now();
+            VkBuf b_copy(ctx, pad4(raw_bytes));
+            b_copy.upload(host_mem, raw_bytes);
+            auto t1 = std::chrono::steady_clock::now();
+            const double copy_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            auto run_gemv_gbps = [&](BufView wv) {
+                VkBatch b(ctx, 8);
+                b.begin();
+                for (int r = 0; r < 5; ++r) {
+                    k.gemv_q4_0_gguf(b, wv, bx, by, BM, BK);
+                    b.barrier();
+                }
+                b.end();
+                b.submit_wait();
+                double best = 1e9;
+                for (int it = 0; it < 5; ++it) {
+                    double w = b.submit_wait();
+                    best = std::min(best, b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                }
+                return (double(raw_bytes) + BK * 4.0 + BM * 4.0) / ((best / 5.0) * 1e-3) / 1e9;
+            };
+            const double copy_gbps = run_gemv_gbps(b_copy);
+            b_copy.reset();
+
+            auto t2 = std::chrono::steady_clock::now();
+            VkBuf b_zc = VkBuf::import_host_readonly(ctx, host_mem, map_bytes);
+            auto t3 = std::chrono::steady_clock::now();
+            const double zc_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            const double zc_gbps = run_gemv_gbps(BufView(b_zc, 0, pad4(raw_bytes)));
+            b_zc.reset();
+
+            std::printf("  [V1 A/B 126 MiB GGUF-Q4_0 UMA] Copy: load=%.2f ms, extra_ram=%.1f MiB, gemv=%.1f GB/s | "
+                        "Zero-Copy: load=%.3f ms (%.0fx faster), extra_ram=0.0 MiB, gemv=%.1f GB/s\n",
+                        copy_ms, raw_bytes / 1048576.0, copy_gbps,
+                        zc_ms, copy_ms / std::max(0.001, zc_ms), zc_gbps);
+            ::munmap(host_mem, map_bytes);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,8 +1593,48 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
                 }
             }
         }
+        test_vulkan_vs_cpu_fp32_transformer_layer_parity(ctx, k);
         concurrency_test(ctx, k);
         backend_file_upload_test(di);
+        zero_copy_uma_test_and_bench(ctx, k, opt.bench);
+
+        // V2 A/B benchmark: SPIR-V 1.0 vs SPIR-V 1.3 Subgroups (+ subgroup_size_control on Intel)
+        if (opt.bench && k.using_subgroups() && di.is_gpu()) {
+            VkKernels k_base(ctx, /*force_no_subgroups=*/true, 0);
+            const auto bench_attn = [&](const VkKernels& kk) {
+                Rng arng(4242);
+                const uint32_t seq = 4096, heads = 16, nkv = 4, D = 128;
+                VkBuf bq(ctx, size_t(heads) * D * 4), bK(ctx, size_t(seq) * nkv * D * 4),
+                      bV(ctx, size_t(seq) * nkv * D * 4), bO(ctx, size_t(heads) * D * 4);
+                bq.upload(rand_vec(arng, size_t(heads) * D, -1.0f, 1.0f));
+                bK.upload(rand_vec(arng, size_t(seq) * nkv * D, -0.5f, 0.5f));
+                bV.upload(rand_vec(arng, size_t(seq) * nkv * D, -0.5f, 0.5f));
+                const float sc = 1.0f / std::sqrt(float(D));
+                VkBatch b(ctx, 10);
+                b.begin();
+                for (int r = 0; r < 5; ++r) { kk.attn_decode(b, bq, bK, bV, bO, seq, heads, nkv, D, sc); b.barrier(); }
+                b.end();
+                b.submit_wait();
+                double best = 1e9;
+                for (int it = 0; it < 5; ++it) {
+                    double w = b.submit_wait();
+                    best = std::min(best, b.last_gpu_ms() > 0 ? b.last_gpu_ms() : w);
+                }
+                return best / 5.0;
+            };
+            const double attn_v10 = bench_attn(k_base);
+            const double attn_v13 = bench_attn(k);
+            const double gq4_v10 = gemv_bandwidth(ctx, k_base, WeightFormat::GGUF_Q4_0, 8192, 4096, 5);
+            const double gq4_v13 = gemv_bandwidth(ctx, k, WeightFormat::GGUF_Q4_0, 8192, 4096, 5);
+            const BlockResult blk_v10 = bench_transformer_block(ctx, k_base, BlockShape::llama_1b(), WeightFormat::GGUF_Q4_0, 5, 8);
+            const BlockResult blk_v13 = bench_transformer_block(ctx, k, BlockShape::llama_1b(), WeightFormat::GGUF_Q4_0, 5, 8);
+            const double ms10 = blk_v10.ms_gpu > 0 ? blk_v10.ms_gpu : blk_v10.ms_wall;
+            const double ms13 = blk_v13.ms_gpu > 0 ? blk_v13.ms_gpu : blk_v13.ms_wall;
+            std::printf("  [V2 A/B SPIR-V 1.0 vs 1.3-Subgroups(wide_sg=%u)] attn4k: %.3f -> %.3f ms (%.2fx) | "
+                        "gguf_q4_0 gemv: %.1f -> %.1f GB/s | llama-1b layer: %.3f -> %.3f ms (%.2fx)\n",
+                        k.required_subgroup_size(), attn_v10, attn_v13, attn_v10 / std::max(1e-4, attn_v13),
+                        gq4_v10, gq4_v13, ms10, ms13, ms10 / std::max(1e-4, ms13));
+        }
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();
@@ -1455,6 +1780,26 @@ int main(int argc, char** argv) {
             try {
                 hw_gpus = resolve_vulkan_devices(inst->devices(), "all");
             } catch (...) {}
+            if (!hw_gpus.empty()) {
+                std::printf("\n== TopologyProbe (%zu HW GPUs) ==\n", hw_gpus.size());
+                try {
+                    auto tp0 = std::chrono::steady_clock::now();
+                    auto probed = probe_gpu_topology(*inst, hw_gpus);
+                    auto tp1 = std::chrono::steady_clock::now();
+                    const double probe_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                    for (const auto& e : probed) {
+                        std::printf("  [probe] #%u %s: BW_vram=%.1f GB/s H2D=%.1f D2H=%.1f sync=%.1f us coopmat=%d(fp16:%d,bf16:%d,fp8:%d) rebar=%d uma=%d dmabuf=%d\n",
+                                    e.info.index, e.info.name.c_str(), e.bw_vram_gbps, e.bw_h2d_gbps, e.bw_d2h_gbps,
+                                    e.sync_lat_us, e.info.has_cooperative_matrix, e.info.coopmat_fp16, e.info.coopmat_bf16, e.info.coopmat_fp8,
+                                    e.has_rebar, e.is_uma, e.has_dma_buf);
+                    }
+                    char pmsg[160];
+                    std::snprintf(pmsg, sizeof(pmsg), "TopologyProbe (%zu GPUs) completed in %.1f ms", probed.size(), probe_ms);
+                    report(!probed.empty(), pmsg);
+                } catch (const std::exception& e) {
+                    std::printf("  [probe] failed: %s\n", e.what());
+                }
+            }
             if (hw_gpus.size() >= 2) {
                 std::printf("\n== SPEC-04 PC-1: Heterogeneous Multi-GPU Port Channel (%zu HW GPUs) ==\n", hw_gpus.size());
                 try {

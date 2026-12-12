@@ -7,10 +7,14 @@
 // - Row dequantization + fused dot products for F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K,
 //   Q6_K (AVX2/FMA fast paths on x86_64 when compiled with -mavx2 -mfma, portable scalar fallback).
 // - Reference quantizers for Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K (used by tests and the INT8/INT4 KV cache).
+#ifdef _WIN32
+#include "win32_compat.hpp"
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <system_error>
@@ -53,12 +57,17 @@
 // and ARMv8.6 i8mm (vmmlaq_s32: 2x8x2 int8 matrix multiply-accumulate on Apple M2-M5, Snapdragon 8 Gen 2+/X,
 // Graviton 3/4, Neoverse N2/V2, Cortex-A710+/X2+). Runtime HWCAP / sysctl checks guard both so one binary
 // can dispatch automatically when compiled with multi-ISA support.
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #if defined(__linux__)
 #include <sys/auxv.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 #if defined(__ARM_FEATURE_DOTPROD)
 #define WG_GGUF_NEON_DOT 1
@@ -99,6 +108,22 @@
 #define WG_GGUF_NEON_BF16 0
 #define WG_GGUF_SVE2 0
 #define WG_GGUF_SME2 0
+#endif
+// RISC-V Vector 1.0 (RVV 1.0: SpacemiT K1, Banana Pi BPI-F3, Sophgo SG2044, SiFive P670, Tenstorrent Ascalon).
+// Vector-length agnostic (VLEN=128/256/512/1024+) with Linux AT_HWCAP runtime guard (plus WARPGRID_NO_RVV).
+// Note: building with -march=rv64gcv targets RVV 1.0 hosts; pass NOCUDA_SIMD_FLAGS=-march=rv64gc for scalar-only boards.
+#if defined(__riscv)
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#if defined(__riscv_vector) && (__riscv_v_intrinsic >= 11000 || defined(__riscv_v))
+#include <riscv_vector.h>
+#define WG_GGUF_RVV 1
+#else
+#define WG_GGUF_RVV 0
+#endif
+#else
+#define WG_GGUF_RVV 0
 #endif
 
 namespace ink {
@@ -1149,6 +1174,7 @@ enum class Q8Isa {
     NeonI8mm = 5,
     NeonSve2 = 6,
     NeonSme2 = 7,
+    RiscvRvv = 8,
 };
 
 template <int kType, int NT>
@@ -1596,6 +1622,116 @@ void q8_sve2_entry(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out
 }
 #endif
 
+#if WG_GGUF_RVV
+// RISC-V Vector 1.0 (RVV 1.0) vector-length agnostic integer dot policy:
+// Handles VLEN=128, 256, 512, 1024+ via __riscv_vsetvl_e8m1 + widening vwmul/vwredsum
+// with exact int32 block sums matching q8_dot_scalar bit-for-bit.
+struct Q8IntRvv {
+    static inline int dot_n_s8(const int8_t* w, const int8_t* y, size_t n) {
+        int32_t total = 0;
+        size_t off = 0;
+        while (off < n) {
+            size_t vl = __riscv_vsetvl_e8m1(n - off);
+            vint8m1_t vw = __riscv_vle8_v_i8m1(w + off, vl);
+            vint8m1_t vy = __riscv_vle8_v_i8m1(y + off, vl);
+            vint16m2_t prod = __riscv_vwmul_vv_i16m2(vw, vy, vl);
+            vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
+            vint32m1_t sum = __riscv_vwredsum_vs_i16m2_i32m1(prod, zero, vl);
+            total += __riscv_vmv_x_s_i32m1_i32(sum);
+            off += vl;
+        }
+        return total;
+    }
+    template <int kType>
+    static inline int legacy(const uint8_t* p, const int8_t* y) {
+        if constexpr (kType == GGML_Q8_0) {
+            return dot_n_s8(reinterpret_cast<const int8_t*>(p + 2), y, 32);
+        } else {
+            int8_t w[32];
+            const uint8_t* qs = p + (kType == GGML_Q4_0 ? 2 : 4);
+            const int off = kType == GGML_Q4_0 ? 8 : 0;
+            for (int j = 0; j < 16; ++j) {
+                w[j] = (int8_t)((int)(qs[j] & 0xF) - off);
+                w[j + 16] = (int8_t)((int)(qs[j] >> 4) - off);
+            }
+            return dot_n_s8(w, y, 32);
+        }
+    }
+    static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
+        int8_t w0[32], w1[32];
+        for (int l = 0; l < 32; ++l) { w0[l] = (int8_t)(q[l] & 0xF); w1[l] = (int8_t)(q[l] >> 4); }
+        i0 = dot_n_s8(w0, y, 32);
+        i1 = dot_n_s8(w1, y + 32, 32);
+    }
+    static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
+        int8_t w[32];
+        const uint8_t* src = (g & 1) ? ql + 32 : ql;
+        for (int l = 0; l < 32; ++l) {
+            const int nib = (g < 2) ? (src[l] & 0xF) : (src[l] >> 4);
+            w[l] = (int8_t)((nib | (((qh[l] >> (2 * g)) & 3) << 4)) - 32);
+        }
+        sa = dot_n_s8(w, y, 16);
+        sbb = dot_n_s8(w + 16, y + 16, 16);
+    }
+};
+template <int kType, int NT>
+void q8_rvv_entry(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out) {
+    q8_dot_blockwise<Q8IntRvv, kType, NT>(row, xs, K, out);
+}
+#endif
+
+// Host-testable VLA RISC-V RVV 1.0 emulation policy (mirrors Q8IntRvv strip-mining across
+// configurable VLEN in bytes: 16=VLEN128, 32=VLEN256, 64=VLEN512) for CI verification on x86/ARM.
+template <size_t kVlenBytes>
+struct Q8IntRvvEmulated {
+    static inline int dot_n_s8(const int8_t* w, const int8_t* y, size_t n) {
+        int32_t total = 0;
+        size_t off = 0;
+        while (off < n) {
+            size_t vl = std::min(kVlenBytes, n - off);
+            int32_t lane_sum = 0;
+            for (size_t i = 0; i < vl; ++i) {
+                int16_t prod = static_cast<int16_t>(w[off + i]) * static_cast<int16_t>(y[off + i]);
+                lane_sum += static_cast<int32_t>(prod);
+            }
+            total += lane_sum;
+            off += vl;
+        }
+        return total;
+    }
+    template <int kType>
+    static inline int legacy(const uint8_t* p, const int8_t* y) {
+        if constexpr (kType == GGML_Q8_0) {
+            return dot_n_s8(reinterpret_cast<const int8_t*>(p + 2), y, 32);
+        } else {
+            int8_t w[32];
+            const uint8_t* qs = p + (kType == GGML_Q4_0 ? 2 : 4);
+            const int off = kType == GGML_Q4_0 ? 8 : 0;
+            for (int j = 0; j < 16; ++j) {
+                w[j] = (int8_t)((int)(qs[j] & 0xF) - off);
+                w[j + 16] = (int8_t)((int)(qs[j] >> 4) - off);
+            }
+            return dot_n_s8(w, y, 32);
+        }
+    }
+    static inline void q4k_pair(const uint8_t* q, const int8_t* y, int& i0, int& i1) {
+        int8_t w0[32], w1[32];
+        for (int l = 0; l < 32; ++l) { w0[l] = (int8_t)(q[l] & 0xF); w1[l] = (int8_t)(q[l] >> 4); }
+        i0 = dot_n_s8(w0, y, 32);
+        i1 = dot_n_s8(w1, y + 32, 32);
+    }
+    static inline void q6k_group(const uint8_t* ql, const uint8_t* qh, int g, const int8_t* y, int& sa, int& sbb) {
+        int8_t w[32];
+        const uint8_t* src = (g & 1) ? ql + 32 : ql;
+        for (int l = 0; l < 32; ++l) {
+            const int nib = (g < 2) ? (src[l] & 0xF) : (src[l] >> 4);
+            w[l] = (int8_t)((nib | (((qh[l] >> (2 * g)) & 3) << 4)) - 32);
+        }
+        sa = dot_n_s8(w, y, 16);
+        sbb = dot_n_s8(w + 16, y + 16, 16);
+    }
+};
+
 inline bool cpu_has_avx_vnni() {
 #if WG_GGUF_VNNI
 #if !defined(__clang__)
@@ -1630,6 +1766,13 @@ inline bool cpu_has_neon_dot() {
     int v = 0;
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &sz, nullptr, 0) == 0 ? (v != 0) : true;
+#elif defined(_WIN32)
+    // Documented Win32 SDK feature ID: PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE == 43 (Snapdragon X / 8cx).
+#if defined(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return ::IsProcessorFeaturePresent(43) != 0;
+#endif
 #else
     return true;
 #endif
@@ -1647,6 +1790,14 @@ inline bool cpu_has_neon_i8mm() {
     int v = 0;
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_I8MM", &v, &sz, nullptr, 0) == 0 && v != 0;
+#elif defined(_WIN32)
+    // Conservative unless Windows SDK defines an explicit AdvSIMD I8MM processor feature macro
+    // (avoiding unverified numeric IDs that alias SME2/SVE features).
+#if defined(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
 #else
     return true;
 #endif
@@ -1666,6 +1817,14 @@ inline bool cpu_has_neon_fp16() {
     int v = 0;
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_FP16", &v, &sz, nullptr, 0) == 0 && v != 0;
+#elif defined(_WIN32)
+    // Conservative unless Windows SDK defines an explicit AdvSIMD FP16 feature macro
+    // (note: ID 44 is PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE, not FP16).
+#if defined(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
 #else
     return true;
 #endif
@@ -1683,6 +1842,28 @@ inline bool cpu_has_neon_bf16() {
     int v = 0;
     size_t sz = sizeof(v);
     return ::sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &sz, nullptr, 0) == 0 && v != 0;
+#elif defined(_WIN32)
+    // Conservative unless Windows SDK defines an explicit AdvSIMD BF16 feature macro
+    // (note: ID 50 is PF_ARM_SVE_PMULL128_INSTRUCTIONS_AVAILABLE, not AdvSIMD BF16).
+#if defined(PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE)
+    return ::IsProcessorFeaturePresent(PF_ARM_V86_BF16_INSTRUCTIONS_AVAILABLE) != 0;
+#else
+    return false;
+#endif
+#else
+    return true;
+#endif
+#else
+    return false;
+#endif
+}
+
+inline bool cpu_has_riscv_rvv() {
+#if WG_GGUF_RVV
+#if defined(__linux__)
+    // Linux RISC-V AT_HWCAP bit ('V' - 'A') == 21 indicates RVV 1.0 vector extension.
+    constexpr unsigned long kHwcapIsaV = 1UL << ('V' - 'A');
+    return (::getauxval(AT_HWCAP) & kHwcapIsaV) != 0;
 #else
     return true;
 #endif
@@ -1738,6 +1919,7 @@ struct Q8IsaCaps {
     bool avx2 = false, vnni = false, avx512 = false;
     bool neon_dot = false, neon_i8mm = false, neon_sve2 = false, neon_sme2 = false;
     bool neon_fp16 = false, neon_bf16 = false;
+    bool riscv_rvv = false;
 };
 inline Q8IsaCaps q8_isa_caps() {
     static const Q8IsaCaps caps = [] {
@@ -1751,6 +1933,7 @@ inline Q8IsaCaps q8_isa_caps() {
         c.neon_sme2 = cpu_has_neon_sme2() && !std::getenv("WARPGRID_NO_SME2");
         c.neon_fp16 = cpu_has_neon_fp16() && !std::getenv("WARPGRID_NO_FP16");
         c.neon_bf16 = cpu_has_neon_bf16() && !std::getenv("WARPGRID_NO_BF16");
+        c.riscv_rvv = cpu_has_riscv_rvv() && !std::getenv("WARPGRID_NO_RVV");
         return c;
     }();
     return caps;
@@ -1764,11 +1947,10 @@ inline bool gguf_neon_bf16_enabled() {
 }
 
 // Pure resolution rule (unit-tested with synthetic caps): auto picks AVX-512 VNNI > AVX-VNNI > AVX2 >
-// ARM-SME2 > ARM-SVE2 > NEON i8mm > NEON sdot > Scalar; an explicit request walks down its own family
-// until something runnable is found (AVX-512 VNNI -> AVX-VNNI -> AVX2 -> Scalar;
-// ARM-SME2 -> ARM-SVE2 -> NEON i8mm -> NEON sdot -> Scalar).
+// ARM-SME2 > ARM-SVE2 > NEON i8mm > NEON sdot > RISC-V RVV 1.0 > Scalar; an explicit request walks
+// down its own family until something runnable is found.
 inline Q8Isa q8_resolve_isa(int requested, const Q8IsaCaps& c) {
-    if (requested < 0 || requested > (int)Q8Isa::NeonSme2) {
+    if (requested < 0 || requested > (int)Q8Isa::RiscvRvv) {
         if (c.avx512) return Q8Isa::Avx512Vnni;
         if (c.vnni) return Q8Isa::Vnni;
         if (c.avx2) return Q8Isa::Avx2;
@@ -1776,9 +1958,11 @@ inline Q8Isa q8_resolve_isa(int requested, const Q8IsaCaps& c) {
         if (c.neon_sve2) return Q8Isa::NeonSve2;
         if (c.neon_i8mm) return Q8Isa::NeonI8mm;
         if (c.neon_dot) return Q8Isa::NeonDot;
+        if (c.riscv_rvv) return Q8Isa::RiscvRvv;
         return Q8Isa::Scalar;
     }
     const Q8Isa r = (Q8Isa)requested;
+    if (r == Q8Isa::RiscvRvv) return c.riscv_rvv ? Q8Isa::RiscvRvv : Q8Isa::Scalar;
     if (r == Q8Isa::NeonSme2) {
         if (c.neon_sme2) return Q8Isa::NeonSme2;
         if (c.neon_sve2) return Q8Isa::NeonSve2;
@@ -1813,11 +1997,12 @@ inline const char* q8_isa_name(Q8Isa isa) {
         case Q8Isa::NeonSve2: return "ARM-SVE2";
         case Q8Isa::NeonI8mm: return "ARM-NEON-I8MM";
         case Q8Isa::NeonDot: return "ARM-NEON-SDOT";
+        case Q8Isa::RiscvRvv: return "RISC-V-RVV";
         default: return "Scalar";
     }
 }
 
-// Parse --cpu-isa value ("auto", "scalar", "avx2", "vnni", "avx512", "sdot", "i8mm", "sve2", "sme2").
+// Parse --cpu-isa value ("auto", "scalar", "avx2", "vnni", "avx512", "sdot", "i8mm", "sve2", "sme2", "rvv").
 // Returns -1 for "auto", or (int)Q8Isa; throws std::invalid_argument on unknown names.
 inline int parse_cpu_isa(const std::string& name) {
     std::string s = name;
@@ -1831,8 +2016,9 @@ inline int parse_cpu_isa(const std::string& name) {
     if (s == "i8mm" || s == "neon-i8mm") return (int)Q8Isa::NeonI8mm;
     if (s == "sve2" || s == "arm-sve2") return (int)Q8Isa::NeonSve2;
     if (s == "sme2" || s == "arm-sme2") return (int)Q8Isa::NeonSme2;
+    if (s == "rvv" || s == "riscv-rvv" || s == "rvv1") return (int)Q8Isa::RiscvRvv;
     throw std::invalid_argument("unknown --cpu-isa '" + name +
-                                "' (supported: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2)");
+                                "' (supported: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2|rvv)");
 }
 
 // `isa` must already be runnable (q8_dot_fn resolves it); unavailable families fall through to scalar.
@@ -1888,6 +2074,18 @@ inline Q8DotFn q8_pick_nt(int nt, Q8Isa isa) {
                 case 2: return &q8_neon_entry<kType, 2>;
                 case 3: return &q8_neon_entry<kType, 3>;
                 default: return &q8_neon_entry<kType, 4>;
+            }
+        }
+    }
+#endif
+#if WG_GGUF_RVV
+    if constexpr (q8_blockwise_type<kType>()) {
+        if (isa == Q8Isa::RiscvRvv) {
+            switch (nt) {
+                case 1: return &q8_rvv_entry<kType, 1>;
+                case 2: return &q8_rvv_entry<kType, 2>;
+                case 3: return &q8_rvv_entry<kType, 3>;
+                default: return &q8_rvv_entry<kType, 4>;
             }
         }
     }
@@ -2505,6 +2703,18 @@ inline Q8GemmFn q8_gemm_pick_neon(Q8Isa isa) {
     if (isa == Q8Isa::NeonDot || isa == Q8Isa::NeonI8mm || isa == Q8Isa::NeonSve2 || isa == Q8Isa::NeonSme2)
         return &q8_gemm_neon_dot_entry<kType>;
 #endif
+#if WG_GGUF_RVV
+    if constexpr (q8_blockwise_type<kType>()) {
+        if (isa == Q8Isa::RiscvRvv) {
+            switch (nt) {
+                case 1: return &q8_rvv_entry<kType, 1>;
+                case 2: return &q8_rvv_entry<kType, 2>;
+                case 3: return &q8_rvv_entry<kType, 3>;
+                default: return &q8_rvv_entry<kType, 4>;
+            }
+        }
+    }
+#endif
     (void)isa;
     return nullptr;
 }
@@ -2854,17 +3064,55 @@ public:
     }
 
     static bool has_gguf_magic(const std::string& path) {
+#ifdef _WIN32
+        std::wstring wpath = ink::win32::utf8_to_wide(path);
+        if (wpath.empty()) return false;
+        HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        uint32_t m = 0;
+        DWORD n = 0;
+        BOOL ok = ReadFile(hf, &m, 4, &n, nullptr);
+        CloseHandle(hf);
+        return ok && n == 4 && m == kGgufMagic;
+#else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;
         uint32_t m = 0;
         ssize_t n = ::pread(fd, &m, 4, 0);
         ::close(fd);
         return n == 4 && m == kGgufMagic;
+#endif
     }
 
     void open(const std::string& path) {
         close();
         path_ = path;
+#ifdef _WIN32
+        std::wstring wpath = ink::win32::utf8_to_wide(path);
+        if (wpath.empty()) throw std::runtime_error("gguf: invalid path " + path);
+        HANDLE hf = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) throw std::runtime_error("gguf: cannot open " + path);
+        LARGE_INTEGER fsz{};
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart < 24) {
+            CloseHandle(hf);
+            throw std::runtime_error("gguf: file too small or unreadable: " + path);
+        }
+        size_ = static_cast<size_t>(fsz.QuadPart);
+        HANDLE hm = CreateFileMappingW(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hm) {
+            CloseHandle(hf);
+            throw std::runtime_error("gguf: CreateFileMappingW failed: " + path);
+        }
+        void* m = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+        if (!m) {
+            CloseHandle(hm);
+            CloseHandle(hf);
+            throw std::runtime_error("gguf: MapViewOfFile failed: " + path);
+        }
+        win_file_ = hf;
+        win_map_ = hm;
+        base_ = static_cast<const uint8_t*>(m);
+#else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("gguf: cannot open " + path);
         struct stat st{};
@@ -2881,6 +3129,7 @@ public:
         ::close(fd);
         if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed: " + path);
         base_ = static_cast<const uint8_t*>(m);
+#endif
         try {
             parse();
         } catch (...) {
@@ -2889,8 +3138,26 @@ public:
         }
     }
 
+    // Opt-in sequential page-in hint (MADV_WILLNEED / PrefetchVirtualMemory; NEVER MADV_HUGEPAGE).
+    void prewarm() const noexcept {
+        if (!base_ || size_ == 0) return;
+#ifdef _WIN32
+        ink::win32::prefetch_memory(base_, size_);
+#elif defined(MADV_WILLNEED)
+        (void)::madvise(const_cast<uint8_t*>(base_), size_, MADV_WILLNEED);
+#endif
+    }
+
     void close() noexcept {
+#ifdef _WIN32
+        if (base_) UnmapViewOfFile(base_);
+        if (win_map_) CloseHandle(static_cast<HANDLE>(win_map_));
+        if (win_file_) CloseHandle(static_cast<HANDLE>(win_file_));
+        win_map_ = nullptr;
+        win_file_ = nullptr;
+#else
         if (base_) ::munmap(const_cast<uint8_t*>(base_), size_);
+#endif
         base_ = nullptr;
         size_ = 0;
         kv_.clear();
@@ -2906,6 +3173,18 @@ public:
     size_t file_size() const { return size_; }
     const uint8_t* raw_data() const { return base_; }
     size_t data_offset() const { return data_off_; }
+
+    // Promote the private file mapping to PROT_READ|PROT_WRITE (copy-on-write, never modifying the
+    // read-only file on disk) so Linux UMA GPU drivers (e.g. Intel i915/Mesa ANV userptr) can pin
+    // pages via VK_EXT_external_memory_host without FOLL_WRITE faulting at vkQueueSubmit.
+    bool enable_private_cow_for_gpu_import() {
+        if (!base_ || size_ == 0) return false;
+#if defined(__linux__)
+        return ::mprotect(const_cast<uint8_t*>(base_), size_, PROT_READ | PROT_WRITE) == 0;
+#else
+        return true;
+#endif
+    }
 
     // ---- metadata ----
     bool has(const std::string& key) const { return kv_.count(key) > 0; }
@@ -2959,6 +3238,10 @@ public:
 
 private:
     std::string path_;
+#ifdef _WIN32
+    void* win_file_ = nullptr;
+    void* win_map_ = nullptr;
+#endif
     const uint8_t* base_ = nullptr;
     size_t size_ = 0;
     size_t cur_ = 0;

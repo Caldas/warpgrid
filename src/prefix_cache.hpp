@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <limits>
@@ -440,6 +441,89 @@ inline int default_dflash2_hot_vocab_size(int vocab_size) {
     return (vocab_size > 65536) ? 65536 : 0;
 }
 
+inline int adaptive_k_ctx_bucket(int seq_pos) {
+    if (seq_pos < 8192) return 0;      // < 8K
+    if (seq_pos < 32768) return 1;     // 8K - 32K
+    if (seq_pos < 131072) return 2;    // 32K - 128K
+    return 3;                          // 128K+
+}
+
+static constexpr int kAdaptiveKCtxBuckets = 4;
+
+inline uint64_t adaptive_k_latency_key(int batch_size, int total_rows, int ctx_bucket) {
+    uint64_t b = static_cast<uint64_t>(std::max(0, batch_size));
+    uint64_t r = static_cast<uint64_t>(std::max(0, total_rows));
+    uint64_t c = static_cast<uint64_t>(std::clamp(ctx_bucket, 0, kAdaptiveKCtxBuckets - 1));
+    return (b << 24) | (r << 4) | c;
+}
+
+class AdaptiveKLatencyTracker {
+public:
+    static constexpr double kDefaultAlpha = 0.15;
+
+    explicit AdaptiveKLatencyTracker(double alpha = kDefaultAlpha)
+        : alpha_(std::clamp(alpha, 0.01, 1.0)) {}
+
+    double alpha() const { return alpha_; }
+    void reset() { ewma_ms_.clear(); }
+
+    bool has_entry(int batch_size, int total_rows, int ctx_bucket) const {
+        return ewma_ms_.find(adaptive_k_latency_key(batch_size, total_rows, ctx_bucket)) != ewma_ms_.end();
+    }
+
+    double estimate_ms(int batch_size, int total_rows, int ctx_bucket, double prior_ms) const {
+        auto it = ewma_ms_.find(adaptive_k_latency_key(batch_size, total_rows, ctx_bucket));
+        if (it != ewma_ms_.end()) return it->second;
+        return prior_ms;
+    }
+
+    double observe(int batch_size, int total_rows, int ctx_bucket, double measured_ms, double prior_ms) {
+        if (!(measured_ms > 0.0) || !std::isfinite(measured_ms)) {
+            return estimate_ms(batch_size, total_rows, ctx_bucket, prior_ms);
+        }
+        uint64_t key = adaptive_k_latency_key(batch_size, total_rows, ctx_bucket);
+        auto it = ewma_ms_.find(key);
+        double cur = (it != ewma_ms_.end()) ? it->second : (prior_ms > 0.0 ? prior_ms : measured_ms);
+        double next = (1.0 - alpha_) * cur + alpha_ * measured_ms;
+        ewma_ms_[key] = next;
+        return next;
+    }
+
+private:
+    double alpha_ = kDefaultAlpha;
+    std::unordered_map<uint64_t, double> ewma_ms_;
+};
+
+inline double dspark_c1_tree_prior_round_ms(int total_rows, bool pruned, bool tp_sharded) {
+    static constexpr double kPrunedMs[7] = {0.0, 27.3, 31.0, 34.5, 37.7, 40.6, 43.3};
+    static constexpr double kExactMs[7]  = {0.0, 29.2, 33.6, 37.8, 41.2, 44.3, 47.0};
+    const double* tbl = pruned ? kPrunedMs : kExactMs;
+    double extra_draft_ms = tp_sharded ? 0.0 : 2.9;
+    int r = std::clamp(total_rows, 1, 6);
+    double base = tbl[r];
+    if (total_rows > 6) {
+        double slope = pruned ? 2.7 : 2.7;
+        base += slope * static_cast<double>(total_rows - 6);
+    }
+    return base + extra_draft_ms;
+}
+
+inline double dspark_c1_linear_prior_round_ms(int total_rows, bool pruned, bool tp_sharded) {
+    double kDraftMs = tp_sharded ? 3.5 : 5.5;
+    double kVerifyBaseMs = pruned ? 22.0 : 24.0;
+    double kVerifySlopeMs = pruned ? 3.4 : 3.9;
+    return kDraftMs + kVerifyBaseMs + kVerifySlopeMs * static_cast<double>(std::max(1, total_rows));
+}
+
+inline double dspark_batch_prior_round_ms(int batch_size, int total_rows, bool pruned) {
+    int b = std::max(1, batch_size);
+    double base_ms = (b == 2) ? 27.5 : (32.0 + 0.6 * static_cast<double>(b));
+    double slope_ms = (b == 2)
+        ? (pruned ? 3.08 : 3.85)
+        : (pruned ? 3.2 : 4.0);
+    return base_ms + slope_ms * static_cast<double>(std::max(1, total_rows));
+}
+
 inline double vcap_verify_cost_ms(int batch_size, int L, int tp_size = 1) {
     static constexpr double kRowCost[65] = {
         19.0, 20.5, 25.0, 27.8, 31.0, 34.0, 37.0, 39.8,
@@ -475,6 +559,42 @@ inline double vcap_draft_cost_ms(int batch_size) {
     return 4.5;
 }
 
+inline double vcap_prior_round_cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) {
+    double draft_ms = vcap_draft_cost_ms(batch_size);
+    double attn_ms = (max_seq_pos > 0)
+        ? (static_cast<double>(max_seq_pos) * 7.5e-5 * static_cast<double>(batch_size) /
+           static_cast<double>(std::max(1, tp_size)))
+        : 0.0;
+    return vcap_verify_cost_ms(batch_size, L, tp_size) + draft_ms + attn_ms;
+}
+
+class VcapCostTracker {
+    AdaptiveKLatencyTracker tracker_;
+public:
+    explicit VcapCostTracker(double alpha = AdaptiveKLatencyTracker::kDefaultAlpha)
+        : tracker_(alpha) {}
+
+    double alpha() const { return tracker_.alpha(); }
+    void reset() { tracker_.reset(); }
+
+    bool has_entry(int batch_size, int L, int max_seq_pos = 0) const {
+        int total_rows = std::max(1, batch_size) * std::max(1, L);
+        return tracker_.has_entry(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos));
+    }
+
+    double cost_ms(int batch_size, int L, int max_seq_pos = 0, int tp_size = 1) const {
+        int total_rows = std::max(1, batch_size) * std::max(1, L);
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        return tracker_.estimate_ms(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), prior);
+    }
+
+    double observe(int batch_size, int L, int max_seq_pos, double measured_ms, int tp_size = 1) {
+        int total_rows = std::max(1, batch_size) * std::max(1, L);
+        double prior = vcap_prior_round_cost_ms(batch_size, L, max_seq_pos, tp_size);
+        return tracker_.observe(batch_size, total_rows, adaptive_k_ctx_bucket(max_seq_pos), measured_ms, prior);
+    }
+};
+
 inline int select_vcap_verify_k(
     int batch_size,
     int max_draft_k,
@@ -483,7 +603,8 @@ inline int select_vcap_verify_k(
     const float* batch_confs,
     int conf_stride,
     int max_seq_pos = 0,
-    int tp_size = 1) {
+    int tp_size = 1,
+    const VcapCostTracker* cost_tracker = nullptr) {
     if (batch_size <= 0 || max_draft_k <= 0 || min_rem <= 0) return 0;
     int max_fit_l = max_batch_tokens / batch_size;
     if (max_fit_l < 2) return 0;
@@ -492,10 +613,6 @@ inline int select_vcap_verify_k(
 
     double best_rate = -1.0;
     int best_k = 1;
-    double draft_ms = vcap_draft_cost_ms(batch_size);
-    double attn_ms = (max_seq_pos > 0)
-        ? (static_cast<double>(max_seq_pos) * 7.5e-5 * static_cast<double>(batch_size) / static_cast<double>(std::max(1, tp_size)))
-        : 0.0;
     for (int k = 1; k <= limit; ++k) {
         double expected_toks = 0.0;
         for (int b = 0; b < batch_size; ++b) {
@@ -511,7 +628,9 @@ inline int select_vcap_verify_k(
             }
             expected_toks += e_b;
         }
-        double cost_ms = vcap_verify_cost_ms(batch_size, k + 1, tp_size) + draft_ms + attn_ms;
+        double cost_ms = cost_tracker
+            ? cost_tracker->cost_ms(batch_size, k + 1, max_seq_pos, tp_size)
+            : vcap_prior_round_cost_ms(batch_size, k + 1, max_seq_pos, tp_size);
         double rate = expected_toks / cost_ms;
         if (rate > best_rate) {
             best_rate = rate;
@@ -861,5 +980,265 @@ inline int compute_common_prefix_pages(
     }
     return (common >= 4) ? common : 0;
 }
+
+struct SlotPrefixSelection {
+    int slot_id = -1;
+    int hit_tokens = 0;
+    bool dspark_reusable = false;
+};
+
+// Per-slot in-place prefix cache for models with fixed per-slot ring-buffered SWA KV + CSA2 caches
+// (e.g. DeepSeek-V4.1 CUDA). Tracks the exact token sequence residing in each slot's KV cache plus
+// the high-water mark of physically written positions so ring-buffer wraparound is strictly respected.
+class SlotPrefixCache {
+    int max_slots_ = 0;
+    int kv_ring_cap_ = 0;
+    int sliding_window_ = 0;
+    int comp_ratio_align_ = 1;
+    int dspark_swa_ = 0;
+    uint64_t clock_ = 0;
+    std::vector<std::vector<int32_t>> tokens_;
+    std::vector<int> max_written_;
+    std::vector<int> min_valid_swa_;
+    std::vector<uint64_t> last_touch_;
+
+public:
+    void init(int max_slots, int kv_ring_cap, int sliding_window, int comp_ratio_align, int dspark_swa) {
+        max_slots_ = std::max(0, max_slots);
+        kv_ring_cap_ = std::max(0, kv_ring_cap);
+        sliding_window_ = std::max(0, sliding_window);
+        comp_ratio_align_ = std::max(1, comp_ratio_align);
+        dspark_swa_ = std::max(0, dspark_swa);
+        clock_ = 0;
+        tokens_.assign((size_t)max_slots_, {});
+        max_written_.assign((size_t)max_slots_, 0);
+        min_valid_swa_.assign((size_t)max_slots_, 0);
+        last_touch_.assign((size_t)max_slots_, 0);
+    }
+
+    bool can_reuse_dspark(int slot_id,
+                          const std::vector<int32_t>& prompt,
+                          bool want_dspark,
+                          bool dspark_valid,
+                          int dspark_written) const {
+        if (!want_dspark || !dspark_valid || dspark_written <= 0) return false;
+        if (slot_id < 0 || slot_id >= max_slots_) return false;
+        if (prompt.size() < 2u) return false;
+        const auto& cached = tokens_[(size_t)slot_id];
+        if (cached.empty()) return false;
+        if ((int)cached.size() != dspark_written) return false;
+        if ((size_t)dspark_written >= prompt.size()) return false;
+        if ((dspark_written % comp_ratio_align_) != 0) return false;
+        for (int i = 0; i < dspark_written; ++i) {
+            if (cached[(size_t)i] != prompt[(size_t)i]) return false;
+        }
+        int hit = dspark_written;
+        int mw = std::max(max_written_[(size_t)slot_id], (int)cached.size());
+        if (sliding_window_ > 0 && kv_ring_cap_ > 0 && mw > kv_ring_cap_) {
+            if (kv_ring_cap_ <= sliding_window_ || (mw - hit) > (kv_ring_cap_ - sliding_window_)) {
+                return false;
+            }
+        }
+        if (min_valid_swa_[(size_t)slot_id] > 0) {
+            int need_earliest = (sliding_window_ > 0) ? std::max(0, hit - sliding_window_) : 0;
+            if (need_earliest < min_valid_swa_[(size_t)slot_id]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int compute_hit(int slot_id,
+                    const std::vector<int32_t>& prompt,
+                    bool want_dspark,
+                    bool dspark_valid = false,
+                    int dspark_written = 0,
+                    bool* out_dspark_reusable = nullptr) const {
+        if (out_dspark_reusable) *out_dspark_reusable = false;
+        if (can_reuse_dspark(slot_id, prompt, want_dspark, dspark_valid, dspark_written)) {
+            if (out_dspark_reusable) *out_dspark_reusable = true;
+            return dspark_written;
+        }
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        if (prompt.size() < 2u) return 0;
+        const auto& cached = tokens_[(size_t)slot_id];
+        if (cached.empty()) return 0;
+
+        size_t lim = std::min(cached.size(), prompt.size());
+        size_t lcp = 0;
+        while (lcp < lim && cached[lcp] == prompt[lcp]) ++lcp;
+        if (lcp >= prompt.size()) lcp = prompt.size() - 1u;
+        if (lcp == 0u) return 0;
+
+        int hit = (int)lcp;
+        if (want_dspark && dspark_swa_ > 0) {
+            int max_hit_ds = std::max(0, (int)prompt.size() - dspark_swa_);
+            if (hit > max_hit_ds) hit = max_hit_ds;
+        }
+        hit = (hit / comp_ratio_align_) * comp_ratio_align_;
+        if (hit <= 0) return 0;
+
+        int mw = std::max(max_written_[(size_t)slot_id], (int)cached.size());
+        if (sliding_window_ > 0 && kv_ring_cap_ > 0 && mw > kv_ring_cap_) {
+            if (kv_ring_cap_ <= sliding_window_ || (mw - hit) > (kv_ring_cap_ - sliding_window_)) {
+                return 0;
+            }
+        }
+        if (min_valid_swa_[(size_t)slot_id] > 0) {
+            int need_earliest = (sliding_window_ > 0) ? std::max(0, hit - sliding_window_) : 0;
+            if (need_earliest < min_valid_swa_[(size_t)slot_id]) {
+                return 0;
+            }
+        }
+        return hit;
+    }
+
+    SlotPrefixSelection select_slot(const std::vector<int32_t>& prompt,
+                                    const std::vector<bool>& slot_used,
+                                    int max_dspark_slots,
+                                    bool can_dspark,
+                                    const std::vector<bool>* slot_dspark_valid = nullptr,
+                                    const std::vector<int>* slot_dspark_written = nullptr) const {
+        SlotPrefixSelection best{};
+        uint64_t best_touch = 0;
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (slot_used[(size_t)s]) continue;
+            bool want_ds = (can_dspark && s < max_dspark_slots);
+            bool ds_valid = (slot_dspark_valid && s < (int)slot_dspark_valid->size()) ? (*slot_dspark_valid)[(size_t)s] : false;
+            int ds_written = (slot_dspark_written && s < (int)slot_dspark_written->size()) ? (*slot_dspark_written)[(size_t)s] : 0;
+            bool ds_reuse = false;
+            int h = compute_hit(s, prompt, want_ds, ds_valid, ds_written, &ds_reuse);
+            if (h > best.hit_tokens ||
+                (h > 0 && h == best.hit_tokens &&
+                 ((ds_reuse && !best.dspark_reusable) ||
+                  (ds_reuse == best.dspark_reusable && last_touch_[(size_t)s] > best_touch)))) {
+                best.slot_id = s;
+                best.hit_tokens = h;
+                best.dspark_reusable = ds_reuse;
+                best_touch = last_touch_[(size_t)s];
+            }
+        }
+        if (best.slot_id >= 0) return best;
+
+        // No prefix hit: prefer an empty free slot first so cached long conversations stay intact.
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (!slot_used[(size_t)s] && tokens_[(size_t)s].empty()) {
+                return {s, 0, false};
+            }
+        }
+
+        // All free slots have cached tokens: evict the shortest-cached (tie-break by LRU).
+        int victim = -1;
+        size_t victim_len = std::numeric_limits<size_t>::max();
+        uint64_t victim_touch = std::numeric_limits<uint64_t>::max();
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (slot_used[(size_t)s]) continue;
+            size_t len = tokens_[(size_t)s].size();
+            uint64_t ts = last_touch_[(size_t)s];
+            if (len < victim_len || (len == victim_len && ts < victim_touch)) {
+                victim = s;
+                victim_len = len;
+                victim_touch = ts;
+            }
+        }
+        return {victim, 0, false};
+    }
+
+    int peek_best_hit(const std::vector<int32_t>& prompt,
+                      const std::vector<bool>& slot_used,
+                      int max_dspark_slots,
+                      bool can_dspark,
+                      const std::vector<bool>* slot_dspark_valid = nullptr,
+                      const std::vector<int>* slot_dspark_written = nullptr) const {
+        return select_slot(prompt, slot_used, max_dspark_slots, can_dspark,
+                           slot_dspark_valid, slot_dspark_written).hit_tokens;
+    }
+
+    void on_admit(int slot_id, int hit_tokens) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        last_touch_[(size_t)slot_id] = ++clock_;
+        if (hit_tokens <= 0) {
+            tokens_[(size_t)slot_id].clear();
+            max_written_[(size_t)slot_id] = 0;
+            min_valid_swa_[(size_t)slot_id] = 0;
+        } else {
+            if ((int)tokens_[(size_t)slot_id].size() > hit_tokens) {
+                tokens_[(size_t)slot_id].resize((size_t)hit_tokens);
+            }
+        }
+    }
+
+    void record_tokens(int slot_id, int start_pos, const int32_t* toks, int count, int written_end = -1) {
+        if (slot_id < 0 || slot_id >= max_slots_ || start_pos < 0 || count < 0) return;
+        auto& dst = tokens_[(size_t)slot_id];
+        if (count > 0 && toks != nullptr) {
+            size_t end_pos = (size_t)start_pos + (size_t)count;
+            if (dst.size() < end_pos) dst.resize(end_pos, 0);
+            for (int i = 0; i < count; ++i) dst[(size_t)start_pos + (size_t)i] = toks[i];
+        }
+        int w_end = (written_end >= 0) ? written_end : (start_pos + count);
+        if (w_end > max_written_[(size_t)slot_id]) max_written_[(size_t)slot_id] = w_end;
+        last_touch_[(size_t)slot_id] = ++clock_;
+    }
+
+    void touch_slot(int slot_id) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        last_touch_[(size_t)slot_id] = ++clock_;
+    }
+
+    void clear_slot(int slot_id) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        tokens_[(size_t)slot_id].clear();
+        max_written_[(size_t)slot_id] = 0;
+        min_valid_swa_[(size_t)slot_id] = 0;
+        last_touch_[(size_t)slot_id] = 0;
+    }
+
+    size_t slot_len(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return tokens_[(size_t)slot_id].size();
+    }
+
+    const std::vector<int32_t>& slot_tokens(int slot_id) const {
+        static const std::vector<int32_t> kEmpty;
+        if (slot_id < 0 || slot_id >= max_slots_) return kEmpty;
+        return tokens_[(size_t)slot_id];
+    }
+
+    int slot_max_written(int slot_id) const {
+        if (slot_id < 0 || slot_id >= max_slots_) return 0;
+        return max_written_[(size_t)slot_id];
+    }
+
+    int select_evict_slot(const std::vector<bool>& slot_used) const {
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (!slot_used[(size_t)s] && tokens_[(size_t)s].empty()) return s;
+        }
+        int victim = -1;
+        size_t victim_len = std::numeric_limits<size_t>::max();
+        uint64_t victim_touch = std::numeric_limits<uint64_t>::max();
+        for (int s = 0; s < max_slots_ && s < (int)slot_used.size(); ++s) {
+            if (slot_used[(size_t)s]) continue;
+            size_t len = tokens_[(size_t)s].size();
+            uint64_t ts = last_touch_[(size_t)s];
+            if (len < victim_len || (len == victim_len && ts < victim_touch)) {
+                victim = s;
+                victim_len = len;
+                victim_touch = ts;
+            }
+        }
+        return victim;
+    }
+
+    void restore_slot(int slot_id, const std::vector<int32_t>& toks) {
+        if (slot_id < 0 || slot_id >= max_slots_) return;
+        tokens_[(size_t)slot_id] = toks;
+        max_written_[(size_t)slot_id] = (int)toks.size();
+        min_valid_swa_[(size_t)slot_id] =
+            (sliding_window_ > 0 && (int)toks.size() > sliding_window_)
+            ? ((int)toks.size() - sliding_window_) : 0;
+        last_touch_[(size_t)slot_id] = ++clock_;
+    }
+};
 
 } // namespace ink

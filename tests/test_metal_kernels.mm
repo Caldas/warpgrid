@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <vector>
 #include "../src/safetensors.hpp"
+#include "models/qwen4/loop_sidecar.hpp"
 #include "../src/sampling.hpp"
 #include "metal/metal_smallbox.hpp"
 
@@ -9552,6 +9553,175 @@ int main() {
         run_test("test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity", test_qwen4_nvfp4_gemv4_and_mpp_gemm_parity);
         run_test("test_mtlio_async_submit_finish_parity", test_mtlio_async_submit_finish_parity);
         run_test("test_qwen4_kv_nvme_staged_prep_and_gathered_attn_parity", test_qwen4_kv_nvme_staged_prep_and_gathered_attn_parity);
+        run_test("test_qwen4_loop_sidecar_metal_kernels_parity", []() {
+            const uint32_t T = 3, hc = 4, H = 256, SD = hc * H, R = 32;
+            ink::Qwen4LoopSidecarHost host;
+            host.cfg.hc_count = hc; host.cfg.hidden_size = H;
+            host.cfg.entry_rank = R; host.cfg.mixer_rank = R;
+            host.cfg.delta_rms_match = true; host.cfg.s_hat_mode = "rms_match";
+            host.cfg.rms_eps = 1e-6f;
+            host.entry_norm_s_w.resize(SD);
+            host.entry_norm_a_w.resize(SD);
+            host.entry_a_bf16.resize(R * 2 * SD);
+            host.entry_b_bf16.resize(SD * R);
+            host.entry_gs_tanh.assign(1, std::vector<float>(SD));
+            host.entry_gm_eff.assign(1, std::vector<float>(SD));
+            host.mixer_norm_w.assign(1, std::vector<float>(SD));
+            host.mixer_a_bf16.assign(1, std::vector<uint16_t>(R * SD));
+            host.mixer_b_bf16.assign(1, std::vector<uint16_t>(SD * R));
+            host.mixer_g_eff.assign(1, std::vector<std::vector<float>>(1, std::vector<float>(SD)));
+            host.mixer_dk_eff.assign(1, std::vector<std::vector<float>>(1, std::vector<float>(SD)));
+
+            auto randf = [](uint32_t& s) -> float {
+                s = s * 1664525u + 1013904223u;
+                return ((float)((int32_t)(s >> 8) & 0xFFFF) / 32768.0f - 1.0f) * 0.5f;
+            };
+            uint32_t seed = 42u;
+            for (uint32_t i = 0; i < SD; ++i) {
+                host.entry_norm_s_w[i] = 1.0f + 0.05f * randf(seed);
+                host.entry_norm_a_w[i] = 1.0f + 0.05f * randf(seed);
+                host.entry_gs_tanh[0][i] = std::tanh(0.2f * randf(seed));
+                host.entry_gm_eff[0][i] = std::tanh(0.2f * randf(seed));
+                host.mixer_norm_w[0][i] = 1.0f + 0.05f * randf(seed);
+                host.mixer_g_eff[0][0][i] = std::tanh(0.2f * randf(seed));
+                host.mixer_dk_eff[0][0][i] = std::tanh(0.2f * randf(seed));
+            }
+            for (auto& v : host.entry_a_bf16) v = ink::Qwen4LoopSidecarHost::f32_to_bf16(0.1f * randf(seed));
+            for (auto& v : host.entry_b_bf16) v = ink::Qwen4LoopSidecarHost::f32_to_bf16(0.1f * randf(seed));
+            for (auto& v : host.mixer_a_bf16[0]) v = ink::Qwen4LoopSidecarHost::f32_to_bf16(0.1f * randf(seed));
+            for (auto& v : host.mixer_b_bf16[0]) v = ink::Qwen4LoopSidecarHost::f32_to_bf16(0.1f * randf(seed));
+
+            std::vector<uint16_t> h_anchor_bf16(T * SD), h_sprev_bf16(T * SD);
+            std::vector<float> h_anchor(T * SD), h_sprev(T * SD);
+            for (uint32_t i = 0; i < T * SD; ++i) {
+                h_anchor_bf16[i] = ink::Qwen4LoopSidecarHost::f32_to_bf16(randf(seed));
+                h_sprev_bf16[i]  = ink::Qwen4LoopSidecarHost::f32_to_bf16(randf(seed));
+                h_anchor[i] = ink::Qwen4LoopSidecarHost::bf16_to_f32(h_anchor_bf16[i]);
+                h_sprev[i]  = ink::Qwen4LoopSidecarHost::bf16_to_f32(h_sprev_bf16[i]);
+            }
+
+            auto mk = [&](const void* ptr, size_t nbytes) -> id<MTLBuffer> {
+                id<MTLBuffer> b = [g_ctx.dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+                if (ptr) std::memcpy(b.contents, ptr, nbytes);
+                return b;
+            };
+            id<MTLComputePipelineState> pso_ep = g_ctx.pso("qwen4_loop_entry_prep_kernel");
+            id<MTLComputePipelineState> pso_pr = g_ctx.pso("qwen4_loop_bf16w_f32io_proj_kernel");
+            id<MTLComputePipelineState> pso_ec = g_ctx.pso("qwen4_loop_entry_combine_kernel");
+            id<MTLComputePipelineState> pso_mn = g_ctx.pso("qwen4_loop_mixer_norm_kernel");
+            id<MTLComputePipelineState> pso_mc = g_ctx.pso("qwen4_loop_mixer_combine_kernel");
+            id<MTLComputePipelineState> pso_sy = g_ctx.pso("qwen4_loop_hc_syndrome_kernel");
+
+            id<MTLBuffer> b_anc = mk(h_anchor_bf16.data(), T * SD * 2);
+            id<MTLBuffer> b_sp  = mk(h_sprev_bf16.data(), T * SD * 2);
+            id<MTLBuffer> b_ns  = mk(host.entry_norm_s_w.data(), SD * 4);
+            id<MTLBuffer> b_na  = mk(host.entry_norm_a_w.data(), SD * 4);
+            id<MTLBuffer> b_ea  = mk(host.entry_a_bf16.data(), R * 2 * SD * 2);
+            id<MTLBuffer> b_eb  = mk(host.entry_b_bf16.data(), SD * R * 2);
+            id<MTLBuffer> b_gs  = mk(host.entry_gs_tanh[0].data(), SD * 4);
+            id<MTLBuffer> b_gm  = mk(host.entry_gm_eff[0].data(), SD * 4);
+            id<MTLBuffer> b_cat = mk(nullptr, T * 2 * SD * 4);
+            id<MTLBuffer> b_sh  = mk(nullptr, T * SD * 4);
+            id<MTLBuffer> b_mid = mk(nullptr, T * R * 4);
+            id<MTLBuffer> b_del = mk(nullptr, T * SD * 4);
+            id<MTLBuffer> b_rms = mk(nullptr, T * hc * 4);
+            id<MTLBuffer> b_out = mk(nullptr, T * SD * 2);
+            id<MTLBuffer> b_syn = mk(nullptr, T * 4);
+
+            struct EP { uint32_t T, hc, H; float eps; uint32_t mul; } ep{T, hc, H, 1e-6f, 0u};
+            struct PR { uint32_t T, N, K; };
+            struct CB { uint32_t T, hc, H; float eps; uint32_t drm; } cb_p{T, hc, H, 1e-6f, 1u};
+            struct SY { uint32_t T, hc, H; } sy_p{T, hc, H};
+
+            id<MTLCommandBuffer> cmd = [g_ctx.q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso_ep];
+            [enc setBuffer:b_anc offset:0 atIndex:0]; [enc setBuffer:b_sp offset:0 atIndex:1];
+            [enc setBuffer:b_ns offset:0 atIndex:2];  [enc setBuffer:b_na offset:0 atIndex:3];
+            [enc setBuffer:b_cat offset:0 atIndex:4]; [enc setBuffer:b_sh offset:0 atIndex:5];
+            [enc setBuffer:b_rms offset:0 atIndex:6]; [enc setBytes:&ep length:sizeof(ep) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PR pr1{T, R, 2 * SD}, pr2{T, SD, R};
+            [enc setComputePipelineState:pso_pr];
+            [enc setBuffer:b_cat offset:0 atIndex:0]; [enc setBuffer:b_ea offset:0 atIndex:1];
+            [enc setBuffer:b_mid offset:0 atIndex:2]; [enc setBytes:&pr1 length:sizeof(pr1) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:b_mid offset:0 atIndex:0]; [enc setBuffer:b_eb offset:0 atIndex:1];
+            [enc setBuffer:b_del offset:0 atIndex:2]; [enc setBytes:&pr2 length:sizeof(pr2) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(SD, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:pso_ec];
+            [enc setBuffer:b_anc offset:0 atIndex:0]; [enc setBuffer:b_sh offset:0 atIndex:1];
+            [enc setBuffer:b_del offset:0 atIndex:2]; [enc setBuffer:b_rms offset:0 atIndex:3];
+            [enc setBuffer:b_gs offset:0 atIndex:4];  [enc setBuffer:b_gm offset:0 atIndex:5];
+            [enc setBuffer:b_out offset:0 atIndex:6]; [enc setBytes:&cb_p length:sizeof(cb_p) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:pso_sy];
+            [enc setBuffer:b_out offset:0 atIndex:0]; [enc setBuffer:b_syn offset:0 atIndex:1];
+            [enc setBytes:&sy_p length:sizeof(sy_p) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+
+            const uint16_t* gpu_out = static_cast<const uint16_t*>(b_out.contents);
+            const float* gpu_syn = static_cast<const float*>(b_syn.contents);
+            float max_entry_err = 0.0f, max_syn_err = 0.0f;
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<float> ref(SD);
+                host.entry_forward_cpu(h_anchor.data() + t * SD, h_sprev.data() + t * SD, 0, ref.data());
+                for (uint32_t i = 0; i < SD; ++i) {
+                    float gv = ink::Qwen4LoopSidecarHost::bf16_to_f32(gpu_out[t * SD + i]);
+                    max_entry_err = std::max(max_entry_err, std::fabs(gv - ref[i]));
+                }
+                std::vector<float> gpu_f32(SD);
+                for (uint32_t i = 0; i < SD; ++i) gpu_f32[i] = ink::Qwen4LoopSidecarHost::bf16_to_f32(gpu_out[t * SD + i]);
+                float ref_syn = ink::Qwen4LoopSidecarHost::hc_syndrome_l27_cpu(gpu_f32.data(), hc, H);
+                max_syn_err = std::max(max_syn_err, std::fabs(gpu_syn[t] - ref_syn));
+            }
+            EXPECT_TRUE(max_entry_err < 5e-3f);
+            EXPECT_TRUE(max_syn_err < 1e-4f);
+
+            id<MTLBuffer> b_mnw = mk(host.mixer_norm_w[0].data(), SD * 4);
+            id<MTLBuffer> b_ma  = mk(host.mixer_a_bf16[0].data(), R * SD * 2);
+            id<MTLBuffer> b_mb  = mk(host.mixer_b_bf16[0].data(), SD * R * 2);
+            id<MTLBuffer> b_mg  = mk(host.mixer_g_eff[0][0].data(), SD * 4);
+            id<MTLBuffer> b_mdk = mk(host.mixer_dk_eff[0][0].data(), SD * 4);
+            id<MTLBuffer> b_mx  = mk(h_anchor_bf16.data(), T * SD * 2);
+            cmd = [g_ctx.q commandBuffer];
+            enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso_mn];
+            [enc setBuffer:b_sp offset:0 atIndex:0]; [enc setBuffer:b_mnw offset:0 atIndex:1];
+            [enc setBuffer:b_sh offset:0 atIndex:2]; [enc setBytes:&cb_p length:sizeof(cb_p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            PR pm1{T, R, SD}, pm2{T, SD, R};
+            [enc setComputePipelineState:pso_pr];
+            [enc setBuffer:b_sh offset:0 atIndex:0]; [enc setBuffer:b_ma offset:0 atIndex:1];
+            [enc setBuffer:b_mid offset:0 atIndex:2]; [enc setBytes:&pm1 length:sizeof(pm1) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(R, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setBuffer:b_mid offset:0 atIndex:0]; [enc setBuffer:b_mb offset:0 atIndex:1];
+            [enc setBuffer:b_del offset:0 atIndex:2]; [enc setBytes:&pm2 length:sizeof(pm2) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(SD, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:pso_mc];
+            [enc setBuffer:b_mx offset:0 atIndex:0]; [enc setBuffer:b_del offset:0 atIndex:1];
+            [enc setBuffer:b_mg offset:0 atIndex:2]; [enc setBuffer:b_mdk offset:0 atIndex:3];
+            [enc setBytes:&cb_p length:sizeof(cb_p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(T, hc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+
+            const uint16_t* gpu_mx = static_cast<const uint16_t*>(b_mx.contents);
+            float max_mix_err = 0.0f;
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<float> ref(SD);
+                host.mixer_forward_cpu(h_anchor.data() + t * SD, h_sprev.data() + t * SD, 0, 0, ref.data());
+                for (uint32_t i = 0; i < SD; ++i) {
+                    float gv = ink::Qwen4LoopSidecarHost::bf16_to_f32(gpu_mx[t * SD + i]);
+                    max_mix_err = std::max(max_mix_err, std::fabs(gv - ref[i]));
+                }
+            }
+            EXPECT_TRUE(max_mix_err < 5e-3f);
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

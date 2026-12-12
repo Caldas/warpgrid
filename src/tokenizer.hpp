@@ -1,6 +1,7 @@
 #pragma once
 #include "json.hpp"
 #include "unicode_tables.hpp"
+#include "deepseek_unicode_tables.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
@@ -138,6 +139,11 @@ inline void decode_utf8(const std::string& s, std::vector<Cp>& out) {
 
 } // namespace pretok
 
+enum class ChatFormat {
+    Inkling,
+    DeepSeek
+};
+
 // Native C++ Byte-Level BPE Tokenizer + Inkling Chat Template + Reasoning/Tool Parser
 class Tokenizer {
 public:
@@ -213,6 +219,7 @@ private:
     std::unordered_map<std::string, int32_t> merges_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     std::unordered_map<int32_t, std::string> special_id_to_str_;
+    std::unordered_map<int32_t, std::string> added_id_to_str_;
     bool ignore_merges_ = false;
 
     // GPT-2 ByteLevel mapping: byte [0..255] <-> UTF-8 string
@@ -805,7 +812,236 @@ private:
         }
     }
 
+    static size_t ds_decode_utf8(const std::string& s, size_t pos, uint32_t& cp) {
+        unsigned char c = (unsigned char)s[pos];
+        if (c < 0x80u) { cp = c; return 1; }
+        if ((c & 0xE0u) == 0xC0u && pos + 1 < s.size() && ((unsigned char)s[pos + 1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)((unsigned char)s[pos + 1] & 0x3Fu);
+            return 2;
+        }
+        if ((c & 0xF0u) == 0xE0u && pos + 2 < s.size() &&
+            ((unsigned char)s[pos + 1] & 0xC0u) == 0x80u && ((unsigned char)s[pos + 2] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)((unsigned char)s[pos + 1] & 0x3Fu) << 6) |
+                 (uint32_t)((unsigned char)s[pos + 2] & 0x3Fu);
+            return 3;
+        }
+        if ((c & 0xF8u) == 0xF0u && pos + 3 < s.size() &&
+            ((unsigned char)s[pos + 1] & 0xC0u) == 0x80u && ((unsigned char)s[pos + 2] & 0xC0u) == 0x80u &&
+            ((unsigned char)s[pos + 3] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)((unsigned char)s[pos + 1] & 0x3Fu) << 12) |
+                 ((uint32_t)((unsigned char)s[pos + 2] & 0x3Fu) << 6) | (uint32_t)((unsigned char)s[pos + 3] & 0x3Fu);
+            return 4;
+        }
+        cp = c;
+        return 1;
+    }
+
+    static bool ds_is_ascii_punct(uint32_t cp) {
+        return (cp >= 0x21u && cp <= 0x2Fu) || (cp >= 0x3Au && cp <= 0x40u) ||
+               (cp >= 0x5Bu && cp <= 0x60u) || (cp >= 0x7Bu && cp <= 0x7Eu);
+    }
+
+    static bool ds_is_unicode_number(uint32_t cp) {
+        if (cp < 0x80u) return cp >= '0' && cp <= '9';
+        return (unicode_cat::classify_non_ascii(cp) & unicode_cat::kNumber) != 0u;
+    }
+
+    static bool ds_is_cjk_kana(uint32_t cp) {
+        return (cp >= 0x4E00u && cp <= 0x9FA5u) || (cp >= 0x3040u && cp <= 0x309Fu) ||
+               (cp >= 0x30A0u && cp <= 0x30FFu);
+    }
+
+    static bool ds_is_unicode_space(uint32_t cp) {
+        if (cp < 0x80u) return cp == ' ' || (cp >= 0x09u && cp <= 0x0Du);
+        return (unicode_cat::classify_non_ascii(cp) & unicode_cat::kSpace) != 0u;
+    }
+
+    static bool ds_is_unicode_mark(uint32_t cp) {
+        if (cp < 0x80u) return false;
+        return (unicode_cat::classify_non_ascii(cp) & unicode_cat::kMark) != 0u;
+    }
+
+    static bool ds_is_unicode_punct_or_sym(uint32_t cp) {
+        if (cp < 0x80u) return ds_is_ascii_punct(cp);
+        return (unicode_cat::classify_non_ascii(cp) & unicode_cat::kPunctSym) != 0u;
+    }
+
+    static bool ds_is_unicode_letter(uint32_t cp) {
+        if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+        return (unicode_cat::classify_non_ascii(cp) & unicode_cat::kLetter) != 0u;
+    }
+
+    // DeepSeek-V4.1 pre_tokenizer Sequence:
+    // 1. Split \p{N}{1,3} (Isolated)
+    // 2. Split [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+ (Isolated)
+    // 3. Split [ascii_punct][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ |  ?[\p{P}\p{S}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+ (Isolated)
+    static void pretokenize_deepseek_step3(const std::string& s, std::vector<std::string>& pieces) {
+        size_t i = 0, n = s.size();
+        size_t unm_start = n;
+        auto flush_unmatched = [&]() {
+            if (unm_start < i) {
+                pieces.push_back(s.substr(unm_start, i - unm_start));
+                unm_start = n;
+            }
+        };
+        while (i < n) {
+            uint32_t cp0 = 0;
+            size_t l0 = ds_decode_utf8(s, i, cp0);
+
+            if (ds_is_ascii_punct(cp0) && i + l0 < n) {
+                unsigned char c1 = (unsigned char)s[i + l0];
+                if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z')) {
+                    flush_unmatched();
+                    size_t j = i + l0 + 1;
+                    while (j < n) {
+                        unsigned char cj = (unsigned char)s[j];
+                        if ((cj >= 'A' && cj <= 'Z') || (cj >= 'a' && cj <= 'z')) ++j;
+                        else break;
+                    }
+                    pieces.push_back(s.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+
+            {
+                bool can_prefix = (cp0 != '\r' && cp0 != '\n' && !ds_is_unicode_letter(cp0) && !ds_is_unicode_punct_or_sym(cp0));
+                size_t start_lm = n;
+                if (can_prefix && i + l0 < n) {
+                    uint32_t cp1 = 0;
+                    ds_decode_utf8(s, i + l0, cp1);
+                    if (ds_is_unicode_letter(cp1) || ds_is_unicode_mark(cp1)) start_lm = i + l0;
+                }
+                if (start_lm == n && (ds_is_unicode_letter(cp0) || ds_is_unicode_mark(cp0))) {
+                    start_lm = i;
+                }
+                if (start_lm != n) {
+                    flush_unmatched();
+                    size_t j = start_lm;
+                    while (j < n) {
+                        uint32_t cp = 0;
+                        size_t len = ds_decode_utf8(s, j, cp);
+                        if (ds_is_unicode_letter(cp) || ds_is_unicode_mark(cp)) j += len;
+                        else break;
+                    }
+                    pieces.push_back(s.substr(i, j - i));
+                    i = j;
+                    continue;
+                }
+            }
+
+            {
+                size_t p3 = (cp0 == ' ') ? (i + 1) : i;
+                if (p3 < n) {
+                    uint32_t cp_p = 0;
+                    size_t lp = ds_decode_utf8(s, p3, cp_p);
+                    if (ds_is_unicode_punct_or_sym(cp_p)) {
+                        flush_unmatched();
+                        size_t j = p3 + lp;
+                        while (j < n) {
+                            uint32_t cp = 0;
+                            size_t len = ds_decode_utf8(s, j, cp);
+                            if (ds_is_unicode_punct_or_sym(cp)) j += len;
+                            else break;
+                        }
+                        while (j < n && (s[j] == '\r' || s[j] == '\n')) ++j;
+                        pieces.push_back(s.substr(i, j - i));
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+
+            if (ds_is_unicode_space(cp0)) {
+                flush_unmatched();
+                size_t j = i + l0;
+                size_t last_rn_end = (cp0 == '\r' || cp0 == '\n') ? j : 0;
+                size_t last_sp_start = i;
+                while (j < n) {
+                    uint32_t cp = 0;
+                    size_t len = ds_decode_utf8(s, j, cp);
+                    if (!ds_is_unicode_space(cp)) break;
+                    last_sp_start = j;
+                    j += len;
+                    if (cp == '\r' || cp == '\n') last_rn_end = j;
+                }
+                if (last_rn_end > i) {
+                    pieces.push_back(s.substr(i, last_rn_end - i));
+                    i = last_rn_end;
+                } else if (j < n && last_sp_start > i) {
+                    pieces.push_back(s.substr(i, last_sp_start - i));
+                    i = last_sp_start;
+                } else {
+                    pieces.push_back(s.substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+
+            if (unm_start == n) unm_start = i;
+            i += l0;
+        }
+        flush_unmatched();
+    }
+
+    static void pretokenize_deepseek(const std::string& text, std::vector<std::string>& pieces) {
+        std::vector<std::string> step1;
+        size_t i = 0, n = text.size();
+        size_t plain_start = 0;
+        while (i < n) {
+            uint32_t cp = 0;
+            size_t len = ds_decode_utf8(text, i, cp);
+            if (ds_is_unicode_number(cp)) {
+                if (i > plain_start) step1.push_back(text.substr(plain_start, i - plain_start));
+                size_t num_start = i;
+                size_t j = i + len;
+                int cnt = 1;
+                while (cnt < 3 && j < n) {
+                    uint32_t cp2 = 0;
+                    size_t l2 = ds_decode_utf8(text, j, cp2);
+                    if (!ds_is_unicode_number(cp2)) break;
+                    j += l2;
+                    ++cnt;
+                }
+                step1.push_back(text.substr(num_start, j - num_start));
+                i = j;
+                plain_start = j;
+            } else {
+                i += len;
+            }
+        }
+        if (plain_start < n) step1.push_back(text.substr(plain_start));
+
+        for (const auto& chunk : step1) {
+            size_t ci = 0, cn = chunk.size(), cp_start = 0;
+            while (ci < cn) {
+                uint32_t cp = 0;
+                size_t len = ds_decode_utf8(chunk, ci, cp);
+                if (ds_is_cjk_kana(cp)) {
+                    if (ci > cp_start) pretokenize_deepseek_step3(chunk.substr(cp_start, ci - cp_start), pieces);
+                    size_t cjk_start = ci;
+                    size_t j = ci + len;
+                    while (j < cn) {
+                        uint32_t cp2 = 0;
+                        size_t l2 = ds_decode_utf8(chunk, j, cp2);
+                        if (!ds_is_cjk_kana(cp2)) break;
+                        j += l2;
+                    }
+                    pretokenize_deepseek_step3(chunk.substr(cjk_start, j - cjk_start), pieces);
+                    ci = j;
+                    cp_start = j;
+                } else {
+                    ci += len;
+                }
+            }
+            if (cp_start < cn) pretokenize_deepseek_step3(chunk.substr(cp_start), pieces);
+        }
+    }
+
 public:
+    ChatFormat chat_format = ChatFormat::Inkling;
+    int32_t think_start_id = -1;
+    int32_t think_end_id = -1;
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
     enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3 };
@@ -950,8 +1186,13 @@ public:
         for (const auto& tok : added.arr) {
             int32_t id = tok["id"].as_int();
             std::string content = tok["content"].as_str();
+            bool is_special = tok.contains("special") ? tok["special"].as_bool(false) : true;
             special_tokens_.push_back({content, id});
-            special_id_to_str_[id] = content;
+            if (is_special) {
+                special_id_to_str_[id] = content;
+            } else {
+                added_id_to_str_[id] = content;
+            }
             if (id > max_id) max_id = id;
             if (content == "<|content_model_end_sampling|>") eos_id = id;
             else if (content == "<|end_message|>") end_message_id = id;
@@ -967,6 +1208,7 @@ public:
 
         id_to_token_.resize((size_t)max_id + 1);
         for (const auto& kv : vocab_) id_to_token_[kv.second] = kv.first;
+        for (const auto& kv : added_id_to_str_) id_to_token_[kv.first] = kv.second;
         for (const auto& kv : special_id_to_str_) id_to_token_[kv.first] = kv.second;
 
         const auto& merges = root["model"]["merges"];
@@ -1016,11 +1258,97 @@ public:
         }
     }
 
+    void load_from_vectors(
+        const std::vector<std::string>& tokens,
+        const std::vector<std::string>& merges,
+        const std::vector<int32_t>& token_types,
+        int32_t bos,
+        int32_t eos,
+        ChatFormat fmt = ChatFormat::DeepSeek) {
+        init_byte_table();
+        vocab_.clear();
+        merges_.clear();
+        special_tokens_.clear();
+        special_id_to_str_.clear();
+        added_id_to_str_.clear();
+        id_to_token_.assign(tokens.size(), "");
+
+        chat_format = fmt;
+        bos_id = bos;
+        eos_id = eos;
+        eos_alt_id = -1;
+        end_message_id = -1;
+        thinking_id = -1;
+        thinking_end_id = -1;
+        content_text_id = -1;
+        invoke_tool_id = -1;
+        message_model_id = -1;
+        think_start_id = -1;
+        think_end_id = -1;
+
+        vocab_.reserve(tokens.size() * 2);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            int32_t id = (int32_t)i;
+            const std::string& t = tokens[i];
+            id_to_token_[i] = t;
+            int32_t ttype = (i < token_types.size()) ? token_types[i] : 1;
+            bool is_special = (ttype == 3 || ttype == 4);
+            if (is_special) {
+                special_tokens_.push_back({t, id});
+                special_id_to_str_[id] = t;
+            } else {
+                vocab_[t] = id;
+            }
+            if (t == "<think>") think_start_id = id;
+            else if (t == "</think>") think_end_id = id;
+            else if (t == "<｜begin▁of▁sentence｜>" && bos_id < 0) bos_id = id;
+            else if (t == "<｜end▁of▁sentence｜>" && eos_id < 0) eos_id = id;
+        }
+        std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+        merges_.reserve(merges.size() * 2);
+        for (size_t i = 0; i < merges.size(); ++i) {
+            merges_[merges[i]] = (int32_t)i;
+        }
+        fprintf(stderr, "[warpgrid] Loaded GGUF tokenizer: %zu vocab, %zu merges, %zu special tokens\n",
+                vocab_.size(), merges_.size(), special_tokens_.size());
+    }
+
+    void configure_deepseek_format() {
+        chat_format = ChatFormat::DeepSeek;
+        bos_id = 0;
+        eos_id = 1;
+        eos_alt_id = -1;
+        end_message_id = -1;
+        thinking_id = -1;
+        thinking_end_id = -1;
+        content_text_id = -1;
+        invoke_tool_id = -1;
+        message_model_id = -1;
+        think_start_id = -1;
+        think_end_id = -1;
+        auto resolve = [&](const std::string& tok) -> int32_t {
+            for (const auto& sp : special_tokens_) {
+                if (sp.first == tok) return sp.second;
+            }
+            auto it = vocab_.find(tok);
+            return it != vocab_.end() ? it->second : -1;
+        };
+        int32_t b = resolve("<｜begin▁of▁sentence｜>");
+        int32_t e = resolve("<｜end▁of▁sentence｜>");
+        if (b >= 0) bos_id = b;
+        if (e >= 0) eos_id = e;
+        think_start_id = resolve("<think>");
+        think_end_id = resolve("</think>");
+    }
+
     void encode_into(const std::string& text, std::vector<int32_t>& ids, bool allow_special = true) const {
         if (text.empty()) return;
         if (!allow_special) {
             std::vector<std::string> pieces;
-            if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, text, pieces);
+            if (chat_format == ChatFormat::DeepSeek) pretokenize_deepseek(text, pieces);
+            else if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, text, pieces);
             else if (chat_template == ChatTemplate::Qwen4) pretokenize_qwen4(text, pieces);
             else pretokenize_o200k(text, pieces);
             for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
@@ -1042,7 +1370,8 @@ public:
             std::string chunk = (next_pos == std::string::npos) ? text.substr(pos) : text.substr(pos, next_pos - pos);
             if (!chunk.empty()) {
                 std::vector<std::string> pieces;
-                if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, chunk, pieces);
+                if (chat_format == ChatFormat::DeepSeek) pretokenize_deepseek(chunk, pieces);
+                else if (pre_tokenizer != PreTokenizer::Legacy) pretokenize(pre_tokenizer, chunk, pieces);
                 else if (chat_template == ChatTemplate::Qwen4) pretokenize_qwen4(chunk, pieces);
                 else pretokenize_o200k(chunk, pieces);
                 for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
@@ -1063,6 +1392,8 @@ public:
         if (id < 0 || (size_t)id >= id_to_token_.size()) return "";
         auto sit = special_id_to_str_.find(id);
         if (sit != special_id_to_str_.end()) return skip_special ? "" : sit->second;
+        auto ait = added_id_to_str_.find(id);
+        if (ait != added_id_to_str_.end()) return ait->second;
         return bpe_str_to_bytes(id_to_token_[id]);
     }
 
@@ -1648,6 +1979,263 @@ public:
             encode_into(seg.text, ids, seg.allow_special);
         }
         return ids;
+    }
+
+    static std::string render_deepseek_chat(const json::Value& req) {
+        std::string out = "<｜begin▁of▁sentence｜>";
+        bool enable_thinking = true;
+        int budget = 75;
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("enable_thinking")) {
+                enable_thinking = ctk["enable_thinking"].as_bool(true);
+            }
+        }
+        if (req.contains("reasoning_effort")) {
+            if (req["reasoning_effort"].is_string()) {
+                std::string re = req["reasoning_effort"].as_str();
+                if (re == "none") enable_thinking = false;
+                else if (re == "low") budget = 50;
+                else if (re == "medium") budget = 62;
+                else if (re == "high") budget = 75;
+                else if (re == "max") budget = 100;
+            } else if (req["reasoning_effort"].is_number()) {
+                budget = std::clamp(req["reasoning_effort"].as_int(), 1, 100);
+            }
+        }
+
+        const auto& msgs = req["messages"];
+        bool drop_thinking = true;
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("drop_thinking")) drop_thinking = ctk["drop_thinking"].as_bool(true);
+        }
+        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        bool effective_drop = drop_thinking && !has_tools;
+
+        auto build_tools_block = [&]() -> std::string {
+            if (!has_tools) return "";
+            std::string tb;
+            tb += "## Tools\n\n"
+                  "You have access to a set of tools to help answer the user's question. "
+                  "You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
+                  "<｜DSML｜ calls>\n"
+                  "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n"
+                  "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n"
+                  "...\n"
+                  "</｜DSML｜ invoke>\n"
+                  "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n"
+                  "...\n"
+                  "</｜DSML｜ invoke>\n"
+                  "</｜DSML｜ calls>\n\n"
+                  "String parameters should be specified as is and set `string=\"true\"`. "
+                  "For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+                  "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+                  "Otherwise, output directly after </think> with tool calls or final response.\n\n"
+                  "### Available Tool Schemas\n\n";
+            for (size_t i = 0; i < req["tools"].arr.size(); ++i) {
+                const auto& t = req["tools"].arr[i];
+                const auto& fn = (t.is_object() && t.contains("function") && t["function"].is_object())
+                                     ? t["function"]
+                                     : t;
+                if (i > 0) tb += "\n";
+                tb += json::dump(fn);
+            }
+            tb += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+            return tb;
+        };
+
+        auto render_dsml_tool_calls = [&](const json::Value& tcs) -> std::string {
+            if (!tcs.is_array() || tcs.arr.empty()) return "";
+            std::string res = "\n\n<｜DSML｜ calls>\n";
+            for (const auto& tc : tcs.arr) {
+                if (!tc.is_object()) continue;
+                const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                std::string name = fn.contains("name") ? fn["name"].as_str() : "";
+                res += "<｜DSML｜ invoke name=\"" + name + "\">\n";
+                json::Value args_obj;
+                if (fn.contains("arguments")) {
+                    if (fn["arguments"].is_string()) {
+                        try { args_obj = json::parse(fn["arguments"].as_str()); } catch (...) {}
+                    } else if (fn["arguments"].is_object()) {
+                        args_obj = fn["arguments"];
+                    }
+                }
+                if (args_obj.is_object()) {
+                    for (const auto& kv : args_obj.obj) {
+                        bool is_str = kv.second.is_string();
+                        std::string vstr = is_str ? kv.second.as_str() : json::dump(kv.second);
+                        res += "<｜DSML｜ parameter name=\"" + kv.first + "\" string=\""
+                             + (is_str ? "true" : "false") + "\">" + vstr + "</｜DSML｜ parameter>\n";
+                    }
+                }
+                res += "</｜DSML｜ invoke>\n";
+            }
+            res += "</｜DSML｜ calls>";
+            return res;
+        };
+
+        size_t last_user_idx = 0;
+        for (size_t i = 0; i < msgs.arr.size(); ++i) {
+            std::string r = msgs.arr[i]["role"].as_str();
+            if (r == "user" || r == "tool") last_user_idx = i;
+        }
+        bool tools_injected = false;
+        bool in_user_turn = false;
+        for (size_t idx = 0; idx < msgs.arr.size(); ++idx) {
+            const auto& m = msgs.arr[idx];
+            std::string role = m["role"].as_str();
+            if (idx == 0 && (enable_thinking || role == "system" || has_tools)) {
+                out += "<｜System｜>";
+            }
+            if (idx == 0 && enable_thinking) {
+                out += "Reasoning Effort: " + std::to_string(budget) +
+                       " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+            }
+            std::string content;
+            if (m.contains("content") && m["content"].is_string()) {
+                content = m["content"].as_str();
+            } else if (m.contains("content") && m["content"].is_array()) {
+                for (const auto& part : m["content"].arr) {
+                    if (part.is_string()) content += part.as_str();
+                    else if (part.contains("text") && part["text"].is_string()) {
+                        content += part["text"].as_str();
+                    }
+                }
+            }
+            if (role == "system") {
+                in_user_turn = false;
+                if (idx > 0) out += "<｜System｜>";
+                out += content;
+                if (has_tools && !tools_injected) {
+                    if (!content.empty()) out += "\n\n";
+                    out += build_tools_block();
+                    tools_injected = true;
+                }
+            } else if (role == "user") {
+                if (has_tools && !tools_injected) {
+                    out += build_tools_block();
+                    tools_injected = true;
+                }
+                if (in_user_turn) {
+                    out += "\n\n" + content;
+                } else {
+                    out += "<｜User｜>" + content;
+                    in_user_turn = true;
+                }
+            } else if (role == "tool") {
+                if (has_tools && !tools_injected) {
+                    out += build_tools_block();
+                    tools_injected = true;
+                }
+                std::string tr = "<tool_result>" + content + "</tool_result>";
+                if (in_user_turn) {
+                    out += "\n\n" + tr;
+                } else {
+                    out += "<｜User｜>" + tr;
+                    in_user_turn = true;
+                }
+            } else if (role == "assistant") {
+                in_user_turn = false;
+                out += "<｜Assistant｜>";
+                std::string rc;
+                if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+                    rc = m["reasoning_content"].as_str();
+                } else if (m.contains("reasoning") && m["reasoning"].is_string()) {
+                    rc = m["reasoning"].as_str();
+                }
+                if (enable_thinking && (!effective_drop || idx > last_user_idx) && !rc.empty()) {
+                    out += "<think>" + rc;
+                }
+                out += "</think>" + content;
+                if (m.contains("tool_calls")) {
+                    out += render_dsml_tool_calls(m["tool_calls"]);
+                }
+                out += "<｜end▁of▁sentence｜>";
+            }
+        }
+        out += "<｜Assistant｜>";
+        if (enable_thinking) {
+            out += "<think>";
+        } else {
+            out += "</think>";
+        }
+        return out;
+    }
+
+    static std::vector<std::pair<std::string, std::string>> parse_deepseek_dsml_calls(const std::string& block) {
+        std::vector<std::pair<std::string, std::string>> out;
+        auto extract_attr = [](const std::string& tag, const std::string& key) -> std::string {
+            std::string pat = key + "=\"";
+            size_t p = tag.find(pat);
+            if (p == std::string::npos) return "";
+            p += pat.size();
+            size_t q = tag.find('"', p);
+            if (q == std::string::npos) return "";
+            return tag.substr(p, q - p);
+        };
+        auto find_tag = [](const std::string& s, size_t from, const char* t1, const char* t2) -> size_t {
+            size_t p1 = s.find(t1, from);
+            size_t p2 = s.find(t2, from);
+            return std::min(p1, p2);
+        };
+
+        size_t pos = 0;
+        while (pos < block.size()) {
+            size_t inv_s = find_tag(block, pos, "<｜DSML｜ invoke", "<｜DSML｜invoke");
+            if (inv_s == std::string::npos) break;
+            size_t inv_gt = block.find('>', inv_s);
+            if (inv_gt == std::string::npos) break;
+            std::string inv_tag = block.substr(inv_s, inv_gt - inv_s + 1);
+            std::string tool_name = extract_attr(inv_tag, "name");
+            size_t inv_e = find_tag(block, inv_gt + 1, "</｜DSML｜ invoke>", "</｜DSML｜invoke>");
+            if (inv_e == std::string::npos) break;
+            std::string body = block.substr(inv_gt + 1, inv_e - (inv_gt + 1));
+
+            json::Value args_obj;
+            args_obj.type = json::Value::Object;
+            bool truncated_param = false;
+            size_t ppos = 0;
+            while (ppos < body.size()) {
+                size_t ps = find_tag(body, ppos, "<｜DSML｜ parameter", "<｜DSML｜parameter");
+                if (ps == std::string::npos) break;
+                size_t pgt = body.find('>', ps);
+                if (pgt == std::string::npos) { truncated_param = true; break; }
+                std::string ptag = body.substr(ps, pgt - ps + 1);
+                std::string pname = extract_attr(ptag, "name");
+                std::string pstr = extract_attr(ptag, "string");
+                size_t pe = find_tag(body, pgt + 1, "</｜DSML｜ parameter>", "</｜DSML｜parameter>");
+                if (pe == std::string::npos) { truncated_param = true; break; }
+                std::string raw_val = body.substr(pgt + 1, pe - (pgt + 1));
+                if (!pname.empty()) {
+                    if (pstr == "false") {
+                        try {
+                            args_obj[pname] = json::parse(raw_val);
+                        } catch (...) {
+                            args_obj[pname] = json::Value{json::Value::String, false, 0, raw_val};
+                        }
+                    } else {
+                        args_obj[pname] = json::Value{json::Value::String, false, 0, raw_val};
+                    }
+                }
+                size_t close_gt = body.find('>', pe);
+                ppos = (close_gt == std::string::npos) ? body.size() : close_gt + 1;
+            }
+
+            if (!tool_name.empty() && !truncated_param) {
+                out.emplace_back(tool_name, json::dump(args_obj));
+            }
+            size_t inv_close_gt = block.find('>', inv_e);
+            pos = (inv_close_gt == std::string::npos) ? block.size() : inv_close_gt + 1;
+        }
+        return out;
+    }
+
+    std::string render_chat_for_format(const json::Value& req) const {
+        if (chat_format == ChatFormat::DeepSeek) {
+            return render_deepseek_chat(req);
+        }
+        return render_chat(req);
     }
 };
 
