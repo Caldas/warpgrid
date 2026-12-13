@@ -1,10 +1,20 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
+#ifdef __linux__
+#include <cerrno>
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 #include "expert_eviction.hpp"
 
@@ -313,5 +323,204 @@ inline void qwen4_ple_advance_hist(int64_t hist[2], const int32_t* tokens, int T
         hist[1] = tokens[0];
     }
 }
+
+/**
+ * Prompt-Lookup N-gram drafter (Round 8): finds the most recent occurrence of the last n-gram
+ * ending in `anchor_tok` within `history` (trying 3-gram first, then 2-gram) and emits up to
+ * `max_draft` following tokens into `out_drafts`. Returns 0 when no match is found.
+ */
+inline int qwen4_pld_draft(const std::vector<int32_t>& history, int32_t anchor_tok, int max_draft, int32_t* out_drafts) {
+    if (max_draft <= 0 || history.size() < 4) return 0;
+    const size_t n = history.size();
+    // Try n-gram lengths 3 then 2 (most recent match wins).
+    for (size_t ng = 3; ng >= 2; --ng) {
+        if (n < ng + 1) continue;
+        // Pattern is [history[n - ng + 1], ..., history[n - 1], anchor_tok]
+        const size_t limit = n - ng; // latest start index where at least 1 token follows the pattern
+        for (size_t i = limit; i-- > 0;) {
+            if (history[i + ng - 1] != anchor_tok) continue;
+            bool ok = true;
+            for (size_t j = 0; j + 1 < ng; ++j) {
+                if (history[i + j] != history[n - (ng - 1) + j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                int emitted = 0;
+                for (size_t pos = i + ng; pos < n && emitted < max_draft; ++pos) {
+                    out_drafts[emitted++] = history[pos];
+                }
+                if (emitted > 0) return emitted;
+            }
+        }
+    }
+    return 0;
+}
+
+#ifdef __linux__
+/** Reliable full vectored pread handling EINTR and short reads. */
+inline void qwen4_preadv_full(int fd, struct iovec* iov, int niov, uint64_t offset, size_t expected) {
+    size_t done = 0;
+    int idx = 0;
+    while (done < expected && idx < niov) {
+        ssize_t r = ::preadv(fd, iov + idx, niov - idx, static_cast<off_t>(offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("qwen4_preadv_full failed: ") + std::strerror(errno));
+        }
+        if (r == 0) throw std::runtime_error("qwen4_preadv_full: unexpected EOF");
+        size_t adv = static_cast<size_t>(r);
+        done += adv;
+        while (idx < niov && adv > 0) {
+            if (adv >= iov[idx].iov_len) {
+                adv -= iov[idx].iov_len;
+                ++idx;
+            } else {
+                iov[idx].iov_base = static_cast<uint8_t*>(iov[idx].iov_base) + adv;
+                iov[idx].iov_len -= adv;
+                adv = 0;
+            }
+        }
+    }
+}
+
+/**
+ * Minimal zero-dependency Linux io_uring batch vectored reader (Round 10).
+ * Uses raw io_uring syscalls directly from <linux/io_uring.h> so no liburing dependency is needed.
+ */
+class Qwen4IoUringReader {
+public:
+    struct ReadvReq {
+        int fd = -1;
+        uint64_t offset = 0;
+        struct iovec* iov = nullptr;
+        int niov = 0;
+        size_t expected = 0;
+    };
+
+    explicit Qwen4IoUringReader(unsigned entries = 256) {
+        struct io_uring_params p{};
+        fd_ = static_cast<int>(::syscall(__NR_io_uring_setup, entries, &p));
+        if (fd_ < 0) return;
+        sq_ring_sz_ = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+        cq_ring_sz_ = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            if (cq_ring_sz_ > sq_ring_sz_) sq_ring_sz_ = cq_ring_sz_;
+            cq_ring_sz_ = sq_ring_sz_;
+        }
+        sq_ptr_ = ::mmap(nullptr, sq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_, IORING_OFF_SQ_RING);
+        if (sq_ptr_ == MAP_FAILED) { sq_ptr_ = nullptr; close_all(); return; }
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            cq_ptr_ = sq_ptr_;
+        } else {
+            cq_ptr_ = ::mmap(nullptr, cq_ring_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_, IORING_OFF_CQ_RING);
+            if (cq_ptr_ == MAP_FAILED) { cq_ptr_ = nullptr; close_all(); return; }
+        }
+        sqes_sz_ = p.sq_entries * sizeof(struct io_uring_sqe);
+        sqes_ = static_cast<struct io_uring_sqe*>(
+            ::mmap(nullptr, sqes_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd_, IORING_OFF_SQES));
+        if (sqes_ == MAP_FAILED) { sqes_ = nullptr; close_all(); return; }
+
+        sq_entries_ = p.sq_entries;
+        sq_head_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(sq_ptr_) + p.sq_off.head);
+        sq_tail_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(sq_ptr_) + p.sq_off.tail);
+        sq_mask_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(sq_ptr_) + p.sq_off.ring_mask);
+        sq_array_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(sq_ptr_) + p.sq_off.array);
+
+        cq_head_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(cq_ptr_) + p.cq_off.head);
+        cq_tail_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(cq_ptr_) + p.cq_off.tail);
+        cq_mask_ = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(cq_ptr_) + p.cq_off.ring_mask);
+        cqes_ = reinterpret_cast<struct io_uring_cqe*>(static_cast<uint8_t*>(cq_ptr_) + p.cq_off.cqes);
+        ok_ = true;
+    }
+
+    ~Qwen4IoUringReader() { close_all(); }
+    Qwen4IoUringReader(const Qwen4IoUringReader&) = delete;
+    Qwen4IoUringReader& operator=(const Qwen4IoUringReader&) = delete;
+
+    bool available() const { return ok_; }
+
+    void readv_batch(ReadvReq* reqs, size_t n) {
+        if (!ok_ || n == 0) return;
+        const size_t chunk = std::max<size_t>(1, sq_entries_);
+        for (size_t base = 0; base < n; base += chunk) {
+            const size_t cnt = std::min(chunk, n - base);
+            uint32_t tail = *sq_tail_;
+            const uint32_t mask = *sq_mask_;
+            for (size_t i = 0; i < cnt; ++i) {
+                const uint32_t idx = tail & mask;
+                struct io_uring_sqe& sqe = sqes_[idx];
+                std::memset(&sqe, 0, sizeof(sqe));
+                sqe.opcode = IORING_OP_READV;
+                sqe.fd = reqs[base + i].fd;
+                sqe.off = reqs[base + i].offset;
+                sqe.addr = reinterpret_cast<uint64_t>(reqs[base + i].iov);
+                sqe.len = static_cast<uint32_t>(reqs[base + i].niov);
+                sqe.user_data = static_cast<uint64_t>(base + i);
+                sq_array_[idx] = idx;
+                ++tail;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            *sq_tail_ = tail;
+
+            unsigned completed = 0;
+            while (completed < cnt) {
+                const unsigned to_submit = (completed == 0) ? static_cast<unsigned>(cnt) : 0;
+                const unsigned min_complete = static_cast<unsigned>(cnt - completed);
+                int r = static_cast<int>(::syscall(__NR_io_uring_enter, fd_, to_submit, min_complete,
+                                                   IORING_ENTER_GETEVENTS, nullptr, 0));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    throw std::runtime_error(std::string("io_uring_enter failed: ") + std::strerror(errno));
+                }
+                uint32_t chead = *cq_head_;
+                const uint32_t ctail = *cq_tail_;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const uint32_t cmask = *cq_mask_;
+                while (chead != ctail) {
+                    const struct io_uring_cqe& cqe = cqes_[chead & cmask];
+                    const size_t ri = static_cast<size_t>(cqe.user_data);
+                    if (cqe.res < 0 || static_cast<size_t>(cqe.res) != reqs[ri].expected) {
+                        // Fallback to synchronous preadv_full on partial read or transient error.
+                        qwen4_preadv_full(reqs[ri].fd, reqs[ri].iov, reqs[ri].niov, reqs[ri].offset, reqs[ri].expected);
+                    }
+                    ++chead;
+                    ++completed;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *cq_head_ = chead;
+            }
+        }
+    }
+
+private:
+    void close_all() {
+        if (sqes_) ::munmap(sqes_, sqes_sz_);
+        if (cq_ptr_ && cq_ptr_ != sq_ptr_) ::munmap(cq_ptr_, cq_ring_sz_);
+        if (sq_ptr_) ::munmap(sq_ptr_, sq_ring_sz_);
+        if (fd_ >= 0) ::close(fd_);
+        sqes_ = nullptr; cq_ptr_ = nullptr; sq_ptr_ = nullptr; fd_ = -1; ok_ = false;
+    }
+
+    int fd_ = -1;
+    bool ok_ = false;
+    uint32_t sq_entries_ = 0;
+    size_t sq_ring_sz_ = 0;
+    size_t cq_ring_sz_ = 0;
+    size_t sqes_sz_ = 0;
+    void* sq_ptr_ = nullptr;
+    void* cq_ptr_ = nullptr;
+    struct io_uring_sqe* sqes_ = nullptr;
+    uint32_t* sq_head_ = nullptr;
+    uint32_t* sq_tail_ = nullptr;
+    uint32_t* sq_mask_ = nullptr;
+    uint32_t* sq_array_ = nullptr;
+    uint32_t* cq_head_ = nullptr;
+    uint32_t* cq_tail_ = nullptr;
+    uint32_t* cq_mask_ = nullptr;
+    struct io_uring_cqe* cqes_ = nullptr;
+};
+#endif
 
 }

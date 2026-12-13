@@ -678,10 +678,17 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             max_batch_tokens = std::min(max_batch_tokens, 512);
             num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
             if (!dflash2_dir.empty() || draft_k > 0) {
-                fprintf(stderr, "[warpgrid-qwen4] Speculative decoding is off while experts stream from storage\n");
+                fprintf(stderr, "[warpgrid-qwen4] DFlash2 speculative decoding is off while experts stream from storage\n");
             }
             dflash2_dir.clear();
             draft_k = 0;
+            if (const char* v = std::getenv("WARPGRID_Q4_PLD_K")) {
+                int pk = std::atoi(v);
+                if (pk > 0) {
+                    xstream.pld_k = std::clamp(pk, 1, 6);
+                    draft_k = xstream.pld_k;
+                }
+            }
             fprintf(stderr, "[warpgrid-qwen4] Streaming experts, PLE rows and embeddings from storage (weights %.1f GiB, %.1f GiB available, max_chunk=%d)\n",
                     (double)file_bytes / (1ull << 30), (double)avail / (1ull << 30), max_batch_tokens);
         }
@@ -1543,6 +1550,24 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             sl.verify_ple_conv_snaps = reinterpret_cast<__nv_bfloat16*>(
                 gpu_alloc(sizeof(__nv_bfloat16) * 8 * ple_conv_state_len * hc_D));
         }
+    } else if (stream_experts && xstream.pld_k > 0) {
+        size_t ssm_one = sizeof(float) * lin_vh_loc * cfg.linear_key_head_dim * cfg.linear_value_head_dim;
+        size_t conv_one = sizeof(__nv_bfloat16) * (cfg.linear_conv_kernel_dim - 1) * lin_conv_dim;
+        size_t qsa_tail_one = sizeof(__nv_bfloat16) * cfg.indexer_compress_ratio * cfg.indexer_head_dim;
+        auto& sl = slots[0];
+        sl.verify_ssm_snaps.resize(n_lin);
+        sl.verify_conv_snaps.resize(n_lin);
+        for (int i = 0; i < n_lin; ++i) {
+            sl.verify_ssm_snaps[i] = reinterpret_cast<float*>(gpu_alloc(ssm_one * 7));
+            sl.verify_conv_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(conv_one * 8));
+        }
+        sl.verify_qsa_tail_snaps.resize(n_full);
+        for (int i = 0; i < n_full; ++i) {
+            sl.verify_qsa_tail_snaps[i] = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(qsa_tail_one * 7));
+        }
+        sl.verify_ple_conv_snaps = reinterpret_cast<__nv_bfloat16*>(
+            gpu_alloc(sizeof(__nv_bfloat16) * 8 * ple_conv_state_len * hc_D));
+        fprintf(stderr, "[warpgrid-qwen4] Prompt-Lookup Speculative Decoding active (pld_k=%d)\n", xstream.pld_k);
     } else if (draft_k > 0) {
         fprintf(stderr, "[warpgrid-qwen4] Ignoring --draft-k %d because --dflash2 was not provided\n", draft_k);
         draft_k = 0;
@@ -1664,15 +1689,31 @@ void Qwen4Model::setup_expert_stream() {
     xs.down_sc_one = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 32u)) : ((size_t)D * ((size_t)inter / 16u));
     xs.expert_bytes = 2 * (xs.gate_w_one + xs.gate_sc_one) + xs.down_w_one + xs.down_sc_one + 3 * sizeof(float);
     xs.num_experts = E;
-    if (xs.mapped) stream_direct_io = false;
+    if (xs.mapped) {
+        stream_direct_io = false;
+        xs.skip_miss_weight = 0.14f;
+        xs.skip_min_k = 4;
+    }
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_THREADS")) xs.io_threads = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_PREFETCH")) stream_prefetch = std::atoi(v) != 0;
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_DIRECT_IO")) stream_direct_io = std::atoi(v) != 0;
     if (const char* v = std::getenv("WARPGRID_Q4_SKIP_MISS_WEIGHT")) xs.skip_miss_weight = std::max(0.0f, (float)std::atof(v));
     if (const char* v = std::getenv("WARPGRID_Q4_SKIP_MIN_K")) xs.skip_min_k = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("WARPGRID_Q4_PREFETCH_MIN_WEIGHT")) xs.prefetch_min_weight = std::max(0.0f, (float)std::atof(v));
-    if (const char* v = std::getenv("WARPGRID_Q4_PREFETCH_MAX_K")) xs.prefetch_max_k = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("WARPGRID_Q4_SINGLE_DMA")) xs.single_dma = std::atoi(v) != 0;
+    if (const char* v = std::getenv("WARPGRID_Q4_IO_URING")) xs.use_io_uring = std::atoi(v) != 0;
     xs.io_pool = std::make_unique<Qwen4StreamIoPool>(xs.io_threads);
+#ifdef __linux__
+    if (xs.use_io_uring) {
+        xs.io_ring = std::make_unique<Qwen4IoUringReader>(256);
+        if (!xs.io_ring->available()) {
+            fprintf(stderr, "[warpgrid-qwen4] io_uring unavailable; falling back to preadv thread pool\n");
+            xs.io_ring.reset();
+            xs.use_io_uring = false;
+        }
+    }
+#else
+    xs.use_io_uring = false;
+#endif
 
     // Pre-resolve all expert tensor file slices and preload all 30k global scales (120 KiB) once at load
     // so runtime expert misses do zero string allocations, zero map lookups, and zero 4-byte scale reads.
@@ -1686,8 +1727,10 @@ void Qwen4Model::setup_expert_stream() {
     const char* const* kScalesInit = checkpoint_moe_q3 ? kScalesQ3 : kScalesNvfp4;
     const size_t total_experts = (size_t)L * (size_t)E;
     xs.expert_slices.resize(total_experts);
+    xs.expert_contig.resize(total_experts);
     xs.expert_gs.resize(total_experts);
     std::vector<std::array<SafetensorsFile::ResolvedSlice, 3>> gs_slices(total_experts);
+    size_t contig_count = 0;
     for (int l = 0; l < L; ++l) {
         const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
         for (int e = 0; e < E; ++e) {
@@ -1695,6 +1738,39 @@ void Qwen4Model::setup_expert_stream() {
             const std::string ep = lp + std::to_string(e);
             for (int k = 0; k < 6; ++k) xs.expert_slices[idx][(size_t)k] = st.resolve(ep + kPartsInit[k]);
             for (int k = 0; k < 3; ++k) gs_slices[idx][(size_t)k] = st.resolve(ep + kScalesInit[k]);
+            // Detect whether all 6 tensors of this expert are contiguous (up to <=16B scale_2 gaps) in 1 shard.
+            const auto& sls = xs.expert_slices[idx];
+            bool same_shard = (sls[0].fd >= 0);
+            for (int k = 1; k < 6 && same_shard; ++k) {
+                if (sls[(size_t)k].fd != sls[0].fd || sls[(size_t)k].shard_idx != sls[0].shard_idx) same_shard = false;
+            }
+            if (same_shard) {
+                uint8_t ord[6] = {0, 1, 2, 3, 4, 5};
+                std::sort(ord, ord + 6, [&](uint8_t a, uint8_t b) {
+                    return sls[a].file_offset < sls[b].file_offset;
+                });
+                bool ok = true;
+                Qwen4ContiguousExpert ce{};
+                ce.fd = sls[ord[0]].fd;
+                ce.shard_idx = sls[ord[0]].shard_idx;
+                ce.base_offset = static_cast<uint64_t>(sls[ord[0]].file_offset);
+                uint64_t cur = ce.base_offset;
+                for (int k = 0; k < 6; ++k) {
+                    const auto& s = sls[ord[k]];
+                    if (static_cast<uint64_t>(s.file_offset) < cur) { ok = false; break; }
+                    uint64_t gap = static_cast<uint64_t>(s.file_offset) - cur;
+                    if (gap > 16) { ok = false; break; }
+                    ce.order[k] = ord[k];
+                    ce.gap_before[k] = static_cast<uint8_t>(gap);
+                    cur = static_cast<uint64_t>(s.file_offset) + s.nbytes;
+                }
+                if (ok) {
+                    ce.total_span = static_cast<size_t>(cur - ce.base_offset);
+                    ce.valid = true;
+                    xs.expert_contig[idx] = ce;
+                    ++contig_count;
+                }
+            }
         }
     }
     xs.io_pool->parallel_for(total_experts, [&](size_t idx) {
@@ -1710,7 +1786,6 @@ void Qwen4Model::setup_expert_stream() {
     xs.h_weights = static_cast<float*>(pinned_alloc(sizeof(float) * TK, false));
     xs.h_slots = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
     xs.h_spec = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
-    xs.h_spec_w = static_cast<float*>(pinned_alloc(sizeof(float) * TK, false));
     xs.d_slots = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * TK));
     xs.d_spec = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * TK));
     xs.d_spec_w = static_cast<float*>(gpu_alloc(sizeof(float) * TK));
@@ -1720,6 +1795,9 @@ void Qwen4Model::setup_expert_stream() {
     xs.h_ple_rows = static_cast<uint8_t*>(pinned_alloc((size_t)max_batch_tokens * 16 * 128, false));
     xs.d_ple_rows = static_cast<uint8_t*>(gpu_alloc((size_t)max_batch_tokens * 16 * 128));
     xs.ple_hist.assign((size_t)max_slots, {(int64_t)cfg.eos_token_id, (int64_t)cfg.eos_token_id});
+    xs.ple_hist_pre.assign((size_t)max_slots, {(int64_t)cfg.eos_token_id, (int64_t)cfg.eos_token_id});
+    xs.pld_history.resize((size_t)max_slots);
+    xs.pld_hist_len_pre.assign((size_t)max_slots, 0);
     if (!xs.mapped) {
         xs.stage_experts = 16;
         xs.h_stage = static_cast<uint8_t*>(pinned_alloc(xs.expert_bytes * (size_t)xs.stage_experts, false));
@@ -1768,10 +1846,11 @@ void Qwen4Model::setup_expert_stream() {
     d_moe_exp_cursors = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * cap));
     xs.prefetch = xs.mapped && stream_prefetch;
     fprintf(stderr,
-            "[warpgrid-qwen4] Hybrid MoE active: %d expert slots (%.2f GiB %s, %.1f per layer of %d), prefetch=%s(min_w=%.2f,max_k=%d), skip_miss_w=%.2f(min_k=%d), O_DIRECT=%s, io_threads=%d\n",
+            "[warpgrid-qwen4] Hybrid MoE active: %d expert slots (%.2f GiB %s, %.1f per layer of %d), single_dma=%s(%zu/%zu), io_uring=%s, skip_miss_w=%.2f(min_k=%d), pld_k=%d, prefetch=%s, O_DIRECT=%s, io_threads=%d\n",
             xs.slots, (double)(S * xs.expert_bytes) / (1ull << 30), xs.mapped ? "host-mapped" : "device",
-            (double)xs.slots / L, E, xs.prefetch ? "pre-gating" : "off", xs.prefetch_min_weight, xs.prefetch_max_k,
-            xs.skip_miss_weight, xs.skip_min_k,
+            (double)xs.slots / L, E, xs.single_dma ? "yes" : "no", contig_count, total_experts,
+            xs.use_io_uring ? "yes" : "no", xs.skip_miss_weight, xs.skip_min_k, xs.pld_k,
+            xs.prefetch ? "pre-gating" : "off",
             stream_direct_io && st.direct_io_available() ? "yes" : "no",
             xs.io_threads);
 }
@@ -1793,6 +1872,79 @@ void Qwen4Model::read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool pr
     try {
         for (size_t b = 0; b < loads.size(); b += step) {
             const size_t nb = std::min(step, loads.size() - b);
+#ifdef __linux__
+            bool all_contig = (!use_direct && xs.single_dma && !xs.expert_contig.empty());
+            if (all_contig) {
+                for (size_t i = 0; i < nb; ++i) {
+                    const auto& ld = loads[b + i];
+                    const size_t eidx = (size_t)ld.layer * (size_t)xs.num_experts + (size_t)ld.expert;
+                    if (!xs.expert_contig[eidx].valid) { all_contig = false; break; }
+                }
+            }
+            if (all_contig) {
+                struct ContigJob {
+                    const Qwen4ContiguousExpert* ce;
+                    uint8_t* dst[6];
+                    struct iovec iov[11];
+                    int niov;
+                    uint8_t gap_pad[16];
+                };
+                std::vector<ContigJob> cjobs(nb);
+                for (size_t i = 0; i < nb; ++i) {
+                    const auto& ld = loads[b + i];
+                    const size_t s = (size_t)ld.slot;
+                    const size_t eidx = (size_t)ld.layer * (size_t)xs.num_experts + (size_t)ld.expert;
+                    const auto& gs = xs.expert_gs[eidx];
+                    auto& cj = cjobs[i];
+                    cj.ce = &xs.expert_contig[eidx];
+                    if (xs.mapped) {
+                        uint8_t* const host[6] = {xs.h_wg, xs.h_wg_sc, xs.h_wu, xs.h_wu_sc, xs.h_wd, xs.h_wd_sc};
+                        for (int k = 0; k < 6; ++k) cj.dst[k] = host[k] + s * sizes[k];
+                        xs.h_gg[s] = gs[0];
+                        xs.h_gu[s] = gs[1];
+                        xs.h_gd[s] = gs[2];
+                    } else {
+                        cj.dst[0] = xs.h_stage + i * xs.expert_bytes;
+                        for (int k = 1; k < 6; ++k) cj.dst[k] = cj.dst[k - 1] + sizes[k - 1];
+                        float* gb = reinterpret_cast<float*>(cj.dst[5] + sizes[5]);
+                        for (int k = 0; k < 3; ++k) gb[k] = gs[(size_t)k];
+                    }
+                }
+                if (cjobs.size() > 1) {
+                    std::sort(cjobs.begin(), cjobs.end(), [](const ContigJob& a, const ContigJob& b) {
+                        if (a.ce->shard_idx != b.ce->shard_idx) return a.ce->shard_idx < b.ce->shard_idx;
+                        return a.ce->base_offset < b.ce->base_offset;
+                    });
+                }
+                for (auto& cj : cjobs) {
+                    int ni = 0;
+                    for (int k = 0; k < 6; ++k) {
+                        if (cj.ce->gap_before[k] > 0) {
+                            cj.iov[ni].iov_base = cj.gap_pad;
+                            cj.iov[ni].iov_len = cj.ce->gap_before[k];
+                            ++ni;
+                        }
+                        const uint8_t part = cj.ce->order[k];
+                        cj.iov[ni].iov_base = cj.dst[part];
+                        cj.iov[ni].iov_len = sizes[part];
+                        ++ni;
+                    }
+                    cj.niov = ni;
+                }
+                if (xs.use_io_uring && xs.io_ring && xs.io_ring->available()) {
+                    std::vector<Qwen4IoUringReader::ReadvReq> reqs(nb);
+                    for (size_t i = 0; i < nb; ++i) {
+                        reqs[i] = {cjobs[i].ce->fd, cjobs[i].ce->base_offset, cjobs[i].iov, cjobs[i].niov, cjobs[i].ce->total_span};
+                    }
+                    xs.io_ring->readv_batch(reqs.data(), nb);
+                } else {
+                    xs.io_pool->parallel_for(nb, [&](size_t i) {
+                        auto& cj = cjobs[i];
+                        qwen4_preadv_full(cj.ce->fd, cj.iov, cj.niov, cj.ce->base_offset, cj.ce->total_span);
+                    });
+                }
+            } else
+#endif
             if (!use_direct && xs.io_pool && !xs.expert_slices.empty()) {
                 struct FastJob {
                     const SafetensorsFile::ResolvedSlice* sl;
@@ -1953,7 +2105,7 @@ void Qwen4Model::stream_moe(int layer, int T) {
     gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
     launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_ids, d_topk_ids, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
-    const bool do_skip = (xs.skip_miss_weight > 0.0f) && (T <= 2);
+    const bool do_skip = (xs.skip_miss_weight > 0.0f) && (T <= 7);
     if (do_skip) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_weights, d_topk_weights, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
     }
@@ -1965,7 +2117,7 @@ void Qwen4Model::stream_moe(int layer, int T) {
             Q4_CUDA_CHECK(cudaMemcpyAsync(d_topk_weights, xs.h_weights, sizeof(float) * n, cudaMemcpyHostToDevice, stream));
         }
     }
-    read_experts(xs.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 1), false);
+    read_experts(xs.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 7), false);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots, xs.h_slots, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
 
     const bool spec = xs.prefetch && T <= 2 && layer + 1 < cfg.num_hidden_layers;
@@ -1973,9 +2125,6 @@ void Qwen4Model::stream_moe(int layer, int T) {
         gemm_bf16(T, E, D, d_mixed, layers[layer + 1].moe_gate, xs.d_spec_logits);
         launch_qwen4_moe_router(xs.d_spec_logits, xs.d_spec, xs.d_spec_w, T, E, K, cfg.norm_topk_prob, stream);
         Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_spec, xs.d_spec, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
-        if (xs.prefetch_min_weight > 0.0f || xs.prefetch_max_k < n) {
-            Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_spec_w, xs.d_spec_w, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
-        }
         Q4_CUDA_CHECK(cudaEventRecord(xs.spec_ev, stream));
     }
     if (checkpoint_moe_q3) {
@@ -2017,24 +2166,7 @@ void Qwen4Model::stream_moe(int layer, int T) {
     }
     if (spec) {
         Q4_CUDA_CHECK(cudaEventSynchronize(xs.spec_ev));
-        if (xs.prefetch_min_weight > 0.0f || xs.prefetch_max_k < n) {
-            std::vector<int> order((size_t)n);
-            for (int i = 0; i < n; ++i) order[(size_t)i] = i;
-            std::sort(order.begin(), order.end(), [&](int a, int b) {
-                return xs.h_spec_w[a] > xs.h_spec_w[b];
-            });
-            std::vector<int32_t> filtered;
-            filtered.reserve((size_t)std::min(n, xs.prefetch_max_k));
-            for (int idx : order) {
-                if ((int)filtered.size() >= xs.prefetch_max_k) break;
-                if (xs.h_spec_w[idx] >= xs.prefetch_min_weight) filtered.push_back(xs.h_spec[idx]);
-            }
-            if (!filtered.empty()) {
-                read_experts(xs.pool->prefetch(layer + 1, filtered.data(), (int)filtered.size(), (int)filtered.size()), true);
-            }
-        } else {
-            read_experts(xs.pool->prefetch(layer + 1, xs.h_spec, n, n), true);
-        }
+        read_experts(xs.pool->prefetch(layer + 1, xs.h_spec, n, n), true);
     }
 }
 
@@ -2093,6 +2225,11 @@ void Qwen4Model::reset_cache(int slot_id) {
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist, init_hist, sizeof(init_hist), cudaMemcpyHostToDevice, stream));
     if (slot_id >= 0 && (size_t)slot_id < xstream.ple_hist.size()) {
         xstream.ple_hist[(size_t)slot_id] = {init_hist[0], init_hist[1]};
+        xstream.ple_hist_pre[(size_t)slot_id] = {init_hist[0], init_hist[1]};
+    }
+    if (slot_id >= 0 && (size_t)slot_id < xstream.pld_history.size()) {
+        xstream.pld_history[(size_t)slot_id].clear();
+        xstream.pld_hist_len_pre[(size_t)slot_id] = 0;
     }
     if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
         h_ple_tok_hist[slot_id] = { cfg.eos_token_id, cfg.eos_token_id };
@@ -2323,6 +2460,14 @@ void Qwen4Model::forward_hidden(const int32_t* h_tokens, int T, int start_pos, i
 
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_tokens, h_tokens, sizeof(int32_t) * T, cudaMemcpyHostToDevice, stream));
     if (stream_experts) {
+        if (xstream.pld_k > 0 && slot_id >= 0 && (size_t)slot_id < xstream.pld_history.size()) {
+            auto& h = xstream.pld_history[(size_t)slot_id];
+            if (save_verify_snaps) xstream.pld_hist_len_pre[(size_t)slot_id] = h.size();
+            h.insert(h.end(), h_tokens, h_tokens + T);
+            if (!save_verify_snaps && h.size() > 4096) {
+                h.erase(h.begin(), h.begin() + (ptrdiff_t)(h.size() - 4096));
+            }
+        }
         stream_embed(h_tokens, T);
     } else {
         run_embed_lookup(h_tokens, T);
@@ -3900,6 +4045,9 @@ void Qwen4Model::forward_verify_greedy(const int32_t* h_tokens, int L, int start
     if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
         h_ple_tok_hist_pre[slot_id] = h_ple_tok_hist[slot_id];
     }
+    if (stream_experts && slot_id >= 0 && (size_t)slot_id < xstream.ple_hist.size()) {
+        xstream.ple_hist_pre[(size_t)slot_id] = xstream.ple_hist[(size_t)slot_id];
+    }
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
 
@@ -3979,6 +4127,9 @@ SpecVerifyResult Qwen4Model::forward_verify_sampled(
     Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist_pre, sl.ple_tok_hist, sizeof(int64_t) * (cfg.ngram_size - 1), cudaMemcpyDeviceToDevice, stream));
     if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
         h_ple_tok_hist_pre[slot_id] = h_ple_tok_hist[slot_id];
+    }
+    if (stream_experts && slot_id >= 0 && (size_t)slot_id < xstream.ple_hist.size()) {
+        xstream.ple_hist_pre[(size_t)slot_id] = xstream.ple_hist[(size_t)slot_id];
     }
     sl.last_verify_L = L;
     for (int i = 0; i < L && i < 8; ++i) sl.h_verify_tokens[i] = h_tokens[i];
@@ -4139,6 +4290,16 @@ void Qwen4Model::rollback_conv_states(int accepted_len, int slot_id) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(sl.ple_tok_hist + 1, &sl.h_ple_hist_pre[1], sizeof(int64_t), cudaMemcpyHostToDevice, stream));
         if (slot_id >= 0 && slot_id < (int)h_ple_tok_hist.size()) {
             h_ple_tok_hist[slot_id] = { h_ple_tok_hist_pre[slot_id][1], sl.h_ple_hist_pre[1] };
+        }
+    }
+    if (stream_experts && slot_id >= 0 && (size_t)slot_id < xstream.ple_hist.size()) {
+        xstream.ple_hist[(size_t)slot_id] = xstream.ple_hist_pre[(size_t)slot_id];
+        qwen4_ple_advance_hist(xstream.ple_hist[(size_t)slot_id].data(), sl.h_verify_tokens, accepted_len);
+    }
+    if (stream_experts && xstream.pld_k > 0 && slot_id >= 0 && (size_t)slot_id < xstream.pld_history.size()) {
+        const size_t target_len = xstream.pld_hist_len_pre[(size_t)slot_id] + (size_t)accepted_len;
+        if (xstream.pld_history[(size_t)slot_id].size() > target_len) {
+            xstream.pld_history[(size_t)slot_id].resize(target_len);
         }
     }
 }
