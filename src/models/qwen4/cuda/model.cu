@@ -1160,12 +1160,22 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
                 lw.lin_out_mxfp8 = quantize_mxfp8(lw.lin_out_proj, D, val_dim_loc);
             }
             if (stream_experts) {
-                for (__nv_bfloat16** w : {&lw.lin_in_proj_qkv, &lw.lin_in_proj_z, &lw.lin_in_proj_qkvz,
-                                          &lw.lin_in_proj_a, &lw.lin_in_proj_b, &lw.lin_out_proj}) {
+                for (__nv_bfloat16** w : {&lw.lin_in_proj_qkv, &lw.lin_in_proj_z, &lw.lin_in_proj_qkvz, &lw.lin_out_proj}) {
                     if (*w) {
                         stream_release.push_back(*w);
                         *w = nullptr;
                     }
+                }
+                if (lw.lin_qkvz_fp4.fp4 != nullptr) {
+                    for (__nv_bfloat16** w : {&lw.lin_in_proj_a, &lw.lin_in_proj_b}) {
+                        if (*w) {
+                            stream_release.push_back(*w);
+                            *w = nullptr;
+                        }
+                    }
+                } else if (lw.lin_in_proj_ab) {
+                    stream_release.push_back(lw.lin_in_proj_ab);
+                    lw.lin_in_proj_ab = nullptr;
                 }
             }
         } else {
