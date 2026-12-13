@@ -31,6 +31,7 @@ struct Qwen4Nvfp4Weight {
     uint8_t* fp4 = nullptr;
     uint8_t* sc = nullptr;
     float global_scale = 1.0f;
+    bool prequant = false;
     int N = 0;
     int K = 0;
 };

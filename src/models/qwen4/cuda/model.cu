@@ -271,8 +271,10 @@ void Qwen4Model::gemm_bf16(int M, int N, int K, const __nv_bfloat16* A, const __
 void Qwen4Model::linear_proj(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                              const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C,
                              const Qwen4Mxfp8Weight* B_mxfp8, bool reuse_quant_x) {
-    // Pre-quantized NVFP4 dense weight (or explicit global_scale != 1.0): use exact scaled kernel or dequant+cuBLAS
-    if (B_fp4.fp4 && (B_bf16 == nullptr || B_fp4.global_scale != 1.0f)) {
+    // Pre-quantized NVFP4 dense weight (or explicit global_scale != 1.0): use exact scaled kernel or dequant+cuBLAS.
+    // On-the-fly quantized weights (launch_quantize_bf16_to_nvfp4) carry kNvfp4ScaleBoost even when B_bf16 is
+    // released (nullptr), so they must stay on launch_nvfp4_w4a16_gemm.
+    if (B_fp4.fp4 && (B_fp4.prequant || B_fp4.global_scale != 1.0f)) {
         if (M <= 32 || d_nvfp4_dequant_scratch == nullptr || (size_t)N * (size_t)K > kNvfp4DeqScratchElems) {
             for (int m0 = 0; m0 < M; m0 += 32) {
                 int mb = std::min(32, M - m0);
@@ -318,7 +320,7 @@ void Qwen4Model::linear_proj(int M, int N, int K, const __nv_bfloat16* A, const 
 
 void Qwen4Model::linear_proj_on_stream(int M, int N, int K, const __nv_bfloat16* A, const __nv_bfloat16* B_bf16,
                                        const Qwen4Nvfp4Weight& B_fp4, __nv_bfloat16* C, cudaStream_t s) {
-    if (B_fp4.fp4 && (B_bf16 == nullptr || B_fp4.global_scale != 1.0f)) {
+    if (B_fp4.fp4 && (B_fp4.prequant || B_fp4.global_scale != 1.0f)) {
         launch_qwen4_nvfp4_w4a16_scaled(A, B_fp4.fp4, B_fp4.sc, B_fp4.global_scale, C, M, N, K, s);
     } else if (B_fp4.fp4) {
         launch_nvfp4_w4a16_gemm(A, B_fp4.fp4, B_fp4.sc, C, nullptr, M, N, K, s);
@@ -799,6 +801,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         Qwen4Nvfp4Weight q;
         q.N = N;
         q.K = K;
+        q.prequant = true;
         q.fp4 = reinterpret_cast<uint8_t*>(st.load_to_gpu(name, scratch));
         q.sc  = reinterpret_cast<uint8_t*>(st.load_to_gpu(name + "_scale", scratch));
         q.global_scale = load_global_scale(name);
