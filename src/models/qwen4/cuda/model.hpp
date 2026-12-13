@@ -258,15 +258,11 @@ struct Qwen4ExpertStream {
     cudaEvent_t spec_ev = nullptr;
     float skip_miss_weight = 0.0f;
     int skip_min_k = 4;
-    int pld_k = 0;
     __nv_bfloat16* h_embed_rows = nullptr;
     uint8_t* h_ple_rows = nullptr;
     uint8_t* d_ple_rows = nullptr;
     SafetensorsFile::ResolvedSlice embed_slice;
     std::vector<std::array<int64_t, 2>> ple_hist;
-    std::vector<std::array<int64_t, 2>> ple_hist_pre;
-    std::vector<std::vector<int32_t>> pld_history;
-    std::vector<size_t> pld_hist_len_pre;
     std::vector<void*> pinned;
     uint64_t expert_loads = 0;
     uint64_t prefetch_loads = 0;
@@ -472,6 +468,7 @@ public:
 
     // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
     bool checkpoint_moe_q3 = false;
+    bool checkpoint_moe_q2 = false;
     bool dense_nvfp4_prequant = false;
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
@@ -710,7 +707,7 @@ public:
     bool ssd_cache_enabled() const { return false; }
     void fill_runtime_profile(RuntimeProfile& p) const; // startup only
     bool supports_ragged_prefill() const { return false; }
-    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : (xstream.pld_k > 0 ? 1 : 0); }
+    int  max_dspark_slots() const { return df2.loaded ? (batch_spec_enabled ? max_slots : 1) : 0; }
     int  effective_batch_draft_k(int batch_size, int requested_k, bool any_stochastic = false) const {
         if (batch_size <= 1 || requested_k <= 1) return requested_k;
         // At B>=2, CUDA-graphed L=1 batched decode with float4 GDR + batched QSA + batched DFlash2 ctx
@@ -736,13 +733,6 @@ public:
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
-    int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0) {
-        if (xstream.pld_k > 0 && slot_id >= 0 && (size_t)slot_id < xstream.pld_history.size()) {
-            return qwen4_pld_draft(xstream.pld_history[(size_t)slot_id], anchor_tok, std::min(num_draft, xstream.pld_k), h_out_drafts);
-        }
-        draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
-        return num_draft;
-    }
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);
     void draft_tokens_batch(const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
