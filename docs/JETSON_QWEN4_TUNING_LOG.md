@@ -18,6 +18,7 @@
 | **Opt 2** | `1869fe1` | Pure scan-resistant LFU eviction in `Qwen4ExpertSlotPool` | 6/6 | 609.0 | 286.19 | 6575 | 1.31 | 1.04 | 0.98 | 6.7 / **0.63** tok/s / 254.8s | **REVERTED** (`4963792` — LFU staleness hurt `needle_2k`) |
 | **Round 1b** | `b05d7d6` | Synced `main` (`b5969cc`), removed duplicate `max_chunk=32` clamp → **`max_chunk=512`**, freed 64 MiB `d_nvfp4_dequant_scratch`, LBA-sorted expert I/O | 5/6† | **427.8** | **118.12** | 6592 | **1.33** | 0.90 | 1.23 | **41.6** / 0.96 tok/s / **87.2s** | **KEPT** (-264.7s vs baseline, **-60% NVMe**, **5.4x prefill**) |
 | **Round 2** | `fa00bb2` | Default `io_threads=16`, 2-queue scan-resistant LRU eviction with aging (`is_prefill` flag), `tool` turn 2 `reasoning_effort=low` | 5/6* | 444.3 | **109.35** | 6634 | **1.36** | 1.03 | 0.88 | 38.9 / 0.71 tok/s / 108.7s | **KEPT** (**-8.8 GiB NVMe** vs R1b, `tool` PASS, faster prefill across gates; NVFP4 decode at NVMe physics ceiling) |
+| **Round 3 (Q3)** | `d95b980` | `Q3_G32_SYM_FP8` streaming support in `Qwen4ExpertStream` (`3333` slots = 83.3/layer, 5.63s load) + `Qwen4-35B-A3B-Q3` | **6/6** | **389.0** | **67.67** | **6415** | **1.47** | **1.60** | 0.83 | 11.0 / **1.26** tok/s / 160.5s | **KEPT** (**6/6 PASS**, **-77% NVMe** vs baseline, **1.54 med / 2.03 peak tok/s** decode; next bottleneck: ungrouped Q3 prefill) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -64,4 +65,11 @@
 - Raised default `io_threads` from `8` → `16` based on NVMe queue-depth sweep.
 - Implemented 2-queue scan-resistant LRU eviction with `age_rehits_after_load` (prefill hits/misses stay in cold queue; decode hits promote to LRU protected queue without LFU staleness).
 - Reduced total NVMe reads further (`118.12 → 109.35 GiB`, `-7.4%`) and improved prefill on `math`/`code`/`tool`/`determinism`, with `tool` passing cleanly. NVFP4 decode plateaued at the NVMe bandwidth ceiling (`~1.0–1.36 tok/s`).
+
+### Round 3 (`1526a6f` + `d95b980`)
+- Added native `Q3_G32_SYM_FP8` support to `Qwen4ExpertStream` (`xstream`) on integrated/UMA GPUs (auto-detects `checkpoint_moe_q3`, uses `.weight_q3*` tensors and `launch_qwen4_moe_q3_resident`).
+- Fixed `stream_experts` BF16 weight release to preserve `lin_in_proj_a`/`b` (releasing `lin_in_proj_ab` instead) when pre-quantized dense checkpoints have no stacked `qkvz`.
+- Quantized `Qwen4-35B-A3B-NVFP4` → `Qwen4-35B-A3B-Q3` (`dense=2.200 GiB + moe=12.188 GiB = 14.388 GiB`, `cos=0.985–0.987`).
+- Result: **6/6 PASS**, pool expanded from 2,454 → **3,333 slots** (83.3/layer), load time dropped to **5.63s**, NVMe traffic dropped **109.35 → 67.67 GiB (-38% vs R2, -77% vs baseline)**, decode jumped to **1.47–2.03 tok/s** (`code` 1.60, `determinism` 2.03, `needle_2k` 1.26), total wall dropped to **389.0s** despite ungrouped Q3 prefill (`11.0 tok/s`).
+
 

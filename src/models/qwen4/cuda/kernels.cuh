@@ -574,6 +574,20 @@ void launch_qwen4_moe_q3_resident(
     cudaStream_t stream,
     int e_start = 0, int e_count = -1);
 
+void launch_qwen4_moe_q3_prefill(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_counts, int32_t* d_exp_offsets, int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
+    __nv_bfloat16* d_x_sorted, __nv_bfloat16* act_buf, __nv_bfloat16* d_down_sorted,
+    __nv_bfloat16* out, int T, int E, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start = 0, int e_count = -1);
+
 // Tiered 3-Tier Hybrid MoE (VRAM LFU pool / PCIe-staged slots) for Q3_G32_SYM_FP8 & NVFP4
 struct Qwen4TieredOffsets {
     size_t slot_stride = 0;

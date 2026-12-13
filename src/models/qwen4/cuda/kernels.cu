@@ -10317,6 +10317,164 @@ void launch_qwen4_moe_q3_resident(
         out, T, D, inter, K, e_start, e_count);
 }
 
+// Grouped-by-expert Q3_G32_SYM_FP8 prefill kernels: amortize Q3 weight reads across up to BM=8
+// tokens routed to the same expert per tile (eliminates ~8x redundant unified-RAM weight reads).
+template <int BM>
+__global__ void qwen4_moe_q3_prefill_gate_up_kernel(
+    const __nv_bfloat16* __restrict__ x_sorted,
+    const int32_t* __restrict__ offsets,
+    const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ w_gate_sc, const float* __restrict__ w_gate_gs,
+    const uint8_t* __restrict__ w_up,   const uint8_t* __restrict__ w_up_sc,   const float* __restrict__ w_up_gs,
+    __nv_bfloat16* __restrict__ act_sorted,
+    int D, int inter) {
+    int e = blockIdx.y;
+    int start = offsets[e];
+    int cnt = offsets[e + 1] - start;
+    if (cnt <= 0) return;
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= inter) return;
+
+    size_t w_stride_row = (size_t)(D >> 3) * 3u;
+    size_t sc_stride_row = (size_t)(D >> 5);
+    size_t e_w_off = ((size_t)e * inter + row) * w_stride_row;
+    size_t e_sc_off = ((size_t)e * inter + row) * sc_stride_row;
+
+    const uint32_t* wg3 = reinterpret_cast<const uint32_t*>(w_gate + e_w_off);
+    const uint8_t* wg_sc = w_gate_sc + e_sc_off;
+    const uint32_t* wu3 = reinterpret_cast<const uint32_t*>(w_up + e_w_off);
+    const uint8_t* wu_sc = w_up_sc + e_sc_off;
+    const float gs_g = w_gate_gs[e];
+    const float gs_u = w_up_gs[e];
+    const int num_groups = D >> 5;
+
+    for (int m0 = 0; m0 < cnt; m0 += BM) {
+        int mb = cnt - m0;
+        if (mb > BM) mb = BM;
+        float acc_g[BM], acc_u[BM];
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
+
+        for (int g = lane; g < num_groups; g += 32) {
+            float sg = q4_fp8_e4m3_to_f32(wg_sc[g]);
+            float su = q4_fp8_e4m3_to_f32(wu_sc[g]);
+            int g3 = g * 3;
+            uint32_t gw0 = wg3[g3 + 0], gw1 = wg3[g3 + 1], gw2 = wg3[g3 + 2];
+            uint32_t uw0 = wu3[g3 + 0], uw1 = wu3[g3 + 1], uw2 = wu3[g3 + 2];
+            uint32_t gw_lo1 = gw1 & 0xFFFFu, gw_hi0 = (gw1 >> 16) | (gw2 << 16), gw_hi1 = gw2 >> 16;
+            uint32_t uw_lo1 = uw1 & 0xFFFFu, uw_hi0 = (uw1 >> 16) | (uw2 << 16), uw_hi1 = uw2 >> 16;
+            for (int m = 0; m < mb; ++m) {
+                const __nv_bfloat16* xg = x_sorted + (size_t)(start + m0 + m) * D + g * 32;
+                float lg = q4_q3_dot16_dev(gw0, gw_lo1, xg) + q4_q3_dot16_dev(gw_hi0, gw_hi1, xg + 16);
+                float lu = q4_q3_dot16_dev(uw0, uw_lo1, xg) + q4_q3_dot16_dev(uw_hi0, uw_hi1, xg + 16);
+                acc_g[m] = fmaf(lg, sg, acc_g[m]);
+                acc_u[m] = fmaf(lu, su, acc_u[m]);
+            }
+        }
+        for (int m = 0; m < mb; ++m) {
+            float g_val = q4_warp_sum(acc_g[m]) * gs_g;
+            float u_val = q4_warp_sum(acc_u[m]) * gs_u;
+            if (lane == 0) {
+                act_sorted[(size_t)(start + m0 + m) * inter + row] = __float2bfloat16(q4_silu(g_val) * u_val);
+            }
+        }
+    }
+}
+
+template <int BM>
+__global__ void qwen4_moe_q3_prefill_down_kernel(
+    const __nv_bfloat16* __restrict__ act_sorted,
+    const int32_t* __restrict__ offsets,
+    const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
+    __nv_bfloat16* __restrict__ down_sorted,
+    int D, int inter) {
+    int e = blockIdx.y;
+    int start = offsets[e];
+    int cnt = offsets[e + 1] - start;
+    if (cnt <= 0) return;
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int d = blockIdx.x * 4 + wid;
+    if (d >= D) return;
+
+    size_t w_stride_row = (size_t)(inter >> 3) * 3u;
+    size_t sc_stride_row = (size_t)(inter >> 5);
+    size_t e_w_off = ((size_t)e * D + d) * w_stride_row;
+    size_t e_sc_off = ((size_t)e * D + d) * sc_stride_row;
+
+    const uint32_t* wd3 = reinterpret_cast<const uint32_t*>(w_down + e_w_off);
+    const uint8_t* wd_sc = w_down_sc + e_sc_off;
+    const float gs_d = w_down_gs[e];
+    const int num_groups = inter >> 5;
+
+    for (int m0 = 0; m0 < cnt; m0 += BM) {
+        int mb = cnt - m0;
+        if (mb > BM) mb = BM;
+        float acc[BM];
+        #pragma unroll
+        for (int m = 0; m < BM; ++m) acc[m] = 0.0f;
+
+        for (int g = lane; g < num_groups; g += 32) {
+            float sd = q4_fp8_e4m3_to_f32(wd_sc[g]);
+            int g3 = g * 3;
+            uint32_t dw0 = wd3[g3 + 0], dw1 = wd3[g3 + 1], dw2 = wd3[g3 + 2];
+            uint32_t dw_lo1 = dw1 & 0xFFFFu, dw_hi0 = (dw1 >> 16) | (dw2 << 16), dw_hi1 = dw2 >> 16;
+            for (int m = 0; m < mb; ++m) {
+                const __nv_bfloat16* ag = act_sorted + (size_t)(start + m0 + m) * inter + g * 32;
+                float ld = q4_q3_dot16_dev(dw0, dw_lo1, ag) + q4_q3_dot16_dev(dw_hi0, dw_hi1, ag + 16);
+                acc[m] = fmaf(ld, sd, acc[m]);
+            }
+        }
+        for (int m = 0; m < mb; ++m) {
+            float val = q4_warp_sum(acc[m]) * gs_d;
+            if (lane == 0) {
+                down_sorted[(size_t)(start + m0 + m) * D + d] = __float2bfloat16(val);
+            }
+        }
+    }
+}
+
+void launch_qwen4_moe_q3_prefill(
+    const __nv_bfloat16* x,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const uint8_t* w_gate, const uint8_t* w_gate_sc, const float* w_gate_gs,
+    const uint8_t* w_up,   const uint8_t* w_up_sc,   const float* w_up_gs,
+    const uint8_t* w_down, const uint8_t* w_down_sc, const float* w_down_gs,
+    int32_t* d_exp_counts, int32_t* d_exp_offsets, int32_t* d_exp_cursors,
+    int32_t* d_sorted_tk, int32_t* d_tk_to_sorted,
+    __nv_bfloat16* d_x_sorted, __nv_bfloat16* act_buf, __nv_bfloat16* d_down_sorted,
+    __nv_bfloat16* out, int T, int E, int D, int inter, int K,
+    cudaStream_t stream,
+    int e_start, int e_count) {
+    if (T <= 0) return;
+    if (e_count < 0) e_count = E;
+    int TK = T * K;
+    cudaMemsetAsync(d_exp_counts, 0, sizeof(int32_t) * e_count, stream);
+    qwen4_moe_count_experts_kernel<<<(TK + 255) / 256, 256, 0, stream>>>(topk_ids, TK, e_start, e_count, d_exp_counts);
+    qwen4_moe_prefix_sum_kernel<<<1, 1, 0, stream>>>(d_exp_counts, d_exp_offsets, d_exp_cursors, e_count);
+    qwen4_moe_scatter_route_kernel<<<(TK + 255) / 256, 256, 0, stream>>>(
+        topk_ids, TK, e_start, e_count, d_exp_cursors, d_sorted_tk, d_tk_to_sorted);
+    qwen4_moe_gather_x_kernel<<<TK, 256, 0, stream>>>(x, d_sorted_tk, d_exp_offsets, e_count, d_x_sorted, D, K);
+
+    dim3 g1((inter + 3) / 4, e_count);
+    qwen4_moe_q3_prefill_gate_up_kernel<8><<<g1, 128, 0, stream>>>(
+        d_x_sorted, d_exp_offsets,
+        w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
+        act_buf, D, inter);
+
+    dim3 g2((D + 3) / 4, e_count);
+    qwen4_moe_q3_prefill_down_kernel<8><<<g2, 128, 0, stream>>>(
+        act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
+
+    dim3 g3(T, (D + 255) / 256);
+    qwen4_moe_scatter_add_kernel<<<g3, 256, 0, stream>>>(
+        d_down_sorted, d_tk_to_sorted, topk_weights, out, T, D, K);
+}
+
 // Tiered 3-Tier Hybrid MoE kernels (slot-indexed contiguous VRAM pool / PCIe staging)
 // Uses FP32 intermediate SwiGLU activations and FP32 accumulation across VRAM/CPU/PCIe waves
 // to eliminate multi-wave BF16 truncation drift and match CPU FP32 precision.

@@ -1958,12 +1958,24 @@ void Qwen4Model::stream_moe(int layer, int T) {
         Q4_CUDA_CHECK(cudaEventRecord(xs.spec_ev, stream));
     }
     if (checkpoint_moe_q3) {
-        launch_qwen4_moe_q3_resident(
-            d_mixed, xs.d_slots, d_topk_weights,
-            xs.d_wg, xs.d_wg_sc, xs.d_gg,
-            xs.d_wu, xs.d_wu_sc, xs.d_gu,
-            xs.d_wd, xs.d_wd_sc, xs.d_gd,
-            d_moe_act, d_sub_out, T, D, inter, K, stream, 0, xs.slots);
+        if (T >= 8) {
+            launch_qwen4_moe_q3_prefill(
+                d_mixed, xs.d_slots, d_topk_weights,
+                xs.d_wg, xs.d_wg_sc, xs.d_gg,
+                xs.d_wu, xs.d_wu_sc, xs.d_gu,
+                xs.d_wd, xs.d_wd_sc, xs.d_gd,
+                d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
+                d_moe_sorted_tk, d_moe_tk_to_sorted,
+                d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
+                d_sub_out, T, xs.slots, D, inter, K, stream, 0, xs.slots);
+        } else {
+            launch_qwen4_moe_q3_resident(
+                d_mixed, xs.d_slots, d_topk_weights,
+                xs.d_wg, xs.d_wg_sc, xs.d_gg,
+                xs.d_wu, xs.d_wu_sc, xs.d_gu,
+                xs.d_wd, xs.d_wd_sc, xs.d_gd,
+                d_moe_act, d_sub_out, T, D, inter, K, stream, 0, xs.slots);
+        }
     } else if (T >= (num_sms >= 128 ? 16 : 32)) {
         launch_qwen4_moe_nvfp4_prefill(
             d_mixed, xs.d_slots, d_topk_weights,
