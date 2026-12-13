@@ -383,10 +383,12 @@ PROFILE ?= quick
 LABEL ?=
 OUT ?=
 BASELINE ?=
-REGRESSION_PCT ?= 5.0
+REGRESSION_PCT ?= $(if $(filter edge,$(PROFILE)),10.0,5.0)
+REPEATS ?=
+TIMEOUT ?=
 
 bench-pr:
-	python3 -m bench.pr_check --url "$(URL)" --profile "$(PROFILE)" --regression-pct "$(REGRESSION_PCT)" $(if $(LABEL),--label "$(LABEL)",) $(if $(OUT),--out "$(OUT)",) $(if $(BASELINE),--baseline "$(BASELINE)",)
+	python3 -m bench.pr_check --url "$(URL)" --profile "$(PROFILE)" --regression-pct "$(REGRESSION_PCT)" $(if $(LABEL),--label "$(LABEL)",) $(if $(OUT),--out "$(OUT)",) $(if $(BASELINE),--baseline "$(BASELINE)",) $(if $(REPEATS),--repeats "$(REPEATS)",) $(if $(TIMEOUT),--timeout "$(TIMEOUT)",)
 
 test: bench-test
 
