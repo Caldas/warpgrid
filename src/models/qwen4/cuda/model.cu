@@ -644,7 +644,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
     {
         std::string ep0 = "model.language_model.layers.0.mlp.experts.0.gate_proj";
         checkpoint_moe_q3 = st.has(ep0 + ".weight_q3");
-        checkpoint_moe_q2 = !checkpoint_moe_q3 && st.has(ep0 + ".weight_q2");
         std::string hc0 = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight";
         dense_nvfp4_prequant = (st.has(hc0) && st.info(hc0).dtype == "U8");
     }
@@ -1659,12 +1658,10 @@ void Qwen4Model::setup_expert_stream() {
     const int K = cfg.num_experts_per_tok;
     const int D = cfg.hidden_size;
     const int inter = cfg.moe_intermediate_size;
-    xs.gate_w_one = checkpoint_moe_q2 ? ((size_t)inter * ((size_t)D / 4u))
-                  : (checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 8u * 3u)) : ((size_t)inter * ((size_t)D / 2u)));
-    xs.gate_sc_one = (checkpoint_moe_q2 || checkpoint_moe_q3) ? ((size_t)inter * ((size_t)D / 32u)) : ((size_t)inter * ((size_t)D / 16u));
-    xs.down_w_one = checkpoint_moe_q2 ? ((size_t)D * ((size_t)inter / 4u))
-                  : (checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 8u * 3u)) : ((size_t)D * ((size_t)inter / 2u)));
-    xs.down_sc_one = (checkpoint_moe_q2 || checkpoint_moe_q3) ? ((size_t)D * ((size_t)inter / 32u)) : ((size_t)D * ((size_t)inter / 16u));
+    xs.gate_w_one = checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 8u * 3u)) : ((size_t)inter * ((size_t)D / 2u));
+    xs.gate_sc_one = checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 32u)) : ((size_t)inter * ((size_t)D / 16u));
+    xs.down_w_one = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 8u * 3u)) : ((size_t)D * ((size_t)inter / 2u));
+    xs.down_sc_one = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 32u)) : ((size_t)D * ((size_t)inter / 16u));
     xs.expert_bytes = 2 * (xs.gate_w_one + xs.gate_sc_one) + xs.down_w_one + xs.down_sc_one + 3 * sizeof(float);
     xs.num_experts = E;
     if (xs.mapped) {
@@ -1702,13 +1699,10 @@ void Qwen4Model::setup_expert_stream() {
                                                ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
     static const char* const kPartsQ3[6] = {".gate_proj.weight_q3", ".gate_proj.weight_q3_scale", ".up_proj.weight_q3",
                                             ".up_proj.weight_q3_scale", ".down_proj.weight_q3", ".down_proj.weight_q3_scale"};
-    static const char* const kPartsQ2[6] = {".gate_proj.weight_q2", ".gate_proj.weight_q2_scale", ".up_proj.weight_q2",
-                                            ".up_proj.weight_q2_scale", ".down_proj.weight_q2", ".down_proj.weight_q2_scale"};
     static const char* const kScalesNvfp4[3] = {".gate_proj.weight_scale_2", ".up_proj.weight_scale_2", ".down_proj.weight_scale_2"};
     static const char* const kScalesQ3[3] = {".gate_proj.weight_q3_scale_2", ".up_proj.weight_q3_scale_2", ".down_proj.weight_q3_scale_2"};
-    static const char* const kScalesQ2[3] = {".gate_proj.weight_q2_scale_2", ".up_proj.weight_q2_scale_2", ".down_proj.weight_q2_scale_2"};
-    const char* const* kPartsInit = checkpoint_moe_q2 ? kPartsQ2 : (checkpoint_moe_q3 ? kPartsQ3 : kPartsNvfp4);
-    const char* const* kScalesInit = checkpoint_moe_q2 ? kScalesQ2 : (checkpoint_moe_q3 ? kScalesQ3 : kScalesNvfp4);
+    const char* const* kPartsInit = checkpoint_moe_q3 ? kPartsQ3 : kPartsNvfp4;
+    const char* const* kScalesInit = checkpoint_moe_q3 ? kScalesQ3 : kScalesNvfp4;
     const size_t total_experts = (size_t)L * (size_t)E;
     xs.expert_slices.resize(total_experts);
     xs.expert_contig.resize(total_experts);
@@ -1829,7 +1823,7 @@ void Qwen4Model::setup_expert_stream() {
     fprintf(stderr,
             "[warpgrid-qwen4] Hybrid MoE active: %d expert slots (%.2f GiB %s, %.1f per layer of %d), fmt=%s, single_dma=%s(%zu/%zu), io_uring=%s, skip_miss_w=%.2f(min_k=%d), prefetch=%s, O_DIRECT=%s, io_threads=%d\n",
             xs.slots, (double)(S * xs.expert_bytes) / (1ull << 30), xs.mapped ? "host-mapped" : "device",
-            (double)xs.slots / L, E, checkpoint_moe_q2 ? "Q2_G32" : (checkpoint_moe_q3 ? "Q3_G32" : "NVFP4"),
+            (double)xs.slots / L, E, checkpoint_moe_q3 ? "Q3_G32" : "NVFP4",
             xs.single_dma ? "yes" : "no", contig_count, total_experts,
             xs.use_io_uring ? "yes" : "no", xs.skip_miss_weight, xs.skip_min_k,
             xs.prefetch ? "pre-gating" : "off",
@@ -1846,9 +1840,7 @@ void Qwen4Model::read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool pr
                                                ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
     static const char* const kPartsQ3[6] = {".gate_proj.weight_q3", ".gate_proj.weight_q3_scale", ".up_proj.weight_q3",
                                             ".up_proj.weight_q3_scale", ".down_proj.weight_q3", ".down_proj.weight_q3_scale"};
-    static const char* const kPartsQ2[6] = {".gate_proj.weight_q2", ".gate_proj.weight_q2_scale", ".up_proj.weight_q2",
-                                            ".up_proj.weight_q2_scale", ".down_proj.weight_q2", ".down_proj.weight_q2_scale"};
-    const char* const* kParts = checkpoint_moe_q2 ? kPartsQ2 : (checkpoint_moe_q3 ? kPartsQ3 : kPartsNvfp4);
+    const char* const* kParts = checkpoint_moe_q3 ? kPartsQ3 : kPartsNvfp4;
     uint8_t* const dev[6] = {xs.d_wg, xs.d_wg_sc, xs.d_wu, xs.d_wu_sc, xs.d_wd, xs.d_wd_sc};
     float* const dev_gs[3] = {xs.d_gg, xs.d_gu, xs.d_gd};
     const size_t step = xs.mapped ? loads.size() : (size_t)xs.stage_experts;
@@ -2111,26 +2103,7 @@ void Qwen4Model::stream_moe(int layer, int T) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_spec, xs.d_spec, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
         Q4_CUDA_CHECK(cudaEventRecord(xs.spec_ev, stream));
     }
-    if (checkpoint_moe_q2) {
-        if (T >= 8) {
-            launch_qwen4_moe_q2_prefill(
-                d_mixed, xs.d_slots, d_topk_weights,
-                xs.d_wg, xs.d_wg_sc, xs.d_gg,
-                xs.d_wu, xs.d_wu_sc, xs.d_gu,
-                xs.d_wd, xs.d_wd_sc, xs.d_gd,
-                d_moe_exp_counts, d_moe_exp_offsets, d_moe_exp_cursors,
-                d_moe_sorted_tk, d_moe_tk_to_sorted,
-                d_moe_x_sorted, d_moe_act, d_moe_down_sorted,
-                d_sub_out, T, xs.slots, D, inter, K, stream, 0, xs.slots);
-        } else {
-            launch_qwen4_moe_q2_resident(
-                d_mixed, xs.d_slots, d_topk_weights,
-                xs.d_wg, xs.d_wg_sc, xs.d_gg,
-                xs.d_wu, xs.d_wu_sc, xs.d_gu,
-                xs.d_wd, xs.d_wd_sc, xs.d_gd,
-                d_moe_act, d_sub_out, T, D, inter, K, stream, 0, xs.slots);
-        }
-    } else if (checkpoint_moe_q3) {
+    if (checkpoint_moe_q3) {
         if (T >= 8) {
             launch_qwen4_moe_q3_prefill(
                 d_mixed, xs.d_slots, d_topk_weights,
@@ -2180,7 +2153,7 @@ void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
     p.kv_compression_ratio = 1.0;
     p.kv_bytes_per_token = 2.0 * cfg.num_full_layers() * kv_heads_loc * cfg.head_dim * (double)sizeof(__nv_bfloat16);
     p.kv_total_mib = p.kv_bytes_per_token * (double)max_slots * (double)max_seq_len / kMiB;
-    p.weight_format = std::string(checkpoint_moe_q2 ? "Q2_G32" : (checkpoint_moe_q3 ? "Q3_G32" : "NVFP4")) +
+    p.weight_format = std::string(checkpoint_moe_q3 ? "Q3_G32" : "NVFP4") +
                       (dense_nvfp4_prequant ? "+NVFP4" : "+BF16") +
                       (nvme_ple_active ? "+NVMe-PLE" : (!cfg.ple_layer_ids.empty() ? "+FP8-PLE" : ""));
     p.model_load_s = load_time_s;

@@ -324,40 +324,6 @@ inline void qwen4_ple_advance_hist(int64_t hist[2], const int32_t* tokens, int T
     }
 }
 
-/**
- * Prompt-Lookup N-gram drafter (Round 8): finds the most recent occurrence of the last n-gram
- * ending in `anchor_tok` within `history` (trying 3-gram first, then 2-gram) and emits up to
- * `max_draft` following tokens into `out_drafts`. Returns 0 when no match is found.
- */
-inline int qwen4_pld_draft(const std::vector<int32_t>& history, int32_t anchor_tok, int max_draft, int32_t* out_drafts) {
-    if (max_draft <= 0 || history.size() < 4) return 0;
-    const size_t n = history.size();
-    // Try n-gram lengths 3 then 2 (most recent match wins).
-    for (size_t ng = 3; ng >= 2; --ng) {
-        if (n < ng + 1) continue;
-        // Pattern is [history[n - ng + 1], ..., history[n - 1], anchor_tok]
-        const size_t limit = n - ng; // latest start index where at least 1 token follows the pattern
-        for (size_t i = limit; i-- > 0;) {
-            if (history[i + ng - 1] != anchor_tok) continue;
-            bool ok = true;
-            for (size_t j = 0; j + 1 < ng; ++j) {
-                if (history[i + j] != history[n - (ng - 1) + j]) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                int emitted = 0;
-                for (size_t pos = i + ng; pos < n && emitted < max_draft; ++pos) {
-                    out_drafts[emitted++] = history[pos];
-                }
-                if (emitted > 0) return emitted;
-            }
-        }
-    }
-    return 0;
-}
-
 #ifdef __linux__
 /** Reliable full vectored pread handling EINTR and short reads. */
 inline void qwen4_preadv_full(int fd, struct iovec* iov, int niov, uint64_t offset, size_t expected) {

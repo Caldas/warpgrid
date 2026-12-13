@@ -468,7 +468,6 @@ public:
 
     // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
     bool checkpoint_moe_q3 = false;
-    bool checkpoint_moe_q2 = false;
     bool dense_nvfp4_prequant = false;
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;

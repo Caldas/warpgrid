@@ -27,6 +27,8 @@
 | **Round 9 (Q3)** | `29f4854` | **Single-DMA `preadv`** contiguous 1.22 MiB expert read (1 syscall vs 6, zero repack) + R6b default | **6/6** | **136.1** | 78.20* | 6454 | **3.94** | **4.30** | **4.89** | 66.2 / **3.48** tok/s / **31.0s** | **KEPT** (**3.95 tok/s mean decode [3.09x vs R5]**, **5.09x wall vs baseline**, **6/6 PASS**) |
 | **Round 10 (Q3)** | `29f4854` | **`io_uring` (`IORING_OP_READV`)** zero-dep Linux ring submitting full miss batch in 1 syscall | **6/6** | **126.5** | 80.22* | **6327** | **5.10** | **5.33** | **4.91** | 53.7 / **4.83** tok/s / 35.0s | **KEPT** (**4.69 mean / 4.93 med tok/s [3.66x vs R5]**, **5.47x wall vs baseline**, **6/6 PASS**) |
 | **Round 8 (Q3)** | `29f4854` | Prompt-Lookup N-gram speculative decoding (`WARPGRID_Q4_PLD_K=4`) on top of R10 | 6/6 | 151.6 | 88.60* | 6466 | 3.44 | 3.74 | 4.43 | 52.4 / 4.30 tok/s / 34.2s | **REVERTED** (0.82x decode vs R10: 450 MiB SSM verify snaps shrunk expert pool by ~370 slots + rejected drafts loaded extra experts) |
+| **Round 11a (Q2)** | `80200e0` | `Q2_G32_SYM_FP8` (2.25 bpw, 4,769 slots = 46.6% resident) + `skip_miss_w=0.14` + R9 + R10 | 3/6 | 95.3 | 19.55 | 6412 | 6.40 | FAIL | 6.38 | 83.0 / FAIL / 26.0s | **REVERTED** (`6.33 tok/s` mean decode, but failed `code`, `tool`, `needle_2k`) |
+| **Round 11b (Q2)** | `80200e0` | `Q2_G32_SYM_FP8` full top-8 (`skip_miss_w=0.0`, no skipping) + R9 + R10 | 3/6 | 111.8 | 25.69 | 6359 | FAIL | FAIL | 5.41 | 97.2 / 5.16 tok/s / 25.1s | **REVERTED** (`4.95 tok/s`, but 2.25 bpw degraded `math`, `code`, `tool`; Q3 + R6b + R9 + R10 remains champion) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -87,6 +89,19 @@
 - Implemented BF16 Tensor Core `wmma::mma_sync` Q3 prefill kernels (`qwen4_moe_q3_gate_up_wmma_kernel` + `qwen4_moe_q3_down_wmma_kernel` with `q4_dequant_16_q3_to_bf16_vec` in shared memory).
 - Result: **6/6 PASS**, `needle_2k` prefill surged **16.8 → 62.7 tok/s (3.7x vs R4, 11.0x vs baseline)**, `needle_2k` wall dropped **127.8s → 62.4s**, total eval wall dropped **344.8s → 272.7s (-72.1s, 2.54x faster than baseline 692.5s)**, **68.21 GiB** NVMe (**4.32x less I/O**).
 - Stopping point: both prefill (~1.13 GB/s NVMe + Tensor Cores) and decode (1.28–1.95 tok/s, 83.3/256 experts resident in 4 GiB) are now bounded by the Jetson Orin Nano's physical NVMe bandwidth and 8 GB unified memory without sacrificing output quality.
+
+---
+
+## v2 Optimization Campaign (`feat/jetson-qwen4-v2-optimizations`, Rounds 6–11)
+
+Tested all 6 follow-up optimization proposals systematically on top of PR #92 (`3107aea`):
+
+- **Round 6 — Cache-Aware Expert Skipping (`skip_miss_w=0.14`, `min_k=4`) — KEPT:** Drops non-resident experts below 14% normalized router weight during decode while keeping all resident experts and at least 4 experts/token, renormalizing kept weights. Doubled decode speed (`1.28 -> 2.85 tok/s`, `2.23x vs R5`), cut wall `272.7 -> 158.7 s`, cut NVMe `68.21 -> 49.36 GiB`, **6/6 PASS**.
+- **Round 7 — Confidence-Gated Lookahead Prefetch (`min_w=0.14..0.25`, `max_k=1..3`) — REVERTED:** Confidence gating raised pre-gating accuracy from `42.3%` to `80–100%`, but total I/O time regressed `2.9–3.4x` (`1.70 s -> 4.98–5.83 s` over 48 tokens) because 1–2 expert prefetches stall the CPU/NVMe queue vs batched `acquire()`.
+- **Round 9 — Single-DMA Contiguous Expert Read (`preadv`) — KEPT:** Detected all 6 tensors of each Q3 expert are already contiguous in `.safetensors` (1,277,964 B span, zero offline repacking). Replaced 6 `pread` syscalls per miss with 1 vectored `preadv` syscall. Jumped mean decode `2.85 -> 3.95 tok/s` (`3.09x vs R5`), wall `158.7 -> 136.1 s`, **6/6 PASS**.
+- **Round 10 — Zero-Dependency Linux `io_uring` (`IORING_OP_READV`) — KEPT (NEW CHAMPION):** Direct `<linux/io_uring.h>` ring submits the entire expert miss batch in 1 `io_uring_enter` syscall, eliminating 16-thread pool wakeups/futex contention. Hit **`4.69 tok/s` mean decode (`4.93` median, `5.33` code, `5.10` math)** — **3.66x vs PR #92 Round 5**, **`126.5 s` total wall (5.47x vs original baseline)**, **`6327 MiB` peak RSS**, **6/6 PASS**.
+- **Round 8 — Prompt-Lookup N-gram Speculative Decoding (`WARPGRID_Q4_PLD_K=4`) — REVERTED:** Exact SSM+PLE rollback passed **6/6**, but regressed decode `4.69 -> 3.83 tok/s` (`126.5 -> 151.6 s`) because 30-layer SSM verify snapshots consumed ~450 MiB (~370 fewer expert slots) and rejected drafts loaded extra experts. (Requires a dedicated lightweight neural draft model such as DFlash2 with >2.5 accepted tokens/step to pay for the snapshot RAM.)
+- **Round 11 — `Q2_G32_SYM_FP8` (2.25 bpw, 4,769 slots = 46.6% resident) — REVERTED:** Reached `6.33 tok/s` (`95.3 s`, `19.55 GiB` NVMe) with skipping and `4.95 tok/s` (`111.8 s`) with full top-8 (`skip_miss_w=0.0`), but failed **3/6 quality gates** in both configs (`code` syntax corruption, `tool` missed call, `math` wrong answer in full top-8). Reverted Q2 kernels; `Q3_G32_SYM_FP8` + R6b + R9 + R10 remains the quality-preserving champion (**6/6 PASS, `4.69 tok/s` mean / `5.33` code, `126.5 s` wall**).
 
 
 
