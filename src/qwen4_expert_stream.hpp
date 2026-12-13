@@ -139,6 +139,67 @@ public:
 
     const Stats& stats() const { return stats_; }
 
+    /**
+     * Cache-aware decode expert skipping: for each token (K routed experts), drops non-resident
+     * experts whose router weight < skip_weight_thresh while keeping all resident experts and at
+     * least min_keep total experts per token (highest-weight first), then renormalizes kept weights
+     * to preserve the original per-token weight sum. Dropped entries get ids[i] = -1, weights[i] = 0.
+     * Returns total number of skipped cache-miss experts.
+     */
+    int skip_cold_misses(int layer, int T, int K, int32_t* ids, float* weights,
+                         float skip_weight_thresh, int min_keep = 4) const {
+        if (skip_weight_thresh <= 0.0f || min_keep >= K || T <= 0 || K <= 0) return 0;
+        if (min_keep < 1) min_keep = 1;
+        int total_skipped = 0;
+        std::vector<int> order(static_cast<size_t>(K));
+        for (int t = 0; t < T; ++t) {
+            int32_t* t_ids = ids + static_cast<size_t>(t) * static_cast<size_t>(K);
+            float* t_wts = weights + static_cast<size_t>(t) * static_cast<size_t>(K);
+            float orig_sum = 0.0f;
+            int valid_cnt = 0;
+            for (int k = 0; k < K; ++k) {
+                order[static_cast<size_t>(k)] = k;
+                if (t_ids[k] >= 0) {
+                    orig_sum += t_wts[k];
+                    ++valid_cnt;
+                }
+            }
+            if (valid_cnt <= min_keep || orig_sum <= 0.0f) continue;
+            // Sort indices ascending by weight so we drop the lowest-weight misses first.
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return t_wts[a] < t_wts[b];
+            });
+            int kept = valid_cnt;
+            int skipped_tok = 0;
+            for (int idx : order) {
+                if (kept <= min_keep) break;
+                const int e = t_ids[idx];
+                if (e < 0) continue;
+                if (slot_of(layer, e) >= 0) continue; // Resident: zero I/O cost, always keep.
+                if (t_wts[idx] < skip_weight_thresh) {
+                    t_ids[idx] = -1;
+                    t_wts[idx] = 0.0f;
+                    --kept;
+                    ++skipped_tok;
+                }
+            }
+            if (skipped_tok > 0) {
+                float kept_sum = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    if (t_ids[k] >= 0) kept_sum += t_wts[k];
+                }
+                if (kept_sum > 0.0f) {
+                    const float scale = orig_sum / kept_sum;
+                    for (int k = 0; k < K; ++k) {
+                        if (t_ids[k] >= 0) t_wts[k] *= scale;
+                    }
+                }
+                total_skipped += skipped_tok;
+            }
+        }
+        return total_skipped;
+    }
+
 private:
     bool valid(int layer, int expert) const {
         return layer >= 0 && layer < num_layers_ && expert >= 0 && expert < num_experts_;

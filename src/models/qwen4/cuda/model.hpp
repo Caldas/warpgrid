@@ -232,13 +232,19 @@ struct Qwen4ExpertStream {
     uint8_t* h_stage = nullptr;
     int stage_experts = 0;
     int32_t* h_ids = nullptr;
+    float* h_weights = nullptr;
     int32_t* h_slots = nullptr;
     int32_t* h_spec = nullptr;
+    float* h_spec_w = nullptr;
     int32_t* d_slots = nullptr;
     int32_t* d_spec = nullptr;
     float* d_spec_w = nullptr;
     __nv_bfloat16* d_spec_logits = nullptr;
     cudaEvent_t spec_ev = nullptr;
+    float skip_miss_weight = 0.0f;
+    int skip_min_k = 4;
+    float prefetch_min_weight = 0.0f;
+    int prefetch_max_k = 8;
     __nv_bfloat16* h_embed_rows = nullptr;
     uint8_t* h_ple_rows = nullptr;
     uint8_t* d_ple_rows = nullptr;
@@ -247,6 +253,7 @@ struct Qwen4ExpertStream {
     std::vector<void*> pinned;
     uint64_t expert_loads = 0;
     uint64_t prefetch_loads = 0;
+    uint64_t skipped_misses = 0;
     uint64_t bytes_read = 0;
     double expert_io_ms = 0.0;
     double prefetch_io_ms = 0.0;

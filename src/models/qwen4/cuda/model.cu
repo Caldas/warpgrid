@@ -1668,6 +1668,10 @@ void Qwen4Model::setup_expert_stream() {
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_THREADS")) xs.io_threads = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_PREFETCH")) stream_prefetch = std::atoi(v) != 0;
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_DIRECT_IO")) stream_direct_io = std::atoi(v) != 0;
+    if (const char* v = std::getenv("WARPGRID_Q4_SKIP_MISS_WEIGHT")) xs.skip_miss_weight = std::max(0.0f, (float)std::atof(v));
+    if (const char* v = std::getenv("WARPGRID_Q4_SKIP_MIN_K")) xs.skip_min_k = std::max(1, std::atoi(v));
+    if (const char* v = std::getenv("WARPGRID_Q4_PREFETCH_MIN_WEIGHT")) xs.prefetch_min_weight = std::max(0.0f, (float)std::atof(v));
+    if (const char* v = std::getenv("WARPGRID_Q4_PREFETCH_MAX_K")) xs.prefetch_max_k = std::max(1, std::atoi(v));
     xs.io_pool = std::make_unique<Qwen4StreamIoPool>(xs.io_threads);
 
     // Pre-resolve all expert tensor file slices and preload all 30k global scales (120 KiB) once at load
@@ -1703,8 +1707,10 @@ void Qwen4Model::setup_expert_stream() {
 
     const int TK = max_batch_tokens * K;
     xs.h_ids = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
+    xs.h_weights = static_cast<float*>(pinned_alloc(sizeof(float) * TK, false));
     xs.h_slots = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
     xs.h_spec = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
+    xs.h_spec_w = static_cast<float*>(pinned_alloc(sizeof(float) * TK, false));
     xs.d_slots = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * TK));
     xs.d_spec = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * TK));
     xs.d_spec_w = static_cast<float*>(gpu_alloc(sizeof(float) * TK));
@@ -1762,9 +1768,10 @@ void Qwen4Model::setup_expert_stream() {
     d_moe_exp_cursors = static_cast<int32_t*>(gpu_alloc(sizeof(int32_t) * cap));
     xs.prefetch = xs.mapped && stream_prefetch;
     fprintf(stderr,
-            "[warpgrid-qwen4] Hybrid MoE active: %d expert slots (%.2f GiB %s, %.1f per layer of %d), prefetch=%s, O_DIRECT=%s, io_threads=%d\n",
+            "[warpgrid-qwen4] Hybrid MoE active: %d expert slots (%.2f GiB %s, %.1f per layer of %d), prefetch=%s(min_w=%.2f,max_k=%d), skip_miss_w=%.2f(min_k=%d), O_DIRECT=%s, io_threads=%d\n",
             xs.slots, (double)(S * xs.expert_bytes) / (1ull << 30), xs.mapped ? "host-mapped" : "device",
-            (double)xs.slots / L, E, xs.prefetch ? "pre-gating" : "off",
+            (double)xs.slots / L, E, xs.prefetch ? "pre-gating" : "off", xs.prefetch_min_weight, xs.prefetch_max_k,
+            xs.skip_miss_weight, xs.skip_min_k,
             stream_direct_io && st.direct_io_available() ? "yes" : "no",
             xs.io_threads);
 }
@@ -1946,7 +1953,18 @@ void Qwen4Model::stream_moe(int layer, int T) {
     gemm_bf16(T, E, D, d_mixed, lw.moe_gate, d_router_logits);
     launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_ids, d_topk_ids, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
+    const bool do_skip = (xs.skip_miss_weight > 0.0f) && (T <= 2);
+    if (do_skip) {
+        Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_weights, d_topk_weights, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
+    }
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (do_skip) {
+        int skipped = xs.pool->skip_cold_misses(layer, T, K, xs.h_ids, xs.h_weights, xs.skip_miss_weight, xs.skip_min_k);
+        if (skipped > 0) {
+            xs.skipped_misses += (uint64_t)skipped;
+            Q4_CUDA_CHECK(cudaMemcpyAsync(d_topk_weights, xs.h_weights, sizeof(float) * n, cudaMemcpyHostToDevice, stream));
+        }
+    }
     read_experts(xs.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 1), false);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots, xs.h_slots, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
 
@@ -1955,6 +1973,9 @@ void Qwen4Model::stream_moe(int layer, int T) {
         gemm_bf16(T, E, D, d_mixed, layers[layer + 1].moe_gate, xs.d_spec_logits);
         launch_qwen4_moe_router(xs.d_spec_logits, xs.d_spec, xs.d_spec_w, T, E, K, cfg.norm_topk_prob, stream);
         Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_spec, xs.d_spec, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
+        if (xs.prefetch_min_weight > 0.0f || xs.prefetch_max_k < n) {
+            Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_spec_w, xs.d_spec_w, sizeof(float) * n, cudaMemcpyDeviceToHost, stream));
+        }
         Q4_CUDA_CHECK(cudaEventRecord(xs.spec_ev, stream));
     }
     if (checkpoint_moe_q3) {
@@ -1996,7 +2017,24 @@ void Qwen4Model::stream_moe(int layer, int T) {
     }
     if (spec) {
         Q4_CUDA_CHECK(cudaEventSynchronize(xs.spec_ev));
-        read_experts(xs.pool->prefetch(layer + 1, xs.h_spec, n, n), true);
+        if (xs.prefetch_min_weight > 0.0f || xs.prefetch_max_k < n) {
+            std::vector<int> order((size_t)n);
+            for (int i = 0; i < n; ++i) order[(size_t)i] = i;
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                return xs.h_spec_w[a] > xs.h_spec_w[b];
+            });
+            std::vector<int32_t> filtered;
+            filtered.reserve((size_t)std::min(n, xs.prefetch_max_k));
+            for (int idx : order) {
+                if ((int)filtered.size() >= xs.prefetch_max_k) break;
+                if (xs.h_spec_w[idx] >= xs.prefetch_min_weight) filtered.push_back(xs.h_spec[idx]);
+            }
+            if (!filtered.empty()) {
+                read_experts(xs.pool->prefetch(layer + 1, filtered.data(), (int)filtered.size(), (int)filtered.size()), true);
+            }
+        } else {
+            read_experts(xs.pool->prefetch(layer + 1, xs.h_spec, n, n), true);
+        }
     }
 }
 
@@ -2255,10 +2293,11 @@ void Qwen4Model::print_profile() {
         const auto& s = xstream.pool->stats();
         const uint64_t lookups = s.hits + s.misses;
         fprintf(stderr,
-                "[profile-qwen4] stream: hit=%.1f%% (%llu/%llu) prefetch=%llu/%llu loads=%llu io=%.1f ms prefetch_io=%.1f ms "
+                "[profile-qwen4] stream: hit=%.1f%% (%llu/%llu) skipped_misses=%llu prefetch=%llu/%llu loads=%llu io=%.1f ms prefetch_io=%.1f ms "
                 "ple_io=%.1f ms embed_io=%.1f ms read=%.2f GiB\n",
                 lookups ? 100.0 * (double)s.hits / (double)lookups : 0.0,
                 (unsigned long long)s.hits, (unsigned long long)lookups,
+                (unsigned long long)xstream.skipped_misses,
                 (unsigned long long)s.prefetch_hits, (unsigned long long)s.prefetch_issued,
                 (unsigned long long)xstream.expert_loads, xstream.expert_io_ms, xstream.prefetch_io_ms,
                 xstream.ple_io_ms, xstream.embed_io_ms, (double)xstream.bytes_read / (1ull << 30));
