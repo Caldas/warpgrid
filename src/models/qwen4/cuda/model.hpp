@@ -205,7 +205,7 @@ struct Qwen4ExpertStream {
     int slots = 0;
     bool mapped = false;
     bool prefetch = false;
-    int io_threads = 8;
+    int io_threads = 16;
     size_t gate_w_one = 0;
     size_t gate_sc_one = 0;
     size_t down_w_one = 0;

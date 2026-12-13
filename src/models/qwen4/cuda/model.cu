@@ -1929,7 +1929,7 @@ void Qwen4Model::stream_moe(int layer, int T) {
     launch_qwen4_moe_router(d_router_logits, d_topk_ids, d_topk_weights, T, E, K, cfg.norm_topk_prob, stream);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_ids, d_topk_ids, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
-    read_experts(xs.pool->acquire(layer, xs.h_ids, n, xs.h_slots), false);
+    read_experts(xs.pool->acquire(layer, xs.h_ids, n, xs.h_slots, /*is_prefill=*/T > 1), false);
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_slots, xs.h_slots, sizeof(int32_t) * n, cudaMemcpyHostToDevice, stream));
 
     const bool spec = xs.prefetch && T <= 2 && layer + 1 < cfg.num_hidden_layers;

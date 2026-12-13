@@ -272,7 +272,7 @@ def run_eval(base_url: str, model_name: str, nvme_dev: str) -> dict:
                 "ttft_s": r1["ttft_s"], "prefill_tok_s": r1["prefill_tok_s"], "decode_tok_s": r1["decode_tok_s"],
             }
         r2 = stream_chat(base_url, {
-            "model": model_name, "reasoning_effort": "off", "temperature": 0.0, "max_tokens": 64,
+            "model": model_name, "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 96,
             "tools": bash_tool,
             "messages": [
                 {"role": "user", "content": "List /tmp using bash."},

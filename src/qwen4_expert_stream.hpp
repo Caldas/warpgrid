@@ -57,7 +57,8 @@ public:
      * for experts that were not resident; their slots count as resident from now on. Throws when the
      * layer routes to more distinct experts than the pool holds.
      */
-    std::vector<Qwen4ExpertLoad> acquire(int layer, const int32_t* ids, int n, int32_t* out_slots) {
+    std::vector<Qwen4ExpertLoad> acquire(int layer, const int32_t* ids, int n, int32_t* out_slots,
+                                         bool is_prefill = false) {
         for (int s : pinned_) slot_pinned_[static_cast<size_t>(s)] = 0;
         pinned_.clear();
         if (layer < 0 || layer >= num_layers_) throw std::runtime_error("Qwen4ExpertSlotPool: layer out of range");
@@ -81,7 +82,7 @@ public:
             if (slot_prefetched_[static_cast<size_t>(s)]) {
                 ++stats_.prefetch_hits;
                 slot_prefetched_[static_cast<size_t>(s)] = 0;
-            } else {
+            } else if (!is_prefill) {
                 ++slot_rehits_[static_cast<size_t>(s)];
             }
             touch_and_pin(s);
@@ -91,6 +92,10 @@ public:
             const int s = pick_victim([](int) { return true; });
             if (s < 0) throw std::runtime_error("Qwen4ExpertSlotPool: no unpinned slot left");
             assign(s, layer, e, false);
+            if (!is_prefill) {
+                // Decode loads age old protected slots periodically so domain switches adapt via LRU.
+                age_rehits_after_load(slot_rehits_, decode_loads_since_aging_);
+            }
             touch_and_pin(s);
             ++stats_.misses;
             loads.push_back({s, layer, e});
@@ -181,6 +186,7 @@ private:
     std::vector<int> map_;
     std::vector<int> pinned_;
     uint64_t clock_ = 0;
+    uint64_t decode_loads_since_aging_ = 0;
     LayerScheduleTracker schedule_;
     Stats stats_;
 };

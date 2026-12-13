@@ -1,0 +1,62 @@
+# Jetson Orin Nano — Qwen4-35B-A3B-NVFP4 Tuning Log
+
+- **Hardware:** NVIDIA Jetson Orin Nano 8 GB (7.31 GiB unified RAM/VRAM, `sm_87`, 6-core ARMv8.2-A `+dotprod`)
+- **Storage:** WD Blue SN5100 1 TB NVMe (`nvme0n1p1`, `hmb=off`, kernel params `nvme_core.default_ps_max_latency_us=0 nvme_core.io_timeout=2`)
+- **Model:** `Qwen4-35B-A3B-NVFP4` (43.7 GiB safetensors, 40 layers, 256 experts top-8, `--max-seq-len 8192`)
+- **Branch:** `feat/jetson-integrated-memory` (synced with `origin/main` `b5969cc` / `v0.8.1+`)
+- **Eval harness:** [`scripts/jetson_qwen4_eval.py`](../scripts/jetson_qwen4_eval.py) — 6 deterministic (`temperature=0.0`) quality + speed gates (`math`, `code`, `utf8`, `tool`, `needle_2k`, `determinism`).
+
+---
+
+## Summary Table (Full 6-Gate Eval)
+
+| Round | Commit | Description | Quality | Wall (s) | NVMe (GiB) | Peak RSS (MiB) | `math` dec | `code` dec | `utf8` dec | `needle_2k` prefill / dec / wall | Decision |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Pure v0.8.0** | `d28f1b3` | Upstream `v0.8.0` (3-tier hybrid, BF16 dense) | **OOM** | 10s (fail) | 4.08 | OOM | — | — | — | — | Baseline reference |
+| **Baseline** | `a6c35ac` | Reconciled `feat/jetson-integrated-memory` on `v0.8.0` + `prequant` NVFP4 fix (`O_DIRECT=yes`, `max_chunk=32`, `io_threads=8`) | 5/6* | 692.5 | 294.88 | 6603 | 1.06 | 1.10 | 1.13 | 5.7 / 1.20 tok/s / 270.9s | Baseline |
+| **Opt 1** | `062d40b` | Persistent `Qwen4StreamIoPool`, pre-resolved expert slices + preloaded 120 KiB global scales, `O_DIRECT=no` default on UMA | 5/6* | 599.4 | 286.24 | 6587 | 1.23 | 1.18 | 1.62 | 7.7 / 0.97 tok/s / 224.3s | **KEPT** (-93.1s, +8.4% decode) |
+| **Opt 2** | `1869fe1` | Pure scan-resistant LFU eviction in `Qwen4ExpertSlotPool` | 6/6 | 609.0 | 286.19 | 6575 | 1.31 | 1.04 | 0.98 | 6.7 / **0.63** tok/s / 254.8s | **REVERTED** (`4963792` — LFU staleness hurt `needle_2k`) |
+| **Round 1b** | `b05d7d6` | Synced `main` (`b5969cc`), removed duplicate `max_chunk=32` clamp → **`max_chunk=512`**, freed 64 MiB `d_nvfp4_dequant_scratch`, LBA-sorted expert I/O | 5/6† | **427.8** | **118.12** | 6592 | **1.33** | 0.90 | 1.23 | **41.6** / 0.96 tok/s / **87.2s** | **KEPT** (-264.7s vs baseline, **-60% NVMe**, **5.4x prefill**) |
+
+\* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
+† *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
+
+---
+
+## Diagnostic Sweeps (Single-Prompt `--bench-tokens 48 --profile`)
+
+### NVMe Queue Depth (`WARPGRID_Q4_STREAM_THREADS`) & Pre-Gating Prefetch (`b05d7d6`)
+
+| Config | Pool Slots | Hit Rate | Prefill (43 tok) | Decode (47 tok) | Stream I/O (s) | NVMe Read (GiB) | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `io_threads=4`, `prefetch=off` | 2444 | 56.4% | 1.3 tok/s (34.0s) | 0.93 tok/s | 75.87 | 13.33 | Under-utilizes NVMe |
+| `io_threads=8`, `prefetch=off` | 2487 | 57.0% | 9.6 tok/s (4.46s) | 1.01 tok/s | 42.09 | 13.14 | Default before Round 2 |
+| **`io_threads=16`, `prefetch=off`** | 2480 | 57.3% | **9.6 tok/s** (avg 2 runs) | **1.23 tok/s** (1.32, 1.14) | **34.25** (avg) | **13.05** | **Sweet spot**: consistently faster than 8/24, no prefill contention |
+| `io_threads=24`, `prefetch=off` | 2484 | 57.1% | 8.6 tok/s (5.01s) | 0.84 tok/s | 52.39 | 13.13 | Oversubscribed / NVMe contention |
+| `io_threads=32`, `prefetch=off` | 2479 | 57.6% | 7.2 tok/s (10.1, 4.3) | 1.50 tok/s (1.86, 1.14) | 31.59 (avg) | 12.96 | High variance; hurts prefill on run 2 |
+| `io_threads=8`, `prefetch=1` | 2489 | 68.4% | 9.7 tok/s (4.44s) | 0.72 tok/s | 62.36 (27.8+34.5) | 15.89 | **Rejected**: 42.3% pred accuracy (1604/3791) wastes NVMe BW |
+
+---
+
+## Round Details & Engineering Notes
+
+### Baseline (`a6c35ac`)
+- Reconciled `feat/jetson-integrated-memory` with upstream `v0.8.0` (`d28f1b3`).
+- Fixed NVFP4 scale boost mismatch in `linear_proj()` / `linear_proj_on_stream()`: on-the-fly quantized dense weights (`launch_quantize_bf16_to_nvfp4`) carry `kNvfp4ScaleBoost` even when `B_bf16 == nullptr`, so added `Qwen4Nvfp4Weight::prequant` flag to distinguish pre-quantized checkpoints from on-the-fly quantized weights.
+- Fixed dense compute latency (~1.7x faster across `LinProj`, `FullProj`, `Shared`, `LMHead`).
+
+### Opt 1 (`062d40b`)
+- Set `stream_direct_io = false` default on integrated GPUs (buffered I/O beat `O_DIRECT` by +30% decode and 2.3x prefill on WD Blue SN5100).
+- Pre-resolved all `40 * 256 * 6` expert `SafetensorsFile::ResolvedSlice` entries and preloaded all `40 * 256 * 3` global scales (120 KiB) once at load time.
+- Added persistent `Qwen4StreamIoPool` to eliminate per-layer `std::thread` creation/joining.
+
+### Opt 2 (`1869fe1` → reverted in `4963792`)
+- Tested pure LFU eviction with aging in `Qwen4ExpertSlotPool`.
+- Proved via eval that high-frequency experts from earlier prompts (`math`/`code`/`tool`) caused cache staleness on domain switch (`needle_2k` decode dropped `0.97 -> 0.63 tok/s`). Reverted immediately per no-regression policy.
+
+### Round 1b (`2b91b81` + `b05d7d6`)
+- Synced `main` to `origin/main` (`b5969cc`, `v0.8.1+`).
+- Released `d_nvfp4_dequant_scratch` (64 MiB) after `lm_head` chunk-quantization when `!dense_nvfp4_prequant`.
+- Removed duplicate `max_chunk = std::min(max_chunk, 32)` clamp so `max_batch_tokens = 512` activated cleanly.
+- Sorted `FastJob`s in `read_experts()` by `(shard_idx, file_offset)`.
+- Result: `needle_2k` TTFT dropped **202.3s → 31.0s (6.5x)**, NVMe traffic dropped **174.0 → 36.6 GiB (4.75x)**, total eval wall dropped **599.4s → 427.8s**.
