@@ -705,7 +705,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             fast_fp8 = true;
             use_cuda_graph = false;
             max_slots = 1;
-            max_batch_tokens = std::min(max_batch_tokens, 128);
+            max_batch_tokens = std::min(max_batch_tokens, 512);
             num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
             if (!dflash2_dir.empty() || draft_k > 0) {
                 fprintf(stderr, "[warpgrid-qwen4] Speculative decoding is off while experts stream from storage\n");
@@ -921,6 +921,10 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             const double bf16_mib = ((double)cfg.vocab_size * (double)cfg.hidden_size * 2.0) / (1024.0 * 1024.0);
             fprintf(stderr, "[warpgrid-qwen4] lm_head quantized to NVFP4 in VRAM (%.0f MiB, saved %.0f MiB BF16)\n",
                     ((double)cfg.vocab_size * ((double)cfg.hidden_size * 0.5625)) / (1024.0 * 1024.0), bf16_mib);
+            if (stream_experts && !dense_nvfp4_prequant && d_nvfp4_dequant_scratch) {
+                release_weight(d_nvfp4_dequant_scratch);
+                d_nvfp4_dequant_scratch = nullptr;
+            }
         } else {
             lm_head_w = cfg.tie_word_embeddings ? embed_w : load_bf16(hname);
             lm_head_fp4 = quantize_nvfp4(lm_head_w, cfg.vocab_size, cfg.hidden_size, head_nvfp4 || stream_experts);
@@ -1820,6 +1824,12 @@ void Qwen4Model::read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool pr
                         for (int k = 0; k < 3; ++k) gb[k] = gs[(size_t)k];
                     }
                     for (int k = 0; k < 6; ++k) jobs.push_back({&sls[(size_t)k], p[k], sizes[k]});
+                }
+                if (jobs.size() > 1) {
+                    std::sort(jobs.begin(), jobs.end(), [](const FastJob& a, const FastJob& b) {
+                        if (a.sl->shard_idx != b.sl->shard_idx) return a.sl->shard_idx < b.sl->shard_idx;
+                        return a.sl->file_offset < b.sl->file_offset;
+                    });
                 }
                 xs.io_pool->parallel_for(jobs.size(), [&](size_t ji) {
                     const auto& j = jobs[ji];
