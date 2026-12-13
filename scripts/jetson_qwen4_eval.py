@@ -127,7 +127,11 @@ def stream_chat(base_url: str, payload: dict, timeout_s: float = 300.0) -> dict:
     prompt_toks = int(usage.get("prompt_tokens", 0))
     comp_toks = int(usage.get("completion_tokens", 0))
     dec_s = max(1e-6, wall - ttft_s)
-    decode_tok_s = (max(0, comp_toks - 1) / dec_s) if comp_toks > 1 else 0.0
+    if finish_reason == "tool_calls" and dec_s < 0.05 and comp_toks > 1:
+        # Tool call arguments are buffered and emitted at the end of generation; use full wall time.
+        decode_tok_s = comp_toks / max(1e-6, wall)
+    else:
+        decode_tok_s = (max(0, comp_toks - 1) / dec_s) if comp_toks > 1 else 0.0
     prefill_tok_s = (prompt_toks / max(1e-6, ttft_s)) if prompt_toks > 0 else 0.0
     return {
         "content": "".join(content),

@@ -577,36 +577,6 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         int b = std::atoi(qb);
         if (b >= 256) cfg.indexer_budget = b;
     }
-    {
-        int dev = 0, integrated = 0;
-        Q4_CUDA_CHECK(cudaGetDevice(&dev));
-        Q4_CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
-        size_t free_b = 0, total_b = 0;
-        Q4_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        const size_t mem_avail = read_mem_available_bytes();
-        const uint64_t avail = (integrated && mem_avail > 0) ? mem_avail : free_b;
-        uint64_t file_bytes = 0;
-        for (const auto& de : std::filesystem::directory_iterator(model_dir)) {
-            if (de.is_regular_file() && de.path().extension() == ".safetensors") file_bytes += de.file_size();
-        }
-        xstream.mapped = integrated != 0;
-        stream_experts = qwen4_should_stream_experts(integrated != 0, tp_size, hybrid_moe, no_hybrid_moe, file_bytes, avail);
-        if (stream_experts) {
-            if (tp_size != 1) throw std::runtime_error("Qwen4 expert streaming needs tp_size 1");
-            if (cfg.tie_word_embeddings) throw std::runtime_error("Qwen4 expert streaming needs an untied lm_head");
-            fast_fp8 = true;
-            use_cuda_graph = false;
-            n_slots = 1;
-            max_chunk = std::min(max_chunk, 32);
-            if (!dflash2_dir.empty() || draft_k > 0) {
-                fprintf(stderr, "[warpgrid-qwen4] Speculative decoding is off while experts stream from storage\n");
-            }
-            dflash2_dir.clear();
-            draft_k = 0;
-            fprintf(stderr, "[warpgrid-qwen4] Streaming experts, PLE rows and embeddings from storage (weights %.1f GiB, %.1f GiB available)\n",
-                    (double)file_bytes / (1ull << 30), (double)avail / (1ull << 30));
-        }
-    }
     max_seq_len = max_seq;
     max_slots = std::max(1, n_slots);
     max_batch_tokens = std::max(max_chunk, max_slots * 8);
@@ -712,6 +682,8 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             }
             dflash2_dir.clear();
             draft_k = 0;
+            fprintf(stderr, "[warpgrid-qwen4] Streaming experts, PLE rows and embeddings from storage (weights %.1f GiB, %.1f GiB available, max_chunk=%d)\n",
+                    (double)file_bytes / (1ull << 30), (double)avail / (1ull << 30), max_batch_tokens);
         }
     }
 
