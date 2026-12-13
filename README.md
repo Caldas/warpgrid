@@ -7,7 +7,7 @@
 </h3>
 
 <p align="center">
-  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · 2-Tier Loop Defense · Daemon Lifecycle CLI · 262K Context</strong>
+  <strong>Native NVIDIA CUDA · AMD ROCm/HIP · Apple Metal 4 · DeepSeek-V4.1-Flash TP=2 EXL3 · Adaptive-Looped Qwen4 · Multimodal Vision · GPU-Driven Multi-Node TP=2 RoCE RDMA · 3-Tier VRAM+RAM+NVMe Hybrid MoE · Persistent SSD Prefix Cache · 64-Slot Batched DFlash 2 · 2-Tier Loop Defense · Daemon Lifecycle CLI · 300K Context</strong>
 </p>
 
 ---
@@ -23,6 +23,30 @@ Modern LLM serving frameworks like vLLM are extraordinary pieces of software —
 3. **Single-binary simplicity.** Sometimes you don't want a 15 GB container, a 60-second Python boot, or a dependency tree of 200 packages just to serve a team of 8 developers from a single workstation.
 
 **`warpgrid`** is a 100% from-scratch standalone **C++20/GPU** inference engine with native **NVIDIA CUDA (`sm_86`/`sm_89`/`sm_120a`/`sm_121a`)**, **AMD ROCm/HIP (`gfx950` CDNA 4 + portable `gfx1151` RDNA 3.5)**, and **Apple Silicon Metal 4** backends sharing a single portable C++20 host/HTTP/tokenizer/scheduler stack — engineered from first principles around GPU memory hierarchies, where every **warp** / **wavefront** / **SIMDgroup** and every GPU **grid** launch is hand-tuned to push close to the hardware bandwidth ceiling.
+
+---
+
+## What's New in `v0.8.0` — `DeepSeek-V4.1-Flash` TP=2 &amp; Adaptive-Looped `Qwen4-35B-A3B`
+
+### `DeepSeek-V4.1-Flash` (`EXL3 2.9 bpw` &amp; GGUF) on 2× NVIDIA DGX Spark (`TP=2`, `sm_121a`)
+
+Native TP=2 CUDA serving with custom EXL3 trellis GEMM/GEMV, 2-stage multi-CTA CSA2 long-context indexer (`13.6×–33.4×` faster across `8K–300K`), GPU-chained ragged batch DSpark verify (`B=2..8`), `4–8 × 300K` KV Ring Buffer, `--ssd-cache` persistent NVMe prefix spill, Dual-Rail 400GbE Direct RoCE RDMA, DSML tool calling, and `/dashboard` parity. Recipe: [`recipes/deepseek/dgx-spark-tp2.sh`](recipes/deepseek/dgx-spark-tp2.sh).
+
+**Controlled localhost medians (`R620 / CUDA 13.5`, `--draft-k 5 --router-top-p 0.85 --router-min-k 3`):**
+- `c=1 prose`: **`72.97 tok/s`** · `c=1 code`: **`88.55 tok/s`** · `c=2`: **`106.21 tok/s`** · `c=4`: **`162.64 tok/s`** · `c=8`: **`203.05 tok/s`** (peak `208.66 tok/s`) · `prefill_4k`: **`2,190.5 tok/s`**
+
+**Real-world multi-developer dogfood (`1 / 2 / 4 / 6 / 8` devs, `~75K–90K` ctx, `Exp(20s)` think, `--max-slots 8 --max-seq-len 300000 --ssd-cache-gb 64`, `0` errors across `251` turns, `99.6–99.7%` cache hit):**
+| Concurrent Devs | Turn Latency p50 | TTFT p50 | Peak Decode | Turns / 5 min | Head RAM Avail |
+|---:|---:|---:|---:|---:|---:|
+| `1` | **`2.13s`** | **`0.80s`** | `85.7 tok/s` | `14` | `5.0 GiB` |
+| `2` | **`2.59s`** | **`0.88s`** | `75.3 tok/s` | `24` | `5.0 GiB` |
+| `4` | **`3.21s`** | **`0.88s`** | `97.5 tok/s` | `48` | `4.8 GiB` |
+| `6` | **`4.21s`** | **`1.45s`** | `86.4 tok/s` | `72` | `4.6 GiB` |
+| `8` | **`6.01s`** | **`1.71s`** | `75.6 tok/s` | `93` | `4.6 GiB` |
+
+### Adaptive-Looped `Qwen4-35B-A3B` (`--loop-sidecar`, Metal 4 &amp; CUDA)
+
+Load the Apache-2.0 `rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B` sidecar (`23.9 MB`, `1.00×` KV/GDN cache footprint) via `--loop-sidecar <path> --loop-mode auto|t1|t2|t3`, with automatic CUDA pinned host-mapped PLE fallback on `< 46 GiB` GPUs (e.g., 32 GB RTX 5090). Measured quality gains on `google-deepmind/gbench` (`RTX 5090`, lossless NVFP4 `t1` → `auto`): **LiveCodeBench `+12.50 pp`** (`52.5% → 65.0%`), **IFEval `+10.00 pp`** (`74.0% → 84.0%`), **SEAL-Tools `+5.66 pp`** (`68.7% → 74.3%`). See [RELEASE_NOTES_v0.8.0.md](RELEASE_NOTES_v0.8.0.md) for full details.
 
 ---
 
@@ -150,7 +174,7 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
-**Option A — Download a release** from [GitHub Releases (`v0.7.5`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.7.5) or [GitLab Releases (`v0.7.5`)](https://gitlab.com/opensource_cglab/warpgrid/-/releases/v0.7.5). Prebuilt binaries from earlier releases (`v0.5.2`) are also archived on GitHub Releases.
+**Option A — Download a release** from [GitHub Releases (`v0.8.0`)](https://github.com/cglab-public/warpgrid/releases/tag/v0.8.0) (`darwin-arm64`, `linux-aarch64-sm121a-cuda13.0`, `linux-aarch64-sm121a-cuda13.5` + `SHA256SUMS`) or [GitLab Releases](https://gitlab.com/opensource_cglab/warpgrid/-/releases). Prebuilt binaries from earlier releases are archived on GitHub Releases.
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
 - **macOS (Apple Silicon M3/M4/M5):** Requires Xcode Command Line Tools (`clang++`, Metal framework; optional `xcrun metal` toolchain for precompiled `.metallib` embedding).
@@ -166,7 +190,7 @@ This builds a single standalone binary: `./warpgrid` (and runs the portable C++2
 
 ### 2. Serve (OpenAI-Compatible API)
 
-> **Looking for per-platform & per-model launch scripts?** See **[RECIPES.md](RECIPES.md)** and [`recipes/`](recipes/) for ready-to-run `Qwen4-35B-A3B` and `Inkling-2-Mini` launchers across **2× DGX Spark (`TP=2`)**, **RTX PRO 6000 Blackwell**, **AMD MI350X (ROCm)**, **Apple M5 Max 128 GB**, and **Apple M4 Mac mini 16 GB** (including the 100%-RAM-resident `Qwen4-35B-A3B-Q2` recipe and `omp` / `pi.dev` client configs).
+> **Looking for per-platform & per-model launch scripts?** See **[RECIPES.md](RECIPES.md)** and [`recipes/`](recipes/) for ready-to-run `DeepSeek-V4.1-Flash`, `Qwen4-35B-A3B`, and `Inkling-2-Mini` launchers across **2× DGX Spark (`TP=2`)**, **RTX PRO 6000 Blackwell**, **AMD MI350X (ROCm)**, **Apple M5 Max 128 GB**, and **Apple M4 Mac mini 16 GB** (including the 100%-RAM-resident `Qwen4-35B-A3B-Q2` recipe and `omp` / `pi.dev` client configs).
 
 ```bash
 # Download official weights + DFlash 2 drafter and serve (CUDA & Apple Metal)
@@ -257,6 +281,9 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--dflash2 <dir>` | *(empty)* | Enable native DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2` or `RadixArk/Qwen4-35B-A3B-Dflash2`) |
 | `--draft-k <int>` | `0` | Max speculative draft tokens (`1..7`; `6` on Metal, `7` on CUDA) |
 | `--draft-nvfp4` | `false` | Opt-in (CUDA Qwen4): quantize DFlash2 drafter + draft LM head to NVFP4 while keeping the target model lossless |
+| `--loop-sidecar <path>` | *(empty)* | Load Adaptive-Looped Qwen4 sidecar (`--loop-mode auto\|t1\|t2\|t3`; Metal 4 &amp; CUDA) |
+| `--engram <dir>` | *(empty)* | Optional Engram embedding directory for DeepSeek-V4.1-Flash |
+| `--router-top-p <float>` | `1.0` | Opt-in DeepSeek MoE router top-p pruning (pair with `--router-min-k`, e.g. `0.85` / `3`) |
 | `--fast-fp8` | `false` | Opt-in lossy speed tier: quantize dense/HC/shared/LM-head + drafter to NVFP4 + FP8 KV |
 | `--dry-multiplier <float>` | `0.0` | Opt-in DRY repetition penalty (`0.0` = off by default for all models; auto-disabled at `temperature=0.0` unless set per-request; for creative prose only, pair with `--dry-allowed-length 8`) |
 | `--default-temp <float>` | model default | Default sampling temperature (`1.0` for Qwen4 & Inkling; `0.6` otherwise) |
@@ -294,7 +321,9 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 
 ---
 
-## License
+## Contributing &amp; License
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for build/test instructions and PR guidelines.
 
 Apache License 2.0 — see [LICENSE](LICENSE).
 

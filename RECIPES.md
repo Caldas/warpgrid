@@ -28,6 +28,7 @@ To benchmark a recipe with the standard suite (it launches these scripts with `M
 | Tier | Flags | What It Does | When to Use |
 |---|---|---|---|
 | **Lossless Default** | *(none)* | Exact checkpoint weights (NVFP4/MXFP8 MoE + BF16 dense/head/KV), **DRY OFF (`--dry-multiplier 0.0`)** | Default for coding agents, tool calling, evaluations, and deterministic `temp=0` runs |
+| **Opt-in Adaptive Loop** *(Qwen4 Metal 4 & CUDA)* | `--loop-sidecar <dir> --loop-mode auto\|t1\|t2\|t3` | Loads the `23.9 MB` Apache-2.0 Adaptive-Looped Qwen4 sidecar (`1.00×` KV/GDN footprint) for higher reasoning/coding accuracy (`+12.5 pp` LCB, `+10.0 pp` IFEval) | Pair with **lossless NVFP4 only** (do not pair with `--fast-fp8`); add `--low-mem` on `< 46 GiB` CUDA GPUs (e.g., 32 GB RTX 5090) |
 | **Opt-in Draft NVFP4** *(CUDA Qwen4)* | `--draft-nvfp4` (`MODE=draft-nvfp4`) | Quantizes only the DFlash2 drafter + draft LM head to NVFP4; **target model stays 100% lossless** | Faster speculative decode on CUDA with exact target distribution parity |
 | **Opt-in Fast FP8** *(Lossy)* | `--fast-fp8` (`MODE=fast-fp8`) | Quantizes dense/HC/shared/LM-head + drafter to NVFP4 and enables FP8 KV cache | Maximum throughput when minor quantization drift is acceptable |
 | **Opt-in Prefill Mode** *(Metal)* | `--prefill-mode exact\|fast\|turbo` | `exact` (default, lossless); `fast` (near-lossless top-4 MoE on non-tail prompt tokens); `turbo` (`fast` + lossy Prefill Scout chunk pruning) | `fast` for ~1.2–1.4× faster long prefill; `turbo` for long prose/RAG only (**not dense code**) |
@@ -40,9 +41,10 @@ To benchmark a recipe with the standard suite (it launches these scripts with `M
 ## Model Downloads
 
 ```bash
-# Qwen4-35B-A3B + DFlash2 drafter
+# Qwen4-35B-A3B + DFlash2 drafter (+ optional Adaptive-Looped sidecar, v0.8.0+)
 hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./Qwen4-35B-A3B-NVFP4
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./Qwen4-35B-A3B-Dflash2
+hf download rapid-mlx/Adaptive-Looped-Qwen4-35B-A3B --local-dir ./Adaptive-Looped-Qwen4-35B-A3B
 
 # Qwen4-35B-A3B Q3 (recommended for 16 GB Apple Silicon Macs)
 hf download cglab-org/Qwen4-35B-A3B-Q3-warpgrid --local-dir ./Qwen4-35B-A3B-Q3
@@ -71,6 +73,11 @@ make -j ARCH=sm_121a
 ./recipes/qwen4/dgx-spark.sh
 MODE=fast-fp8 ./recipes/qwen4/dgx-spark.sh
 
+# Adaptive-Looped Qwen4-35B-A3B (Metal 4 or CUDA; lossless NVFP4 only — do not pair with --fast-fp8)
+./recipes/qwen4/m5max-128gb.sh --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
+# On 32 GB RTX 5090 (CUDA pinned host-mapped PLE):
+./recipes/qwen4/rtx-pro-6000.sh --low-mem --loop-sidecar ./Adaptive-Looped-Qwen4-35B-A3B --loop-mode auto
+
 # Inkling-2-Mini (lossless default, DFlash2 k=7, chunk=4096; or MODE=fast-fp8)
 ./recipes/inkling/dgx-spark.sh
 MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
@@ -81,12 +88,12 @@ MODE=fast-fp8 ./recipes/inkling/dgx-spark.sh
 Set your RoCE interface and HCA names (`ip -br a`, `ibv_devinfo`). If `libnccl.so.2` is not in the default dynamic linker path, set `WARPGRID_NCCL_LIB=/path/to/libnccl.so.2`.
 
 ```bash
-# Qwen4-35B-A3B (lossless default, DFlash2 k=7)
-# Worker (Rank 1):
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/qwen4/dgx-spark-tp2.sh
-# Master (Rank 0, serves HTTP/SSE on :8888):
+# Qwen4-35B-A3B (lossless default, DFlash2 k=7 — start Rank 0 first)
+# 1. Master (Rank 0, serves HTTP/SSE on :8888):
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
+  ./recipes/qwen4/dgx-spark-tp2.sh
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   ./recipes/qwen4/dgx-spark-tp2.sh
 
 # Opt-in speed tiers (pass the same MODE on both ranks):
@@ -96,20 +103,20 @@ MODE=draft-nvfp4 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/qwen4/dgx-sp
 ```
 
 ```bash
-# Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8)
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
+# Inkling-2-Mini (lossless default, DFlash2 k=7; or MODE=fast-fp8 — start Rank 0 first)
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 ./recipes/inkling/dgx-spark-tp2.sh
 ```
 
 ```bash
-# DeepSeek-V4.1-Flash (EXL3 2.9 bpw, 8x 300K KV slots + 64 GiB SSD prefix spill + DSpark k=5)
-# Worker (Rank 1):
-TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
-  ./recipes/deepseek/dgx-spark-tp2.sh
-# Master (Rank 0, serves OpenAI API + /dashboard on :8000):
+# DeepSeek-V4.1-Flash (EXL3 2.9 bpw, 8x 300K KV slots + 64 GiB SSD prefix spill + DSpark k=5 — start Rank 0 first)
+# 1. Master (Rank 0, serves OpenAI API + /dashboard on :8000):
 TP_RANK=0 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw \
   ENGRAM_DIR=/path/to/engram \
+  ./recipes/deepseek/dgx-spark-tp2.sh
+# 2. Worker (Rank 1):
+TP_RANK=1 TP_MASTER=192.168.100.59:29500 NCCL_SOCKET_IFNAME=enp1s0f0np0 \
   ./recipes/deepseek/dgx-spark-tp2.sh
 ```
 

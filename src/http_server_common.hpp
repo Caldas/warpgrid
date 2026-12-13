@@ -9,13 +9,21 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -43,6 +51,70 @@ inline std::string format_health_json() {
     return std::string("{\"status\":\"ok\",\"version\":") + json::escape_str(warpgrid_version()) + "}";
 }
 
+inline std::string format_health_json(bool healthy, const std::string& error = "") {
+    if (healthy) return format_health_json();
+    std::string out = std::string("{\"status\":\"unhealthy\",\"version\":") + json::escape_str(warpgrid_version());
+    if (!error.empty()) {
+        out += ",\"error\":" + json::escape_str(error);
+    }
+    out += "}";
+    return out;
+}
+
+inline constexpr int kMaxDraftTokens = 8;
+
+struct RequestErrorInfo {
+    std::string message;
+    int status = 500;
+    std::string type = "server_error";
+    std::string code = "internal_error";
+};
+
+// Shared worker -> HTTP thread token/error/cancellation channel inherited by
+// OpenAIServer::RequestState and DeepSeekOpenAIServer::RequestState.
+struct RequestChannel {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<int32_t> tokens;
+    bool finished = false;
+    std::atomic<bool> cancelled{false};
+    std::string error;
+    int error_status = 500;
+    std::string error_type = "server_error";
+    std::string error_code = "internal_error";
+
+    void push_token(int32_t tid) {
+        std::lock_guard<std::mutex> lk(mu);
+        tokens.push_back(tid);
+        cv.notify_one();
+    }
+
+    void mark_done(const std::string& err = "",
+                   int status = 500,
+                   const std::string& type = "server_error",
+                   const std::string& code = "internal_error") {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!err.empty()) {
+            error = err;
+            error_status = status;
+            error_type = type;
+            error_code = code;
+        }
+        finished = true;
+        cv.notify_one();
+    }
+
+    RequestErrorInfo read_error() {
+        std::lock_guard<std::mutex> lk(mu);
+        return RequestErrorInfo{error, error_status, error_type, error_code};
+    }
+
+    void wait_until_finished(const std::atomic<bool>& stop_worker) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&]() { return finished || stop_worker.load(std::memory_order_relaxed); });
+    }
+};
+
 struct RequestTelemetryInput {
     uint64_t req_id = 0;
     std::string request_id;
@@ -66,7 +138,25 @@ struct RequestTelemetryInput {
 // Shared HTTP/SSE transport, authentication, CORS, observability routes, and
 // socket lifecycle base class for OpenAIServer<ModelT> and DeepSeekOpenAIServer.
 class HttpServerBase {
+public:
+    static constexpr int kDefaultMaxConcurrentConnections = 256;
+    static constexpr int kMaxConfigurableConnections = 4096;
+    static constexpr size_t kMaxHttpHeaderBytes = 64 * 1024;
+    static constexpr size_t kMaxHttpBodyBytes = 64 * 1024 * 1024;
+    static constexpr int kDefaultSocketReadTimeoutMs = 30000;
+    static constexpr int kDefaultSocketWriteTimeoutMs = 30000;
+
 protected:
+    struct ClientConnState {
+        std::atomic<bool> done{false};
+        socket_t fd = kInvalidSocket; // guarded by conn_mu_
+    };
+
+    struct ClientThreadEntry {
+        std::thread thread;
+        std::shared_ptr<ClientConnState> state;
+    };
+
     std::string served_name_;
     int port_;
     std::string api_key_;
@@ -75,6 +165,62 @@ protected:
     std::atomic<uint64_t> next_req_id_{1};
     ServerMetrics metrics_;
     OtlpExporter otlp_;
+
+    // Fail-closed GPU/worker health state
+    std::atomic<bool> healthy_{true};
+    mutable std::mutex health_mu_;
+    std::string unhealthy_reason_;
+
+    // Bounded HTTP connection concurrency & clean shutdown ownership
+    std::atomic<bool> stop_requested_{false};
+    std::mutex listen_mu_;
+    socket_t listen_fd_ = kInvalidSocket;
+    std::mutex conn_mu_;
+    int active_connections_ = 0;
+    int max_connections_ = kDefaultMaxConcurrentConnections;
+    std::vector<ClientThreadEntry> client_threads_;
+    std::atomic<int> keepalive_interval_ms_{kSseKeepaliveIntervalMs};
+    std::atomic<int> read_timeout_ms_{kDefaultSocketReadTimeoutMs};
+    std::atomic<int> write_timeout_ms_{kDefaultSocketWriteTimeoutMs};
+
+    void reap_finished_client_threads_locked() {
+        for (auto it = client_threads_.begin(); it != client_threads_.end(); ) {
+            if (it->state && it->state->done.load(std::memory_order_acquire)) {
+                if (it->thread.joinable()) it->thread.join();
+                it = client_threads_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void join_client_threads() {
+        std::vector<ClientThreadEntry> to_join;
+        {
+            std::lock_guard<std::mutex> lk(conn_mu_);
+            to_join.swap(client_threads_);
+        }
+        for (auto& entry : to_join) {
+            if (entry.thread.joinable()) entry.thread.join();
+        }
+    }
+
+    void close_listen_socket() {
+        socket_t fd = kInvalidSocket;
+        {
+            std::lock_guard<std::mutex> lk(listen_mu_);
+            fd = listen_fd_;
+            listen_fd_ = kInvalidSocket;
+        }
+        if (fd != kInvalidSocket) {
+#ifdef _WIN32
+            ::shutdown(fd, SD_BOTH);
+#else
+            ::shutdown(fd, SHUT_RDWR);
+#endif
+            close_fd(fd);
+        }
+    }
 
 public:
     HttpServerBase(std::string served_name, int port,
@@ -89,9 +235,121 @@ public:
           dashboard_cors_origin_(std::move(dashboard_cors_origin)),
           metrics_(served_name_, std::move(backend_name), max_slots, max_seq_len,
                    dflash2_enabled, parse_http_url(otlp_endpoint).valid, warpgrid_version()),
-          otlp_(otlp_endpoint) {}
+          otlp_(otlp_endpoint) {
+        if (const char* env_max_conn = std::getenv("WARPGRID_MAX_CONNECTIONS")) {
+            int v = std::atoi(env_max_conn);
+            if (v > 0) {
+                max_connections_ = std::clamp(v, 1, kMaxConfigurableConnections);
+            }
+        }
+    }
 
-    virtual ~HttpServerBase() = default;
+    virtual ~HttpServerBase() {
+        request_stop();
+        join_client_threads();
+    }
+
+    void set_max_connections(int max_conn) {
+        std::lock_guard<std::mutex> lk(conn_mu_);
+        max_connections_ = std::clamp(max_conn, 1, kMaxConfigurableConnections);
+    }
+
+    int max_connections() {
+        std::lock_guard<std::mutex> lk(conn_mu_);
+        return max_connections_;
+    }
+
+    int active_connections() {
+        std::lock_guard<std::mutex> lk(conn_mu_);
+        return active_connections_;
+    }
+
+    void set_keepalive_interval_ms(int ms) {
+        keepalive_interval_ms_.store(std::max(5, ms), std::memory_order_relaxed);
+    }
+
+    void set_read_timeout_ms(int ms) {
+        read_timeout_ms_.store(std::max(0, ms), std::memory_order_relaxed);
+    }
+
+    int read_timeout_ms() const {
+        return read_timeout_ms_.load(std::memory_order_relaxed);
+    }
+
+    void set_write_timeout_ms(int ms) {
+        write_timeout_ms_.store(std::max(0, ms), std::memory_order_relaxed);
+    }
+
+    int write_timeout_ms() const {
+        return write_timeout_ms_.load(std::memory_order_relaxed);
+    }
+
+    static bool set_socket_timeout_ms(socket_t fd, int optname, int timeout_ms) {
+        if (fd == kInvalidSocket || timeout_ms < 0) return false;
+#ifdef _WIN32
+        DWORD tv_ms = static_cast<DWORD>(timeout_ms);
+        return ::setsockopt(fd, SOL_SOCKET, optname,
+                            reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms)) == 0;
+#else
+        struct timeval tv{};
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        return ::setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv)) == 0;
+#endif
+    }
+
+    void mark_unhealthy(const std::string& reason) {
+        {
+            std::lock_guard<std::mutex> lk(health_mu_);
+            if (unhealthy_reason_.empty()) {
+                unhealthy_reason_ = reason.empty() ? "fatal worker error" : reason;
+            }
+        }
+        healthy_.store(false, std::memory_order_release);
+    }
+
+    bool is_healthy() const {
+        return healthy_.load(std::memory_order_acquire);
+    }
+
+    std::string unhealthy_reason() const {
+        std::lock_guard<std::mutex> lk(health_mu_);
+        return unhealthy_reason_;
+    }
+
+    void request_stop() {
+        {
+            std::lock_guard<std::mutex> lk(conn_mu_);
+            stop_requested_.store(true, std::memory_order_release);
+            for (auto& entry : client_threads_) {
+                if (entry.state && entry.state->fd != kInvalidSocket) {
+#ifdef _WIN32
+                    ::shutdown(entry.state->fd, SD_BOTH);
+#else
+                    ::shutdown(entry.state->fd, SHUT_RDWR);
+#endif
+                }
+            }
+        }
+        close_listen_socket();
+        on_request_stop();
+    }
+
+    static void send_client_error(socket_t fd, bool stream,
+                                  const std::string& message,
+                                  int status = 500,
+                                  const std::string& type = "server_error",
+                                  const std::string& code = "internal_error") {
+        if (stream) {
+            send_sse_error(fd, message, type, code);
+        } else {
+            send_json(fd, status, format_openai_error_json(message, type, code));
+        }
+    }
+
+    static void send_client_error(socket_t fd, bool stream, const RequestErrorInfo& err) {
+        send_client_error(fd, stream, err.message, err.status, err.type, err.code);
+    }
 
     static bool send_all(socket_t fd, const std::string& data) {
         size_t sent = 0;
@@ -101,8 +359,20 @@ public:
 #else
             int flags = 0;
 #endif
-            ssize_t n = ::send(fd, data.data() + sent, static_cast<int>(data.size() - sent), flags);
-            if (n <= 0) return false;
+            const size_t rem = data.size() - sent;
+#ifdef _WIN32
+            const int chunk = static_cast<int>(std::min<size_t>(rem, static_cast<size_t>(INT_MAX)));
+            ssize_t n = ::send(fd, data.data() + sent, chunk, flags);
+#else
+            ssize_t n = ::send(fd, data.data() + sent, rem, flags);
+#endif
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) continue;
+#endif
+                return false;
+            }
+            if (n == 0) return false;
             sent += static_cast<size_t>(n);
         }
         return true;
@@ -115,8 +385,28 @@ public:
             case 400: return "Bad Request";
             case 401: return "Unauthorized";
             case 404: return "Not Found";
+            case 413: return "Content Too Large";
+            case 431: return "Request Header Fields Too Large";
+            case 500: return "Internal Server Error";
+            case 501: return "Not Implemented";
+            case 503: return "Service Unavailable";
             default:  return "Error";
         }
+    }
+
+    static std::string format_openai_error_json(const std::string& message,
+                                                const std::string& type = "server_error",
+                                                const std::string& code = "internal_error") {
+        return std::string("{\"error\":{\"message\":") + json::escape_str(message) +
+               ",\"type\":" + json::escape_str(type) +
+               ",\"code\":" + json::escape_str(code) + "}}";
+    }
+
+    static bool send_sse_error(socket_t fd,
+                               const std::string& message,
+                               const std::string& type = "server_error",
+                               const std::string& code = "internal_error") {
+        return send_all(fd, "event: error\ndata: " + format_openai_error_json(message, type, code) + "\n\n");
     }
 
     static void send_text(socket_t fd, int status, const char* content_type, const std::string& body,
@@ -253,20 +543,191 @@ public:
             throw std::runtime_error("bind failed on port " + std::to_string(port_));
         }
         ::listen(sfd, 128);
+        {
+            std::lock_guard<std::mutex> lk(listen_mu_);
+            listen_fd_ = sfd;
+        }
         log_listening();
         fflush(stderr);
-        while (true) {
+        while (!stop_requested_.load(std::memory_order_acquire)) {
             socket_t cfd = ::accept(sfd, nullptr, nullptr);
-            if (cfd == kInvalidSocket) continue;
+            if (cfd == kInvalidSocket) {
+                if (stop_requested_.load(std::memory_order_acquire)) break;
+#ifdef _WIN32
+                if (::WSAGetLastError() == WSAEMFILE) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+#else
+                if (errno == EMFILE || errno == ENFILE) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+#endif
+                continue;
+            }
 #ifdef SO_NOSIGPIPE
             int nosig = 1;
             ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
-            std::thread(&HttpServerBase::handle_client, this, cfd).detach();
+            bool rejected = false;
+            bool stopping = false;
+            {
+                std::lock_guard<std::mutex> lk(conn_mu_);
+                if (stop_requested_.load(std::memory_order_acquire)) {
+                    stopping = true;
+                } else {
+                    reap_finished_client_threads_locked();
+                    if (active_connections_ >= max_connections_) {
+                        rejected = true;
+                    } else {
+                        ++active_connections_;
+                        auto state = std::make_shared<ClientConnState>();
+                        state->fd = cfd;
+                        client_threads_.push_back(ClientThreadEntry{
+                            std::thread([this, cfd, state]() {
+                                struct ConnGuard {
+                                    HttpServerBase* self;
+                                    std::shared_ptr<ClientConnState> st;
+                                    ~ConnGuard() {
+                                        socket_t to_close = kInvalidSocket;
+                                        {
+                                            std::lock_guard<std::mutex> lk(self->conn_mu_);
+                                            if (self->active_connections_ > 0) --self->active_connections_;
+                                            to_close = st->fd;
+                                            st->fd = kInvalidSocket;
+                                            st->done.store(true, std::memory_order_release);
+                                        }
+                                        if (to_close != kInvalidSocket) {
+                                            HttpServerBase::close_fd(to_close);
+                                        }
+                                    }
+                                } guard{this, state};
+                                this->handle_client(cfd);
+                            }),
+                            state
+                        });
+                    }
+                }
+            }
+            if (stopping) {
+                close_fd(cfd);
+                break;
+            }
+            if (rejected) {
+                metrics_.on_request_error();
+                set_socket_timeout_ms(cfd, SO_SNDTIMEO, 100);
+                send_json(cfd, 503,
+                          format_openai_error_json("Too many concurrent connections",
+                                                   "server_error", "server_overloaded"));
+#ifdef _WIN32
+                ::shutdown(cfd, SD_SEND);
+                DWORD tv_ms = 20;
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof(tv_ms));
+#else
+                ::shutdown(cfd, SHUT_WR);
+                timeval tv{0, 20000};
+                ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+                static constexpr size_t kMaxOverloadDrainBytes = 4096;
+                const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                size_t drained = 0;
+                char drain[512];
+                while (drained < kMaxOverloadDrainBytes &&
+                       std::chrono::steady_clock::now() < drain_deadline) {
+                    ssize_t nr = ::recv(cfd, drain, static_cast<int>(sizeof(drain)), 0);
+                    if (nr <= 0) break;
+                    drained += static_cast<size_t>(nr);
+                }
+                close_fd(cfd);
+            }
         }
+        close_listen_socket();
+        on_request_stop();
+        join_client_threads();
     }
 
 protected:
+    template <typename ReqPtr>
+    bool enqueue_request_or_reject(std::mutex& sched_mu,
+                                   std::condition_variable& sched_cv,
+                                   std::deque<ReqPtr>& pending,
+                                   const std::atomic<bool>& stop_worker,
+                                   socket_t fd,
+                                   bool stream,
+                                   const ReqPtr& st) {
+        {
+            std::lock_guard<std::mutex> lk(sched_mu);
+            if (!is_healthy() || stop_worker.load(std::memory_order_acquire)) {
+                metrics_.on_request_error();
+                std::string reason = !is_healthy() ? unhealthy_reason() : "server shutting down";
+                const char* code = !is_healthy() ? "worker_unhealthy" : "service_unavailable";
+                send_client_error(fd, stream, reason, 503, "server_error", code);
+                return false;
+            }
+            metrics_.on_enqueue();
+            pending.push_back(st);
+        }
+        sched_cv.notify_one();
+        return true;
+    }
+
+    template <typename ReqPtr>
+    void prune_cancelled_pending_locked(std::deque<ReqPtr>& pending) {
+        for (auto it = pending.begin(); it != pending.end(); ) {
+            if ((*it)->cancelled.load(std::memory_order_relaxed)) {
+                metrics_.on_dequeue();
+                (*it)->mark_done();
+                it = pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    template <typename ReqPtr>
+    void drain_pending_requests(std::mutex& sched_mu,
+                                std::deque<ReqPtr>& pending,
+                                const std::string& reason,
+                                int status,
+                                const char* type,
+                                const char* code) {
+        std::lock_guard<std::mutex> lk(sched_mu);
+        while (!pending.empty()) {
+            auto req = pending.front();
+            pending.pop_front();
+            metrics_.on_dequeue();
+            req->mark_done(reason, status, type, code);
+        }
+    }
+
+    template <typename BodyFn, typename FatalFn>
+    void run_worker_with_boundary(BodyFn&& body, FatalFn&& on_fatal) {
+        try {
+            body();
+        } catch (const std::exception& e) {
+            std::string reason = e.what();
+            mark_unhealthy(reason);
+            fprintf(stderr, "[warpgrid] FATAL worker exception: %s (marking /health unhealthy 503)\n",
+                    reason.c_str());
+            on_fatal(reason);
+        } catch (...) {
+            std::string reason = "unknown fatal worker exception";
+            mark_unhealthy(reason);
+            fprintf(stderr, "[warpgrid] FATAL worker exception: %s (marking /health unhealthy 503)\n",
+                    reason.c_str());
+            on_fatal(reason);
+        }
+    }
+
+    void shutdown_worker_and_clients(std::atomic<bool>& stop_worker,
+                                     std::condition_variable& sched_cv,
+                                     std::thread& worker) {
+        request_stop();
+        stop_worker.store(true, std::memory_order_release);
+        sched_cv.notify_all();
+        if (worker.joinable()) worker.join();
+        join_client_threads();
+    }
+
     std::string dashboard_cors_headers() const {
         if (!dashboard_enabled_ || dashboard_cors_origin_.empty()) return "";
         if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
@@ -318,19 +779,53 @@ protected:
     }
 
     void handle_client(socket_t fd) {
+        const int rcv_timeout = read_timeout_ms_.load(std::memory_order_relaxed);
+        const int snd_timeout = write_timeout_ms_.load(std::memory_order_relaxed);
+        if (rcv_timeout > 0) {
+            set_socket_timeout_ms(fd, SO_RCVTIMEO, rcv_timeout);
+        }
+        if (snd_timeout > 0) {
+            set_socket_timeout_ms(fd, SO_SNDTIMEO, snd_timeout);
+        }
+
         std::string buf;
         char tmp[4096];
         size_t header_end = std::string::npos;
         size_t content_len = 0;
+        size_t expected_total = 0;
         std::string method, path;
 
         while (true) {
-            ssize_t n = ::recv(fd, tmp, static_cast<int>(sizeof(tmp)), 0);
-            if (n <= 0) break;
+            size_t to_read = sizeof(tmp);
+            if (header_end != std::string::npos) {
+                if (buf.size() >= expected_total) break;
+                to_read = std::min<size_t>(sizeof(tmp), expected_total - buf.size());
+            }
+            ssize_t n = ::recv(fd, tmp, static_cast<int>(to_read), 0);
+            if (n < 0) {
+#ifndef _WIN32
+                if (errno == EINTR) {
+                    if (stop_requested_.load(std::memory_order_acquire)) break;
+                    continue;
+                }
+#endif
+                break;
+            }
+            if (n == 0) break;
+            const size_t prev_size = buf.size();
             buf.append(tmp, static_cast<size_t>(n));
             if (header_end == std::string::npos) {
-                header_end = buf.find("\r\n\r\n");
+                const size_t search_from = (prev_size >= 3) ? (prev_size - 3) : 0;
+                header_end = buf.find("\r\n\r\n", search_from);
                 if (header_end != std::string::npos) {
+                    if (header_end > kMaxHttpHeaderBytes) {
+                        metrics_.on_request_error();
+                        send_json(fd, 431,
+                                  format_openai_error_json("Request headers too large",
+                                                           "invalid_request_error",
+                                                           "request_header_fields_too_large"));
+                        return;
+                    }
                     std::string_view hdrs(buf.data(), header_end);
                     std::string_view req_line = hdrs.substr(0, hdrs.find("\r\n"));
                     bool valid_req_line = parse_request_line(req_line, method, path);
@@ -340,16 +835,56 @@ protected:
                              is_dashboard_public_path(method, path, dashboard_enabled_));
                         if (!is_pub && !is_request_authorized(hdrs, api_key_)) {
                             send_unauthorized(fd, dashboard_cors_headers());
-                            close_fd(fd);
                             return;
                         }
                     }
-                    content_len = parse_content_length(hdrs);
+                    const auto cl_res = parse_content_length_strict(hdrs);
+                    if (has_transfer_encoding(hdrs)) {
+                        metrics_.on_request_error();
+                        if (cl_res.status != ContentLengthStatus::Absent) {
+                            send_json(fd, 400,
+                                      format_openai_error_json("Conflicting Transfer-Encoding and Content-Length headers",
+                                                               "invalid_request_error",
+                                                               "invalid_framing"));
+                        } else {
+                            send_json(fd, 501,
+                                      format_openai_error_json("Transfer-Encoding is not supported; use Content-Length",
+                                                               "invalid_request_error",
+                                                               "unsupported_transfer_encoding"));
+                        }
+                        return;
+                    }
+                    if (cl_res.status == ContentLengthStatus::Invalid ||
+                        cl_res.status == ContentLengthStatus::Overflow) {
+                        metrics_.on_request_error();
+                        send_json(fd, 400,
+                                  format_openai_error_json("Invalid Content-Length header",
+                                                           "invalid_request_error",
+                                                           "invalid_content_length"));
+                        return;
+                    }
+                    content_len = (cl_res.status == ContentLengthStatus::Valid) ? cl_res.value : 0;
+                    if (content_len > kMaxHttpBodyBytes) {
+                        metrics_.on_request_error();
+                        send_json(fd, 413,
+                                  format_openai_error_json("Request body too large",
+                                                           "invalid_request_error",
+                                                           "content_too_large"));
+                        return;
+                    }
+                    expected_total = header_end + 4 + content_len;
+                } else if (buf.size() >= kMaxHttpHeaderBytes + 4) {
+                    metrics_.on_request_error();
+                    send_json(fd, 431,
+                              format_openai_error_json("Request headers too large",
+                                                       "invalid_request_error",
+                                                       "request_header_fields_too_large"));
+                    return;
                 }
             }
-            if (header_end != std::string::npos && buf.size() >= header_end + 4 + content_len) break;
+            if (header_end != std::string::npos && buf.size() >= expected_total) break;
         }
-        if (header_end == std::string::npos) { close_fd(fd); return; }
+        if (header_end == std::string::npos || buf.size() < expected_total) return;
 
         std::string body = buf.substr(header_end + 4, content_len);
 
@@ -360,7 +895,11 @@ protected:
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
         } else if (method == "GET" && path == "/health") {
-            send_json(fd, 200, format_health_json(), cors);
+            if (is_healthy()) {
+                send_json(fd, 200, format_health_json(), cors);
+            } else {
+                send_json(fd, 503, format_health_json(false, unhealthy_reason()), cors);
+            }
         } else if (method == "GET" && path == "/status") {
             send_json(fd, 200, metrics_.format_status_json(), cors);
         } else if (method == "GET" && path == "/metrics") {
@@ -370,22 +909,29 @@ protected:
                       "{\"object\":\"list\",\"data\":[{\"id\":" + json::escape_str(served_name_) + ",\"object\":\"model\"}]}",
                       cors);
         } else if (method == "POST" && path == "/v1/chat/completions") {
-            try {
-                auto req = json::parse(body);
-                handle_chat(fd, req);
-            } catch (const std::exception& e) {
+            if (!is_healthy()) {
                 metrics_.on_request_error();
-                fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
-                send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_chat(fd, req);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    fprintf(stderr, "[warpgrid] req_error 400 %s\n", e.what());
+                    send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
+                }
             }
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
-        close_fd(fd);
     }
 
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
     virtual void on_before_start() {}
+    virtual void on_request_stop() {}
     virtual void log_listening() const = 0;
 };
 
@@ -394,6 +940,7 @@ struct SseDeltaEmitter {
     socket_t fd;
     const std::string& served_name;
     bool stream;
+    int keepalive_interval_ms = kSseKeepaliveIntervalMs;
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
 
     bool send_delta(const std::string& field, const std::string& text) {
@@ -429,11 +976,119 @@ struct SseDeltaEmitter {
     bool maybe_keepalive() {
         auto now = std::chrono::steady_clock::now();
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_write).count();
-        if (elapsed_ms < kSseKeepaliveIntervalMs) return true;
+        if (elapsed_ms < keepalive_interval_ms) return true;
         if (is_socket_write_broken(fd)) return false;
         last_write = now;
         if (stream && !HttpServerBase::send_all(fd, kSseKeepaliveFrame)) return false;
         return true;
+    }
+};
+
+static constexpr size_t kMaxStopSequences = 4;
+
+// Parse OpenAI `stop` parameter: absent/null, a single string, or an array of up to 4 strings.
+// Empty strings are ignored. Returns false with an error message on invalid type or >4 entries.
+inline bool parse_stop_sequences(const json::Value& req,
+                                 std::vector<std::string>& out,
+                                 std::string& err_out) {
+    out.clear();
+    err_out.clear();
+    if (!req.contains("stop")) return true;
+    const json::Value& v = req["stop"];
+    if (v.is_null()) return true;
+    if (v.is_string()) {
+        if (!v.as_str().empty()) out.push_back(v.as_str());
+        return true;
+    }
+    if (v.is_array()) {
+        if (v.arr.size() > kMaxStopSequences) {
+            err_out = "'stop' array must have at most 4 items";
+            return false;
+        }
+        for (const auto& item : v.arr) {
+            if (!item.is_string()) {
+                err_out = "'stop' array elements must be strings";
+                return false;
+            }
+            const std::string& s = item.as_str();
+            if (!s.empty() && std::find(out.begin(), out.end(), s) == out.end()) {
+                out.push_back(s);
+            }
+        }
+        return true;
+    }
+    err_out = "'stop' must be a string, an array of up to 4 strings, or null";
+    return false;
+}
+
+// Streaming & non-streaming OpenAI stop-sequence matcher.
+// Holds back only the shortest suffix that could still complete a stop sequence,
+// emits safe prefix bytes immediately for low-latency SSE, and strips the matched
+// stop sequence (plus any trailing bytes in the triggering piece) on match.
+class StopSequenceMatcher {
+    std::vector<std::string> stops_;
+    std::string pending_;
+    bool matched_ = false;
+
+public:
+    StopSequenceMatcher() = default;
+    explicit StopSequenceMatcher(std::vector<std::string> stops) : stops_(std::move(stops)) {
+        stops_.erase(std::remove_if(stops_.begin(), stops_.end(),
+                                    [](const std::string& s) { return s.empty(); }),
+                     stops_.end());
+    }
+
+    bool active() const { return !stops_.empty(); }
+    bool matched() const { return matched_; }
+
+    struct StepResult {
+        std::string emit;
+        bool matched = false;
+    };
+
+    StepResult push(std::string_view piece) {
+        if (matched_) return {{}, true};
+        if (stops_.empty()) return {std::string(piece), false};
+        if (piece.empty()) return {{}, false};
+
+        pending_.append(piece.data(), piece.size());
+
+        size_t best_pos = std::string::npos;
+        for (const auto& s : stops_) {
+            size_t pos = pending_.find(s);
+            if (pos != std::string::npos && pos < best_pos) {
+                best_pos = pos;
+            }
+        }
+        if (best_pos != std::string::npos) {
+            std::string out = pending_.substr(0, best_pos);
+            pending_.clear();
+            matched_ = true;
+            return {std::move(out), true};
+        }
+
+        size_t hold = 0;
+        for (const auto& s : stops_) {
+            size_t max_len = std::min(pending_.size(), s.size() - 1);
+            for (size_t len = max_len; len > hold; --len) {
+                if (pending_.compare(pending_.size() - len, len, s, 0, len) == 0) {
+                    hold = len;
+                    break;
+                }
+            }
+        }
+
+        size_t safe_len = pending_.size() - hold;
+        if (safe_len == 0) return {{}, false};
+        std::string out = pending_.substr(0, safe_len);
+        pending_.erase(0, safe_len);
+        return {std::move(out), false};
+    }
+
+    std::string flush() {
+        std::string out;
+        out.swap(pending_);
+        return out;
     }
 };
 
