@@ -10437,6 +10437,248 @@ __global__ void qwen4_moe_q3_prefill_down_kernel(
     }
 }
 
+__device__ __forceinline__ void q4_dequant_16_q3_to_bf16_vec(
+    uint32_t lo, uint32_t hi, float sc, __nv_bfloat16* __restrict__ dst) {
+    uint4 out0, out1;
+    __nv_bfloat162* p0 = reinterpret_cast<__nv_bfloat162*>(&out0);
+    __nv_bfloat162* p1 = reinterpret_cast<__nv_bfloat162*>(&out1);
+    uint32_t c10 = ((lo >> 30) & 3u) | ((hi & 1u) << 2);
+    p0[0] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(lo >>  0) & 7u] * sc, kQ4Q3LmLutDev[(lo >>  3) & 7u] * sc);
+    p0[1] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(lo >>  6) & 7u] * sc, kQ4Q3LmLutDev[(lo >>  9) & 7u] * sc);
+    p0[2] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(lo >> 12) & 7u] * sc, kQ4Q3LmLutDev[(lo >> 15) & 7u] * sc);
+    p0[3] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(lo >> 18) & 7u] * sc, kQ4Q3LmLutDev[(lo >> 21) & 7u] * sc);
+    p1[0] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(lo >> 24) & 7u] * sc, kQ4Q3LmLutDev[(lo >> 27) & 7u] * sc);
+    p1[1] = __floats2bfloat162_rn(kQ4Q3LmLutDev[c10] * sc,             kQ4Q3LmLutDev[(hi >>  1) & 7u] * sc);
+    p1[2] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(hi >>  4) & 7u] * sc, kQ4Q3LmLutDev[(hi >>  7) & 7u] * sc);
+    p1[3] = __floats2bfloat162_rn(kQ4Q3LmLutDev[(hi >> 10) & 7u] * sc, kQ4Q3LmLutDev[(hi >> 13) & 7u] * sc);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    dst4[0] = out0;
+    dst4[1] = out1;
+}
+
+// Grid: (inter / 32, E), Block: 128 threads (BM=64, BK=64, BN=32; BF16 Tensor Core WMMA on Q3_G32 weights)
+__global__ void qwen4_moe_q3_gate_up_wmma_kernel(
+    const __nv_bfloat16* __restrict__ x_sorted,
+    const int32_t* __restrict__ offsets,
+    const uint8_t* __restrict__ w_gate, const uint8_t* __restrict__ w_gate_sc, const float* __restrict__ w_gate_gs,
+    const uint8_t* __restrict__ w_up,   const uint8_t* __restrict__ w_up_sc,   const float* __restrict__ w_up_gs,
+    __nv_bfloat16* __restrict__ act_sorted,
+    int D, int inter) {
+    using namespace nvcuda;
+    int e = blockIdx.y;
+    int start = offsets[e];
+    int cnt = offsets[e + 1] - start;
+    if (cnt <= 0) return;
+
+    int row0 = blockIdx.x * 32;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+
+    __shared__ union {
+        struct {
+            __nv_bfloat16 s_A[4][64 * 16];
+            __nv_bfloat16 s_Wg[4][32 * 16];
+            __nv_bfloat16 s_Wu[4][32 * 16];
+        } k;
+        float s_out[4][256];
+    } smem;
+
+    size_t w_stride_row = (size_t)(D >> 3) * 3u;
+    size_t sc_stride_row = (size_t)(D >> 5);
+    float gs_g = w_gate_gs[e];
+    float gs_u = w_up_gs[e];
+    int num_groups32 = D >> 5;
+    int r_w = tid >> 2;
+    int kh_w = tid & 3;
+    int g32_sub = kh_w >> 1;
+    int half16 = kh_w & 1;
+    int row_w = row0 + r_w;
+    const uint32_t* wg3 = reinterpret_cast<const uint32_t*>(w_gate + ((size_t)e * inter + row_w) * w_stride_row);
+    const uint8_t* wg_sc = w_gate_sc + ((size_t)e * inter + row_w) * sc_stride_row;
+    const uint32_t* wu3 = reinterpret_cast<const uint32_t*>(w_up + ((size_t)e * inter + row_w) * w_stride_row);
+    const uint8_t* wu_sc = w_up_sc + ((size_t)e * inter + row_w) * sc_stride_row;
+
+    for (int m0 = 0; m0 < cnt; m0 += 64) {
+        int m_rem = min(64, cnt - m0);
+        int n_mtiles = (m_rem + 15) >> 4;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt) wmma::fill_fragment(acc[mt], 0.0f);
+
+        for (int g = 0; g < num_groups32; g += 2) {
+            int k0 = g * 32;
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                int u = step * 128 + tid;
+                int m = u >> 3;
+                int k8 = u & 7;
+                int kh = k8 >> 1;
+                int half = k8 & 1;
+                uint4* dst4 = reinterpret_cast<uint4*>(smem.k.s_A[kh] + m * 16 + half * 8);
+                if (m < m_rem) {
+                    *dst4 = *reinterpret_cast<const uint4*>(
+                        x_sorted + (size_t)(start + m0 + m) * D + k0 + k8 * 8);
+                } else {
+                    *dst4 = make_uint4(0, 0, 0, 0);
+                }
+            }
+            {
+                int gg = g + g32_sub;
+                int g3 = gg * 3;
+                float sg = q4_fp8_e4m3_to_f32(wg_sc[gg]);
+                float su = q4_fp8_e4m3_to_f32(wu_sc[gg]);
+                uint32_t gw0 = wg3[g3 + 0], gw1 = wg3[g3 + 1], gw2 = wg3[g3 + 2];
+                uint32_t uw0 = wu3[g3 + 0], uw1 = wu3[g3 + 1], uw2 = wu3[g3 + 2];
+                uint32_t glo = half16 ? ((gw1 >> 16) | (gw2 << 16)) : gw0;
+                uint32_t ghi = half16 ? (gw2 >> 16) : (gw1 & 0xFFFFu);
+                uint32_t ulo = half16 ? ((uw1 >> 16) | (uw2 << 16)) : uw0;
+                uint32_t uhi = half16 ? (uw2 >> 16) : (uw1 & 0xFFFFu);
+                q4_dequant_16_q3_to_bf16_vec(glo, ghi, sg, smem.k.s_Wg[kh_w] + r_w * 16);
+                q4_dequant_16_q3_to_bf16_vec(ulo, uhi, su, smem.k.s_Wu[kh_w] + r_w * 16);
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int kh = 0; kh < 4; ++kh) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+                const __nv_bfloat16* w_ptr = ((wid < 2) ? smem.k.s_Wg[kh] : smem.k.s_Wu[kh]) + (wid & 1) * 256;
+                wmma::load_matrix_sync(b_frag, w_ptr, 16);
+                #pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    if (mt < n_mtiles) {
+                        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+                        wmma::load_matrix_sync(a_frag, smem.k.s_A[kh] + mt * 256, 16);
+                        wmma::mma_sync(acc[mt], a_frag, b_frag, acc[mt]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        for (int mt = 0; mt < n_mtiles; ++mt) {
+            int mv = min(16, m_rem - mt * 16);
+            wmma::store_matrix_sync(smem.s_out[wid], acc[mt], 16, wmma::mem_row_major);
+            __syncthreads();
+            for (int idx = tid; idx < mv * 32; idx += 128) {
+                int m = idx >> 5;
+                int r = idx & 31;
+                int sub = r >> 4;
+                int rr = r & 15;
+                float gv = smem.s_out[sub][m * 16 + rr] * gs_g;
+                float uv = smem.s_out[2 + sub][m * 16 + rr] * gs_u;
+                act_sorted[(size_t)(start + m0 + mt * 16 + m) * inter + row0 + r] = __float2bfloat16(q4_silu(gv) * uv);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Grid: (D / 64, E), Block: 128 threads (BM=64, BK=64, BN=64; BF16 Tensor Core WMMA on Q3_G32 weights)
+__global__ void qwen4_moe_q3_down_wmma_kernel(
+    const __nv_bfloat16* __restrict__ act_sorted,
+    const int32_t* __restrict__ offsets,
+    const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ w_down_sc, const float* __restrict__ w_down_gs,
+    __nv_bfloat16* __restrict__ down_sorted,
+    int D, int inter) {
+    using namespace nvcuda;
+    int e = blockIdx.y;
+    int start = offsets[e];
+    int cnt = offsets[e + 1] - start;
+    if (cnt <= 0) return;
+
+    int d0 = blockIdx.x * 64;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+
+    __shared__ union {
+        struct {
+            __nv_bfloat16 s_A[4][64 * 16];
+            __nv_bfloat16 s_Wd[4][64 * 16];
+        } k;
+        float s_out[4][256];
+    } smem;
+
+    size_t w_stride_row = (size_t)(inter >> 3) * 3u;
+    size_t sc_stride_row = (size_t)(inter >> 5);
+    float gs_d = w_down_gs[e];
+    int num_groups32 = inter >> 5;
+    int r_sub = tid >> 2;
+    int kh_w = tid & 3;
+    int g32_sub = kh_w >> 1;
+    int half16 = kh_w & 1;
+
+    for (int m0 = 0; m0 < cnt; m0 += 64) {
+        int m_rem = min(64, cnt - m0);
+        int n_mtiles = (m_rem + 15) >> 4;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4];
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt) wmma::fill_fragment(acc[mt], 0.0f);
+
+        for (int g = 0; g < num_groups32; g += 2) {
+            int k0 = g * 32;
+            #pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                int u = step * 128 + tid;
+                int m = u >> 3;
+                int k8 = u & 7;
+                int kh = k8 >> 1;
+                int half = k8 & 1;
+                uint4* dst4 = reinterpret_cast<uint4*>(smem.k.s_A[kh] + m * 16 + half * 8);
+                if (m < m_rem) {
+                    *dst4 = *reinterpret_cast<const uint4*>(
+                        act_sorted + (size_t)(start + m0 + m) * inter + k0 + k8 * 8);
+                } else {
+                    *dst4 = make_uint4(0, 0, 0, 0);
+                }
+            }
+            int gg = g + g32_sub;
+            int g3 = gg * 3;
+            #pragma unroll
+            for (int rb = 0; rb < 2; ++rb) {
+                int r = rb * 32 + r_sub;
+                int d = d0 + r;
+                const uint32_t* wd3 = reinterpret_cast<const uint32_t*>(w_down + ((size_t)e * D + d) * w_stride_row);
+                float sd = q4_fp8_e4m3_to_f32(w_down_sc[((size_t)e * D + d) * sc_stride_row + gg]);
+                uint32_t dw0 = wd3[g3 + 0], dw1 = wd3[g3 + 1], dw2 = wd3[g3 + 2];
+                uint32_t dlo = half16 ? ((dw1 >> 16) | (dw2 << 16)) : dw0;
+                uint32_t dhi = half16 ? (dw2 >> 16) : (dw1 & 0xFFFFu);
+                q4_dequant_16_q3_to_bf16_vec(dlo, dhi, sd, smem.k.s_Wd[kh_w] + r * 16);
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int kh = 0; kh < 4; ++kh) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+                wmma::load_matrix_sync(b_frag, smem.k.s_Wd[kh] + wid * 256, 16);
+                #pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    if (mt < n_mtiles) {
+                        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+                        wmma::load_matrix_sync(a_frag, smem.k.s_A[kh] + mt * 256, 16);
+                        wmma::mma_sync(acc[mt], a_frag, b_frag, acc[mt]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        for (int mt = 0; mt < n_mtiles; ++mt) {
+            int mv = min(16, m_rem - mt * 16);
+            wmma::store_matrix_sync(smem.s_out[wid], acc[mt], 16, wmma::mem_row_major);
+            __syncthreads();
+            for (int idx = tid; idx < mv * 64; idx += 128) {
+                int m = idx >> 6;
+                int r = idx & 63;
+                int sub = r >> 4;
+                int rr = r & 15;
+                float v = smem.s_out[sub][m * 16 + rr] * gs_d;
+                down_sorted[(size_t)(start + m0 + mt * 16 + m) * D + d0 + r] = __float2bfloat16(v);
+            }
+            __syncthreads();
+        }
+    }
+}
+
 void launch_qwen4_moe_q3_prefill(
     const __nv_bfloat16* x,
     const int32_t* topk_ids,
@@ -10460,15 +10702,27 @@ void launch_qwen4_moe_q3_prefill(
         topk_ids, TK, e_start, e_count, d_exp_cursors, d_sorted_tk, d_tk_to_sorted);
     qwen4_moe_gather_x_kernel<<<TK, 256, 0, stream>>>(x, d_sorted_tk, d_exp_offsets, e_count, d_x_sorted, D, K);
 
-    dim3 g1((inter + 3) / 4, e_count);
-    qwen4_moe_q3_prefill_gate_up_kernel<8><<<g1, 128, 0, stream>>>(
-        d_x_sorted, d_exp_offsets,
-        w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
-        act_buf, D, inter);
+    if ((D % 64) == 0 && (inter % 64) == 0) {
+        dim3 g1(inter / 32, e_count);
+        qwen4_moe_q3_gate_up_wmma_kernel<<<g1, 128, 0, stream>>>(
+            d_x_sorted, d_exp_offsets,
+            w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
+            act_buf, D, inter);
 
-    dim3 g2((D + 3) / 4, e_count);
-    qwen4_moe_q3_prefill_down_kernel<8><<<g2, 128, 0, stream>>>(
-        act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
+        dim3 g2(D / 64, e_count);
+        qwen4_moe_q3_down_wmma_kernel<<<g2, 128, 0, stream>>>(
+            act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
+    } else {
+        dim3 g1((inter + 3) / 4, e_count);
+        qwen4_moe_q3_prefill_gate_up_kernel<8><<<g1, 128, 0, stream>>>(
+            d_x_sorted, d_exp_offsets,
+            w_gate, w_gate_sc, w_gate_gs, w_up, w_up_sc, w_up_gs,
+            act_buf, D, inter);
+
+        dim3 g2((D + 3) / 4, e_count);
+        qwen4_moe_q3_prefill_down_kernel<8><<<g2, 128, 0, stream>>>(
+            act_buf, d_exp_offsets, w_down, w_down_sc, w_down_gs, d_down_sorted, D, inter);
+    }
 
     dim3 g3(T, (D + 255) / 256);
     qwen4_moe_scatter_add_kernel<<<g3, 256, 0, stream>>>(
