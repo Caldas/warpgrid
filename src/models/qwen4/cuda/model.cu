@@ -705,7 +705,7 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
             fast_fp8 = true;
             use_cuda_graph = false;
             max_slots = 1;
-            max_batch_tokens = std::min(max_batch_tokens, 32);
+            max_batch_tokens = std::min(max_batch_tokens, 128);
             num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
             if (!dflash2_dir.empty() || draft_k > 0) {
                 fprintf(stderr, "[warpgrid-qwen4] Speculative decoding is off while experts stream from storage\n");
@@ -1677,9 +1677,38 @@ void Qwen4Model::setup_expert_stream() {
     xs.down_w_one = (size_t)D * (inter / 2);
     xs.down_sc_one = (size_t)D * (inter / 16);
     xs.expert_bytes = 2 * (xs.gate_w_one + xs.gate_sc_one) + xs.down_w_one + xs.down_sc_one + 3 * sizeof(float);
+    xs.num_experts = E;
+    if (xs.mapped) stream_direct_io = false;
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_THREADS")) xs.io_threads = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_PREFETCH")) stream_prefetch = std::atoi(v) != 0;
     if (const char* v = std::getenv("WARPGRID_Q4_STREAM_DIRECT_IO")) stream_direct_io = std::atoi(v) != 0;
+    xs.io_pool = std::make_unique<Qwen4StreamIoPool>(xs.io_threads);
+
+    // Pre-resolve all expert tensor file slices and preload all 30k global scales (120 KiB) once at load
+    // so runtime expert misses do zero string allocations, zero map lookups, and zero 4-byte scale reads.
+    static const char* const kPartsInit[6] = {".gate_proj.weight", ".gate_proj.weight_scale", ".up_proj.weight",
+                                              ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
+    static const char* const kScalesInit[3] = {".gate_proj.weight_scale_2", ".up_proj.weight_scale_2", ".down_proj.weight_scale_2"};
+    const size_t total_experts = (size_t)L * (size_t)E;
+    xs.expert_slices.resize(total_experts);
+    xs.expert_gs.resize(total_experts);
+    std::vector<std::array<SafetensorsFile::ResolvedSlice, 3>> gs_slices(total_experts);
+    for (int l = 0; l < L; ++l) {
+        const std::string lp = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.";
+        for (int e = 0; e < E; ++e) {
+            const size_t idx = (size_t)l * (size_t)E + (size_t)e;
+            const std::string ep = lp + std::to_string(e);
+            for (int k = 0; k < 6; ++k) xs.expert_slices[idx][(size_t)k] = st.resolve(ep + kPartsInit[k]);
+            for (int k = 0; k < 3; ++k) gs_slices[idx][(size_t)k] = st.resolve(ep + kScalesInit[k]);
+        }
+    }
+    xs.io_pool->parallel_for(total_experts, [&](size_t idx) {
+        for (int k = 0; k < 3; ++k) {
+            float v = 1.0f;
+            SafetensorsFile::pread_resolved(gs_slices[idx][(size_t)k], 0, &v, sizeof(float));
+            xs.expert_gs[idx][(size_t)k] = v;
+        }
+    });
 
     const int TK = max_batch_tokens * K;
     xs.h_ids = static_cast<int32_t*>(pinned_alloc(sizeof(int32_t) * TK, false));
@@ -1756,41 +1785,73 @@ void Qwen4Model::read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool pr
     const size_t sizes[6] = {xs.gate_w_one, xs.gate_sc_one, xs.gate_w_one, xs.gate_sc_one, xs.down_w_one, xs.down_sc_one};
     static const char* const kParts[6] = {".gate_proj.weight", ".gate_proj.weight_scale", ".up_proj.weight",
                                           ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
-    static const char* const kScales[3] = {".gate_proj.weight_scale_2", ".up_proj.weight_scale_2", ".down_proj.weight_scale_2"};
     uint8_t* const dev[6] = {xs.d_wg, xs.d_wg_sc, xs.d_wu, xs.d_wu_sc, xs.d_wd, xs.d_wd_sc};
     float* const dev_gs[3] = {xs.d_gg, xs.d_gu, xs.d_gd};
     const size_t step = xs.mapped ? loads.size() : (size_t)xs.stage_experts;
+    const bool use_direct = stream_direct_io && st.direct_io_available();
     try {
         for (size_t b = 0; b < loads.size(); b += step) {
             const size_t nb = std::min(step, loads.size() - b);
-            std::vector<SafetensorsFile::SliceRequest> big;
-            std::vector<SafetensorsFile::SliceRequest> small;
-            big.reserve(nb * 6);
-            small.reserve(nb * 3);
-            for (size_t i = 0; i < nb; ++i) {
-                const auto& ld = loads[b + i];
-                const size_t s = (size_t)ld.slot;
-                uint8_t* p[6];
-                float* g[3];
-                if (xs.mapped) {
-                    uint8_t* const host[6] = {xs.h_wg, xs.h_wg_sc, xs.h_wu, xs.h_wu_sc, xs.h_wd, xs.h_wd_sc};
-                    for (int k = 0; k < 6; ++k) p[k] = host[k] + s * sizes[k];
-                    g[0] = xs.h_gg + s;
-                    g[1] = xs.h_gu + s;
-                    g[2] = xs.h_gd + s;
-                } else {
-                    p[0] = xs.h_stage + i * xs.expert_bytes;
-                    for (int k = 1; k < 6; ++k) p[k] = p[k - 1] + sizes[k - 1];
-                    float* gb = reinterpret_cast<float*>(p[5] + sizes[5]);
-                    for (int k = 0; k < 3; ++k) g[k] = gb + k;
+            if (!use_direct && xs.io_pool && !xs.expert_slices.empty()) {
+                struct FastJob {
+                    const SafetensorsFile::ResolvedSlice* sl;
+                    uint8_t* dst;
+                    size_t n;
+                };
+                std::vector<FastJob> jobs;
+                jobs.reserve(nb * 6);
+                for (size_t i = 0; i < nb; ++i) {
+                    const auto& ld = loads[b + i];
+                    const size_t s = (size_t)ld.slot;
+                    const size_t eidx = (size_t)ld.layer * (size_t)xs.num_experts + (size_t)ld.expert;
+                    const auto& sls = xs.expert_slices[eidx];
+                    const auto& gs = xs.expert_gs[eidx];
+                    uint8_t* p[6];
+                    if (xs.mapped) {
+                        uint8_t* const host[6] = {xs.h_wg, xs.h_wg_sc, xs.h_wu, xs.h_wu_sc, xs.h_wd, xs.h_wd_sc};
+                        for (int k = 0; k < 6; ++k) p[k] = host[k] + s * sizes[k];
+                        xs.h_gg[s] = gs[0];
+                        xs.h_gu[s] = gs[1];
+                        xs.h_gd[s] = gs[2];
+                    } else {
+                        p[0] = xs.h_stage + i * xs.expert_bytes;
+                        for (int k = 1; k < 6; ++k) p[k] = p[k - 1] + sizes[k - 1];
+                        float* gb = reinterpret_cast<float*>(p[5] + sizes[5]);
+                        for (int k = 0; k < 3; ++k) gb[k] = gs[(size_t)k];
+                    }
+                    for (int k = 0; k < 6; ++k) jobs.push_back({&sls[(size_t)k], p[k], sizes[k]});
                 }
-                const std::string ep = "model.language_model.layers." + std::to_string(ld.layer) + ".mlp.experts." +
-                                       std::to_string(ld.expert);
-                for (int k = 0; k < 6; ++k) big.push_back({ep + kParts[k], 0, p[k], sizes[k]});
-                for (int k = 0; k < 3; ++k) small.push_back({ep + kScales[k], 0, g[k], sizeof(float)});
+                xs.io_pool->parallel_for(jobs.size(), [&](size_t ji) {
+                    const auto& j = jobs[ji];
+                    SafetensorsFile::pread_resolved(*j.sl, 0, j.dst, j.n);
+                });
+            } else {
+                std::vector<SafetensorsFile::SliceRequest> big;
+                big.reserve(nb * 6);
+                for (size_t i = 0; i < nb; ++i) {
+                    const auto& ld = loads[b + i];
+                    const size_t s = (size_t)ld.slot;
+                    const size_t eidx = (size_t)ld.layer * (size_t)xs.num_experts + (size_t)ld.expert;
+                    const auto& gs = xs.expert_gs[eidx];
+                    uint8_t* p[6];
+                    if (xs.mapped) {
+                        uint8_t* const host[6] = {xs.h_wg, xs.h_wg_sc, xs.h_wu, xs.h_wu_sc, xs.h_wd, xs.h_wd_sc};
+                        for (int k = 0; k < 6; ++k) p[k] = host[k] + s * sizes[k];
+                        xs.h_gg[s] = gs[0];
+                        xs.h_gu[s] = gs[1];
+                        xs.h_gd[s] = gs[2];
+                    } else {
+                        p[0] = xs.h_stage + i * xs.expert_bytes;
+                        for (int k = 1; k < 6; ++k) p[k] = p[k - 1] + sizes[k - 1];
+                        float* gb = reinterpret_cast<float*>(p[5] + sizes[5]);
+                        for (int k = 0; k < 3; ++k) gb[k] = gs[(size_t)k];
+                    }
+                    const std::string ep = "model.language_model.layers." + std::to_string(ld.layer) + ".mlp.experts." +
+                                           std::to_string(ld.expert);
+                    for (int k = 0; k < 6; ++k) big.push_back({ep + kParts[k], 0, p[k], sizes[k]});
+                }
+                st.pread_batch(big, xs.io_threads, stream_direct_io);
             }
-            st.pread_batch(big, xs.io_threads, stream_direct_io);
-            st.pread_batch(small, xs.io_threads, false);
             if (!xs.mapped) {
                 for (size_t i = 0; i < nb; ++i) {
                     const size_t s = (size_t)loads[b + i].slot;
@@ -1826,11 +1887,19 @@ void Qwen4Model::stream_embed(const int32_t* h_tokens, int T) {
     const int D = cfg.hidden_size;
     const size_t row = sizeof(__nv_bfloat16) * (size_t)D;
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
-    q4_parallel_for(T, T >= 8 ? xs.io_threads : 1, [&](int t) {
-        const int32_t tok = h_tokens[t];
-        if (tok < 0 || tok >= cfg.vocab_size) throw std::runtime_error("Qwen4 token id out of range");
-        SafetensorsFile::pread_resolved(xs.embed_slice, (size_t)tok * row, xs.h_embed_rows + (size_t)t * D, row);
-    });
+    if (T >= 8 && xs.io_pool) {
+        xs.io_pool->parallel_for((size_t)T, [&](size_t t) {
+            const int32_t tok = h_tokens[t];
+            if (tok < 0 || tok >= cfg.vocab_size) throw std::runtime_error("Qwen4 token id out of range");
+            SafetensorsFile::pread_resolved(xs.embed_slice, (size_t)tok * row, xs.h_embed_rows + t * (size_t)D, row);
+        });
+    } else {
+        for (int t = 0; t < T; ++t) {
+            const int32_t tok = h_tokens[t];
+            if (tok < 0 || tok >= cfg.vocab_size) throw std::runtime_error("Qwen4 token id out of range");
+            SafetensorsFile::pread_resolved(xs.embed_slice, (size_t)tok * row, xs.h_embed_rows + (size_t)t * D, row);
+        }
+    }
     Q4_CUDA_CHECK(cudaMemcpyAsync(d_embed, xs.h_embed_rows, row * (size_t)T, cudaMemcpyHostToDevice, stream));
     xs.bytes_read += row * (size_t)T;
     xs.embed_io_ms += q4_ms_since(t0);
@@ -1842,7 +1911,7 @@ void Qwen4Model::stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
     auto& hist = xs.ple_hist.at((size_t)slot_id);
     const size_t n_shards = ple.shard_slices.size();
-    q4_parallel_for(T, T >= 8 ? xs.io_threads : 1, [&](int t) {
+    auto do_ple_tok = [&](size_t t) {
         for (uint32_t h = 0; h < 16; ++h) {
             const Qwen4PleLocation loc = qwen4_ple_ngram_locate(
                 h_tokens, hist.data(), ple.h_layer_multipliers, ple.h_head_vocab_sizes,
@@ -1851,9 +1920,14 @@ void Qwen4Model::stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32
                 throw std::runtime_error("Qwen4 PLE n-gram row out of range");
             }
             SafetensorsFile::pread_resolved(ple.shard_slices[(size_t)loc.shard], (size_t)loc.local_row * 128,
-                                            xs.h_ple_rows + ((size_t)t * 16 + h) * 128, 128);
+                                            xs.h_ple_rows + (t * 16 + h) * 128, 128);
         }
-    });
+    };
+    if (T >= 8 && xs.io_pool) {
+        xs.io_pool->parallel_for((size_t)T, do_ple_tok);
+    } else {
+        for (size_t t = 0; t < (size_t)T; ++t) do_ple_tok(t);
+    }
     Q4_CUDA_CHECK(cudaMemcpyAsync(xs.d_ple_rows, xs.h_ple_rows, (size_t)T * 16 * 128, cudaMemcpyHostToDevice, stream));
     launch_qwen4_ple_staged_rows(xs.d_ple_rows, T, ple.ngram_weight_scale, d_ple_emb, stream);
     qwen4_ple_advance_hist(hist.data(), h_tokens, T);

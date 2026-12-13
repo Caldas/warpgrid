@@ -17,9 +17,15 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -87,6 +93,103 @@ struct Qwen4PLEWeights {
     std::array<uint16_t, 256> fp8_to_bf16_lut{};
 };
 
+/** Persistent worker pool for expert/PLE/embed NVMe pread batches (avoids per-layer pthread spawn/join). */
+class Qwen4StreamIoPool {
+public:
+    explicit Qwen4StreamIoPool(int num_threads) {
+        const int n = std::max(1, num_threads);
+        workers_.reserve(static_cast<size_t>(n - 1));
+        for (int i = 1; i < n; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+    ~Qwen4StreamIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+    Qwen4StreamIoPool(const Qwen4StreamIoPool&) = delete;
+    Qwen4StreamIoPool& operator=(const Qwen4StreamIoPool&) = delete;
+
+    void parallel_for(size_t count, const std::function<void(size_t)>& fn) {
+        if (count == 0) return;
+        if (workers_.empty() || count == 1) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        next_.store(0, std::memory_order_relaxed);
+        err_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            count_ = count;
+            remaining_ = workers_.size();
+            ++gen_;
+        }
+        cv_start_.notify_all();
+        run_items();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [this]() { return remaining_ == 0; });
+            fn_ = nullptr;
+        }
+        if (err_) std::rethrow_exception(err_);
+    }
+
+private:
+    void run_items() {
+        try {
+            for (size_t i = next_.fetch_add(1, std::memory_order_relaxed); i < count_;
+                 i = next_.fetch_add(1, std::memory_order_relaxed)) {
+                (*fn_)(i);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu_);
+            if (!err_) err_ = std::current_exception();
+            next_.store(count_, std::memory_order_relaxed);
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, seen]() { return gen_ != seen; });
+                seen = gen_;
+                if (stop_) return;
+                if (remaining_ == 0) continue;
+            }
+            run_items();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (remaining_ > 0 && --remaining_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::mutex err_mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    uint64_t gen_ = 0;
+    size_t remaining_ = 0;
+    size_t count_ = 0;
+    bool stop_ = false;
+    const std::function<void(size_t)>* fn_ = nullptr;
+    std::atomic<size_t> next_{0};
+    std::exception_ptr err_;
+};
+
 /**
  * State of the mode in which experts, PLE rows and embedding rows are read from storage on demand:
  * a fixed pool of expert slots (host-mapped on integrated GPUs, device memory plus a pinned staging
@@ -95,6 +198,10 @@ struct Qwen4PLEWeights {
  */
 struct Qwen4ExpertStream {
     std::unique_ptr<Qwen4ExpertSlotPool> pool;
+    std::unique_ptr<Qwen4StreamIoPool> io_pool;
+    std::vector<std::array<SafetensorsFile::ResolvedSlice, 6>> expert_slices;
+    std::vector<std::array<float, 3>> expert_gs;
+    int num_experts = 0;
     int slots = 0;
     bool mapped = false;
     bool prefetch = false;
