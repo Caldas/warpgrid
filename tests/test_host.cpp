@@ -4517,25 +4517,6 @@ static void test_qwen4_expert_pool_evicts_one_off_loads_before_rehit_experts() {
     EXPECT_EQ(small.acquire(0, e1, 1, &one).size(), (size_t)1);
 }
 
-static void test_qwen4_expert_pool_prefill_scan_preserves_hot_decode_experts() {
-    // Pool holds 6 slots across 3 layers; 2 hot decode experts on layer 0 must survive a multi-chunk
-    // prefill scan sweeping cold experts across layers 1 and 2 (4 slots available for scan recycling).
-    ink::Qwen4ExpertSlotPool pool(6, 3, 16);
-    int32_t s[4];
-    const int32_t hot[2] = {1, 2};
-    for (int step = 0; step < 3; ++step) {
-        pool.acquire(0, hot, 2, s, /*is_prefill=*/false);
-    }
-    for (int chunk = 0; chunk < 4; ++chunk) {
-        const int32_t p1[4] = {chunk * 2, chunk * 2 + 1, chunk * 2 + 2, chunk * 2 + 3};
-        const int32_t p2[4] = {chunk * 2 + 4, chunk * 2 + 5, chunk * 2 + 6, chunk * 2 + 7};
-        pool.acquire(1, p1, 4, s, /*is_prefill=*/true);
-        pool.acquire(2, p2, 4, s, /*is_prefill=*/true);
-    }
-    EXPECT_TRUE(pool.slot_of(0, 1) >= 0);
-    EXPECT_TRUE(pool.slot_of(0, 2) >= 0);
-}
-
 static void test_qwen4_expert_stream_plan_and_ple_history() {
     const uint64_t GiB = 1ull << 30;
     const uint64_t one = 1856ull << 10;
@@ -12387,7 +12368,6 @@ int main() {
     run_test("test_qwen4_expert_pool_maps_routed_ids_to_slots_and_reports_loads", test_qwen4_expert_pool_maps_routed_ids_to_slots_and_reports_loads);
     run_test("test_qwen4_expert_pool_prefetch_skips_pinned_and_counts_hits", test_qwen4_expert_pool_prefetch_skips_pinned_and_counts_hits);
     run_test("test_qwen4_expert_pool_evicts_one_off_loads_before_rehit_experts", test_qwen4_expert_pool_evicts_one_off_loads_before_rehit_experts);
-    run_test("test_qwen4_expert_pool_prefill_scan_preserves_hot_decode_experts", test_qwen4_expert_pool_prefill_scan_preserves_hot_decode_experts);
     run_test("test_qwen4_expert_stream_plan_and_ple_history", test_qwen4_expert_stream_plan_and_ple_history);
     run_test("test_collect_runtime_profile_requires_fallback", test_collect_runtime_profile_requires_fallback);
     run_test("test_dashboard_runtime_profile_cards_safe_dom", test_dashboard_runtime_profile_cards_safe_dom);

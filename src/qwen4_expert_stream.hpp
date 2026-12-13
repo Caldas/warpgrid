@@ -37,8 +37,7 @@ public:
           slot_layer_(static_cast<size_t>(num_slots), -1), slot_expert_(static_cast<size_t>(num_slots), -1),
           slot_touch_(static_cast<size_t>(num_slots), 0), slot_rehits_(static_cast<size_t>(num_slots), 0),
           slot_pinned_(static_cast<size_t>(num_slots), 0), slot_prefetched_(static_cast<size_t>(num_slots), 0),
-          map_(static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts), -1),
-          usage_freq_(static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts), 0) {
+          map_(static_cast<size_t>(num_layers) * static_cast<size_t>(num_experts), -1) {
         if (num_slots <= 0 || num_layers <= 0 || num_experts <= 0) {
             throw std::runtime_error("Qwen4ExpertSlotPool needs positive slots, layers and experts");
         }
@@ -58,8 +57,7 @@ public:
      * for experts that were not resident; their slots count as resident from now on. Throws when the
      * layer routes to more distinct experts than the pool holds.
      */
-    std::vector<Qwen4ExpertLoad> acquire(int layer, const int32_t* ids, int n, int32_t* out_slots,
-                                         bool is_prefill = false) {
+    std::vector<Qwen4ExpertLoad> acquire(int layer, const int32_t* ids, int n, int32_t* out_slots) {
         for (int s : pinned_) slot_pinned_[static_cast<size_t>(s)] = 0;
         pinned_.clear();
         if (layer < 0 || layer >= num_layers_) throw std::runtime_error("Qwen4ExpertSlotPool: layer out of range");
@@ -77,33 +75,22 @@ public:
         schedule_.on_layer(layer);
         std::vector<Qwen4ExpertLoad> loads;
         for (int e : distinct) {
-            const size_t k = key(layer, e);
-            const int s = map_[k];
+            const int s = map_[key(layer, e)];
             if (s < 0) continue;
             ++stats_.hits;
             if (slot_prefetched_[static_cast<size_t>(s)]) {
                 ++stats_.prefetch_hits;
                 slot_prefetched_[static_cast<size_t>(s)] = 0;
-                bump_freq(k, is_prefill ? 1u : 2u);
             } else {
                 ++slot_rehits_[static_cast<size_t>(s)];
-                bump_freq(k, is_prefill ? 1u : 4u);
             }
             touch_and_pin(s);
         }
         for (int e : distinct) {
-            const size_t k = key(layer, e);
-            if (map_[k] >= 0) continue;
+            if (map_[key(layer, e)] >= 0) continue;
             const int s = pick_victim([](int) { return true; });
             if (s < 0) throw std::runtime_error("Qwen4ExpertSlotPool: no unpinned slot left");
             assign(s, layer, e, false);
-            if (!is_prefill) {
-                bump_freq(k, 2u);
-                if (++decode_loads_since_aging_ >= static_cast<uint64_t>(num_slots_) * 4ull) {
-                    decode_loads_since_aging_ = 0;
-                    for (uint32_t& f : usage_freq_) f >>= 1;
-                }
-            }
             touch_and_pin(s);
             ++stats_.misses;
             loads.push_back({s, layer, e});
@@ -155,55 +142,13 @@ private:
         return static_cast<size_t>(layer) * static_cast<size_t>(num_experts_) + static_cast<size_t>(expert);
     }
 
-    void bump_freq(size_t k, uint32_t delta) {
-        constexpr uint32_t kMaxFreq = 1024u;
-        const uint32_t cur = usage_freq_[k];
-        usage_freq_[k] = (cur + delta > kMaxFreq) ? kMaxFreq : (cur + delta);
-    }
-
-    uint32_t slot_score(int i) const {
-        const size_t s = static_cast<size_t>(i);
-        if (slot_prefetched_[s]) return 0u;
-        const int l = slot_layer_[s];
-        const int e = slot_expert_[s];
-        if (l < 0 || e < 0) return 0u;
-        return usage_freq_[key(l, e)];
-    }
-
-    /**
-     * Scan-resistant LFU victim selection:
-     * 1. Empty slots first.
-     * 2. Lowest usage frequency first (so wide prefill scans recycle cold/scan slots instead of
-     *    evicting hot decode experts).
-     * 3. Among tied zero-frequency slots: furthest Belady layer distance first, then oldest touch (LRU).
-     * 4. Among tied positive-frequency slots: oldest touch (LRU).
-     */
     template <typename Extra>
     int pick_victim(Extra extra) const {
-        int victim = -1;
-        uint32_t best_score = std::numeric_limits<uint32_t>::max();
-        uint64_t best_distance = 0;
-        uint64_t best_touch = std::numeric_limits<uint64_t>::max();
-        for (int i = 0; i < num_slots_; ++i) {
-            if (slot_pinned_[static_cast<size_t>(i)] != 0 || !extra(i)) continue;
-            const int layer = slot_layer_[static_cast<size_t>(i)];
-            if (layer < 0) return i;
-            const uint32_t score = slot_score(i);
-            const uint64_t distance = (score == 0u) ? schedule_.distance_to_next_use(layer) : 0ull;
-            const uint64_t touch = slot_touch_[static_cast<size_t>(i)];
-            bool better = victim < 0;
-            if (!better && score != best_score) better = score < best_score;
-            if (!better && score == best_score) {
-                better = distance > best_distance || (distance == best_distance && touch < best_touch);
-            }
-            if (better) {
-                victim = i;
-                best_score = score;
-                best_distance = distance;
-                best_touch = touch;
-            }
-        }
-        return victim;
+        return select_expert_victim(
+            num_slots_, schedule_, [&](int i) { return slot_layer_[static_cast<size_t>(i)]; },
+            [&](int i) { return slot_touch_[static_cast<size_t>(i)]; },
+            [&](int i) { return slot_rehits_[static_cast<size_t>(i)]; },
+            [&](int i) { return slot_pinned_[static_cast<size_t>(i)] == 0 && extra(i); });
     }
 
     void assign(int slot, int layer, int expert, bool prefetched) {
@@ -234,10 +179,8 @@ private:
     std::vector<uint8_t> slot_pinned_;
     std::vector<uint8_t> slot_prefetched_;
     std::vector<int> map_;
-    std::vector<uint32_t> usage_freq_;
     std::vector<int> pinned_;
     uint64_t clock_ = 0;
-    uint64_t decode_loads_since_aging_ = 0;
     LayerScheduleTracker schedule_;
     Stats stats_;
 };
