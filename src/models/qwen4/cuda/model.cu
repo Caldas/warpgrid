@@ -665,9 +665,9 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
         }
         xstream.mapped = integrated != 0;
         // On integrated/unified-memory GPUs (e.g., Jetson Orin Nano), prefer the single-pool
-        // zero-copy NVMe expert streamer for NVFP4 checkpoints instead of 3-tier VRAM+RAM/CPU
-        // staging (which duplicates memory). Passing --ram-budget or a Q3_G32 checkpoint opts into 3-tier.
-        stream_experts = (integrated != 0) && !checkpoint_moe_q3 && (ram_budget_gb <= 0.0) &&
+        // zero-copy NVMe expert streamer (supports both NVFP4 and Q3_G32_SYM_FP8) instead of
+        // 3-tier VRAM+RAM/CPU staging (which duplicates memory). Passing --ram-budget opts into 3-tier.
+        stream_experts = (integrated != 0) && (ram_budget_gb <= 0.0) &&
             qwen4_should_stream_experts(true, tp_size, hybrid_moe, no_hybrid_moe, file_bytes, avail);
         if (stream_experts) {
             if (tp_size != 1) throw std::runtime_error("Qwen4 expert streaming needs tp_size 1");
@@ -1648,10 +1648,10 @@ void Qwen4Model::setup_expert_stream() {
     const int K = cfg.num_experts_per_tok;
     const int D = cfg.hidden_size;
     const int inter = cfg.moe_intermediate_size;
-    xs.gate_w_one = (size_t)inter * (D / 2);
-    xs.gate_sc_one = (size_t)inter * (D / 16);
-    xs.down_w_one = (size_t)D * (inter / 2);
-    xs.down_sc_one = (size_t)D * (inter / 16);
+    xs.gate_w_one = checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 8u * 3u)) : ((size_t)inter * ((size_t)D / 2u));
+    xs.gate_sc_one = checkpoint_moe_q3 ? ((size_t)inter * ((size_t)D / 32u)) : ((size_t)inter * ((size_t)D / 16u));
+    xs.down_w_one = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 8u * 3u)) : ((size_t)D * ((size_t)inter / 2u));
+    xs.down_sc_one = checkpoint_moe_q3 ? ((size_t)D * ((size_t)inter / 32u)) : ((size_t)D * ((size_t)inter / 16u));
     xs.expert_bytes = 2 * (xs.gate_w_one + xs.gate_sc_one) + xs.down_w_one + xs.down_sc_one + 3 * sizeof(float);
     xs.num_experts = E;
     if (xs.mapped) stream_direct_io = false;
@@ -1662,9 +1662,14 @@ void Qwen4Model::setup_expert_stream() {
 
     // Pre-resolve all expert tensor file slices and preload all 30k global scales (120 KiB) once at load
     // so runtime expert misses do zero string allocations, zero map lookups, and zero 4-byte scale reads.
-    static const char* const kPartsInit[6] = {".gate_proj.weight", ".gate_proj.weight_scale", ".up_proj.weight",
-                                              ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
-    static const char* const kScalesInit[3] = {".gate_proj.weight_scale_2", ".up_proj.weight_scale_2", ".down_proj.weight_scale_2"};
+    static const char* const kPartsNvfp4[6] = {".gate_proj.weight", ".gate_proj.weight_scale", ".up_proj.weight",
+                                               ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
+    static const char* const kPartsQ3[6] = {".gate_proj.weight_q3", ".gate_proj.weight_q3_scale", ".up_proj.weight_q3",
+                                            ".up_proj.weight_q3_scale", ".down_proj.weight_q3", ".down_proj.weight_q3_scale"};
+    static const char* const kScalesNvfp4[3] = {".gate_proj.weight_scale_2", ".up_proj.weight_scale_2", ".down_proj.weight_scale_2"};
+    static const char* const kScalesQ3[3] = {".gate_proj.weight_q3_scale_2", ".up_proj.weight_q3_scale_2", ".down_proj.weight_q3_scale_2"};
+    const char* const* kPartsInit = checkpoint_moe_q3 ? kPartsQ3 : kPartsNvfp4;
+    const char* const* kScalesInit = checkpoint_moe_q3 ? kScalesQ3 : kScalesNvfp4;
     const size_t total_experts = (size_t)L * (size_t)E;
     xs.expert_slices.resize(total_experts);
     xs.expert_gs.resize(total_experts);
@@ -1759,8 +1764,11 @@ void Qwen4Model::read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool pr
     auto& xs = xstream;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t sizes[6] = {xs.gate_w_one, xs.gate_sc_one, xs.gate_w_one, xs.gate_sc_one, xs.down_w_one, xs.down_sc_one};
-    static const char* const kParts[6] = {".gate_proj.weight", ".gate_proj.weight_scale", ".up_proj.weight",
-                                          ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
+    static const char* const kPartsNvfp4[6] = {".gate_proj.weight", ".gate_proj.weight_scale", ".up_proj.weight",
+                                               ".up_proj.weight_scale", ".down_proj.weight", ".down_proj.weight_scale"};
+    static const char* const kPartsQ3[6] = {".gate_proj.weight_q3", ".gate_proj.weight_q3_scale", ".up_proj.weight_q3",
+                                            ".up_proj.weight_q3_scale", ".down_proj.weight_q3", ".down_proj.weight_q3_scale"};
+    const char* const* kParts = checkpoint_moe_q3 ? kPartsQ3 : kPartsNvfp4;
     uint8_t* const dev[6] = {xs.d_wg, xs.d_wg_sc, xs.d_wu, xs.d_wu_sc, xs.d_wd, xs.d_wd_sc};
     float* const dev_gs[3] = {xs.d_gg, xs.d_gu, xs.d_gd};
     const size_t step = xs.mapped ? loads.size() : (size_t)xs.stage_experts;
@@ -1939,7 +1947,14 @@ void Qwen4Model::stream_moe(int layer, int T) {
         Q4_CUDA_CHECK(cudaMemcpyAsync(xs.h_spec, xs.d_spec, sizeof(int32_t) * n, cudaMemcpyDeviceToHost, stream));
         Q4_CUDA_CHECK(cudaEventRecord(xs.spec_ev, stream));
     }
-    if (T >= (num_sms >= 128 ? 16 : 32)) {
+    if (checkpoint_moe_q3) {
+        launch_qwen4_moe_q3_resident(
+            d_mixed, xs.d_slots, d_topk_weights,
+            xs.d_wg, xs.d_wg_sc, xs.d_gg,
+            xs.d_wu, xs.d_wu_sc, xs.d_gu,
+            xs.d_wd, xs.d_wd_sc, xs.d_gd,
+            d_moe_act, d_sub_out, T, D, inter, K, stream, 0, xs.slots);
+    } else if (T >= (num_sms >= 128 ? 16 : 32)) {
         launch_qwen4_moe_nvfp4_prefill(
             d_mixed, xs.d_slots, d_topk_weights,
             xs.d_wg, xs.d_wg_sc, xs.d_gg,

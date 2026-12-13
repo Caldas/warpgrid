@@ -17,6 +17,7 @@
 | **Opt 1** | `062d40b` | Persistent `Qwen4StreamIoPool`, pre-resolved expert slices + preloaded 120 KiB global scales, `O_DIRECT=no` default on UMA | 5/6* | 599.4 | 286.24 | 6587 | 1.23 | 1.18 | 1.62 | 7.7 / 0.97 tok/s / 224.3s | **KEPT** (-93.1s, +8.4% decode) |
 | **Opt 2** | `1869fe1` | Pure scan-resistant LFU eviction in `Qwen4ExpertSlotPool` | 6/6 | 609.0 | 286.19 | 6575 | 1.31 | 1.04 | 0.98 | 6.7 / **0.63** tok/s / 254.8s | **REVERTED** (`4963792` — LFU staleness hurt `needle_2k`) |
 | **Round 1b** | `b05d7d6` | Synced `main` (`b5969cc`), removed duplicate `max_chunk=32` clamp → **`max_chunk=512`**, freed 64 MiB `d_nvfp4_dequant_scratch`, LBA-sorted expert I/O | 5/6† | **427.8** | **118.12** | 6592 | **1.33** | 0.90 | 1.23 | **41.6** / 0.96 tok/s / **87.2s** | **KEPT** (-264.7s vs baseline, **-60% NVMe**, **5.4x prefill**) |
+| **Round 2** | `fa00bb2` | Default `io_threads=16`, 2-queue scan-resistant LRU eviction with aging (`is_prefill` flag), `tool` turn 2 `reasoning_effort=low` | 5/6* | 444.3 | **109.35** | 6634 | **1.36** | 1.03 | 0.88 | 38.9 / 0.71 tok/s / 108.7s | **KEPT** (**-8.8 GiB NVMe** vs R1b, `tool` PASS, faster prefill across gates; NVFP4 decode at NVMe physics ceiling) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -59,4 +60,8 @@
 - Released `d_nvfp4_dequant_scratch` (64 MiB) after `lm_head` chunk-quantization when `!dense_nvfp4_prequant`.
 - Removed duplicate `max_chunk = std::min(max_chunk, 32)` clamp so `max_batch_tokens = 512` activated cleanly.
 - Sorted `FastJob`s in `read_experts()` by `(shard_idx, file_offset)`.
-- Result: `needle_2k` TTFT dropped **202.3s → 31.0s (6.5x)**, NVMe traffic dropped **174.0 → 36.6 GiB (4.75x)**, total eval wall dropped **599.4s → 427.8s**.
+### Round 2 (`fa00bb2`)
+- Raised default `io_threads` from `8` → `16` based on NVMe queue-depth sweep.
+- Implemented 2-queue scan-resistant LRU eviction with `age_rehits_after_load` (prefill hits/misses stay in cold queue; decode hits promote to LRU protected queue without LFU staleness).
+- Reduced total NVMe reads further (`118.12 → 109.35 GiB`, `-7.4%`) and improved prefill on `math`/`code`/`tool`/`determinism`, with `tool` passing cleanly. NVFP4 decode plateaued at the NVMe bandwidth ceiling (`~1.0–1.36 tok/s`).
+
