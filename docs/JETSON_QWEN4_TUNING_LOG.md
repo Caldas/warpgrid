@@ -19,7 +19,8 @@
 | **Round 1b** | `b05d7d6` | Synced `main` (`b5969cc`), removed duplicate `max_chunk=32` clamp → **`max_chunk=512`**, freed 64 MiB `d_nvfp4_dequant_scratch`, LBA-sorted expert I/O | 5/6† | **427.8** | **118.12** | 6592 | **1.33** | 0.90 | 1.23 | **41.6** / 0.96 tok/s / **87.2s** | **KEPT** (-264.7s vs baseline, **-60% NVMe**, **5.4x prefill**) |
 | **Round 2** | `fa00bb2` | Default `io_threads=16`, 2-queue scan-resistant LRU eviction with aging (`is_prefill` flag), `tool` turn 2 `reasoning_effort=low` | 5/6* | 444.3 | **109.35** | 6634 | **1.36** | 1.03 | 0.88 | 38.9 / 0.71 tok/s / 108.7s | **KEPT** (**-8.8 GiB NVMe** vs R1b, `tool` PASS, faster prefill across gates; NVFP4 decode at NVMe physics ceiling) |
 | **Round 3 (Q3)** | `d95b980` | `Q3_G32_SYM_FP8` streaming support in `Qwen4ExpertStream` (`3333` slots = 83.3/layer, 5.63s load) + `Qwen4-35B-A3B-Q3` | **6/6** | **389.0** | **67.67** | **6415** | **1.47** | **1.60** | 0.83 | 11.0 / **1.26** tok/s / 160.5s | **KEPT** (**6/6 PASS**, **-77% NVMe** vs baseline, **1.54 med / 2.03 peak tok/s** decode; next bottleneck: ungrouped Q3 prefill) |
-| **Round 4 (Q3)** | `4baf811` | Grouped `BM=8` `launch_qwen4_moe_q3_prefill` kernels + clean `tool_calls` decode metric | **6/6** | **344.8** | 68.56 | 6450 | **1.67** | **1.95** | 1.11 | **16.8** / 1.20 tok/s / **127.8s** | **KEPT** (**2.01x total wall speedup vs baseline**, **-44.2s vs R3**, **1.41 mean / 1.95 code tok/s**) |
+| **Round 4 (Q3)** | `4baf811` | Grouped `BM=8` `launch_qwen4_moe_q3_prefill` kernels + clean `tool_calls` decode metric | **6/6** | 344.8 | 68.56 | 6450 | **1.67** | **1.95** | 1.11 | 16.8 / 1.20 tok/s / 127.8s | **KEPT** (**2.01x total wall speedup vs baseline**, **-44.2s vs R3**, **1.41 mean / 1.95 code tok/s**) |
+| **Round 5 (Q3)** | `d1c4241` | **BF16 WMMA Tensor Core** `qwen4_moe_q3_{gate_up,down}_wmma_kernel` prefill | **6/6** | **272.7** | **68.21** | 6508 | 1.33 | 1.85 | **1.15** | **62.7** / **1.29** tok/s / **62.4s** | **KEPT — FINAL** (**2.54x total wall**, **11.0x prefill**, **-77% NVMe**, **6/6 PASS**; NVMe-bound plateau reached) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -74,6 +75,13 @@
 ### Round 4 (`4baf811`)
 - Added `launch_qwen4_moe_q3_prefill` (`qwen4_moe_q3_prefill_gate_up_kernel<8>` + `qwen4_moe_q3_prefill_down_kernel<8>`) reusing the deterministic `count_experts`/`prefix_sum`/`scatter_route`/`gather_x`/`scatter_add` pipeline.
 - Result: **6/6 PASS**, total eval wall dropped **389.0s → 344.8s (-44.2s, 2.01x faster than baseline 692.5s)**, `needle_2k` prefill jumped `11.0 → 16.8 tok/s` (`-32.7s`), `math` decode hit **1.67 tok/s** and `code` decode hit **1.95 tok/s** (mean **1.41 tok/s** across all 6 gates, **68.56 GiB** NVMe).
+
+### Round 5 (`d1c4241`) — Final Plateau
+- Profiling 512-token Q3 prefill showed 25.55s GPU compute vs 5.60s NVMe I/O (82% scalar CUDA core compute).
+- Implemented BF16 Tensor Core `wmma::mma_sync` Q3 prefill kernels (`qwen4_moe_q3_gate_up_wmma_kernel` + `qwen4_moe_q3_down_wmma_kernel` with `q4_dequant_16_q3_to_bf16_vec` in shared memory).
+- Result: **6/6 PASS**, `needle_2k` prefill surged **16.8 → 62.7 tok/s (3.7x vs R4, 11.0x vs baseline)**, `needle_2k` wall dropped **127.8s → 62.4s**, total eval wall dropped **344.8s → 272.7s (-72.1s, 2.54x faster than baseline 692.5s)**, **68.21 GiB** NVMe (**4.32x less I/O**).
+- Stopping point: both prefill (~1.13 GB/s NVMe + Tensor Cores) and decode (1.28–1.95 tok/s, 83.3/256 experts resident in 4 GiB) are now bounded by the Jetson Orin Nano's physical NVMe bandwidth and 8 GB unified memory without sacrificing output quality.
+
 
 
 
