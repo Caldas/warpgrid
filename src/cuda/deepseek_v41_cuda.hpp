@@ -1,5 +1,6 @@
 #pragma once
 #include "../deepseek_config.hpp"
+#include "../ds_cold_moe.hpp"
 #include "../engram.hpp"
 #include "../gguf.hpp"
 #include "../model_backend.hpp"
@@ -19,6 +20,7 @@ struct DeepSeekV41Model : public ModelBackend {
     int tp_rank = 0;
     std::string tp_master = "127.0.0.1:29500";
     std::string rank_cache_dir;
+    DsColdMoeConfig cold_moe;
     float router_top_p = 1.0f;
     int router_min_k = 0;
 
@@ -37,6 +39,7 @@ struct DeepSeekV41Model : public ModelBackend {
     SlotPrefixCacheInfo slot_prefix_cache_info() const override;
     bool supports_slot_state_spill() const override;
     uint64_t slot_state_fingerprint() const override;
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const override;
     RuntimeProfile runtime_profile() const override;
     bool export_slot_state(int slot_id, int valid_len, std::vector<uint8_t>& out) override;
     bool import_slot_state(int slot_id, int valid_len, const std::vector<uint8_t>& in) override;

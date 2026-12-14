@@ -15,6 +15,8 @@
 
 namespace ink {
 
+struct ColdMoeMetrics;
+
 class Qwen4Model {
 public:
     struct Impl;
@@ -84,6 +86,7 @@ public:
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
     void fill_runtime_profile(RuntimeProfile& p) const;
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     bool supports_ragged_prefill() const;
     int  max_dspark_slots() const;
     bool nvme_ple_enabled() const;
@@ -92,6 +95,8 @@ public:
     bool cold_depth_first_enabled() const;
     int  prefill_mega_chunk_size() const;
     void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
+    bool next_forward_is_prefill = false;
+    void set_next_forward_is_prefill(bool pf) { next_forward_is_prefill = pf; }
 
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
