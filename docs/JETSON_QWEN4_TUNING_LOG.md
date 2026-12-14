@@ -29,6 +29,10 @@
 | **Round 8 (Q3)** | `29f4854` | Prompt-Lookup N-gram speculative decoding (`WARPGRID_Q4_PLD_K=4`) on top of R10 | 6/6 | 151.6 | 88.60* | 6466 | 3.44 | 3.74 | 4.43 | 52.4 / 4.30 tok/s / 34.2s | **REVERTED** (0.82x decode vs R10: 450 MiB SSM verify snaps shrunk expert pool by ~370 slots + rejected drafts loaded extra experts) |
 | **Round 11a (Q2)** | `80200e0` | `Q2_G32_SYM_FP8` (2.25 bpw, 4,769 slots = 46.6% resident) + `skip_miss_w=0.14` + R9 + R10 | 3/6 | 95.3 | 19.55 | 6412 | 6.40 | FAIL | 6.38 | 83.0 / FAIL / 26.0s | **REVERTED** (`6.33 tok/s` mean decode, but failed `code`, `tool`, `needle_2k`) |
 | **Round 11b (Q2)** | `80200e0` | `Q2_G32_SYM_FP8` full top-8 (`skip_miss_w=0.0`, no skipping) + R9 + R10 | 3/6 | 111.8 | 25.69 | 6359 | FAIL | FAIL | 5.41 | 97.2 / 5.16 tok/s / 25.1s | **REVERTED** (`4.95 tok/s`, but 2.25 bpw degraded `math`, `code`, `tool`; Q3 + R6b + R9 + R10 remains champion) |
+| **Round 12a (Mix)** | `v3` | **Dual-pool mixed `Q3+Q2_G32` (`0-3,36-39`: 8 Q3 + 32 Q2, 3,847–4,455 slots)** + R6b + R9 + R10 | **6/6** | **100.6** | **32.41** | 6439 | **6.12** | **6.24** | **6.07** | **87.2** / **5.76** tok/s / **24.5s** | **KEPT (NEW CHAMPION)** (**6.03 mean / 6.05 med tok/s [+28.6% vs R10, 4.71x vs R5]**, **6.88x wall vs baseline**, **-59.6% NVMe vs R10**, **6/6 PASS**) |
+| **Round 12b (Mix)** | `v3` | Dual-pool mixed `Q3+Q2_G32` (`0-1,38-39`: 4 Q3 + 36 Q2) + R6b + R9 + R10 | 3/6 | 105.7 | 28.65 | 6243 | FAIL | FAIL | 6.16 | 83.9 / FAIL / 26.1s | **REJECTED** (`6.20 tok/s`, but dropping L2–L3 broke `math`, `code`, `needle_2k`) |
+| **Round 12c (Mix)** | `v3` | Dual-pool mixed `Q3+Q2_G32` (`0-3,38-39`: 6 Q3 + 34 Q2) + R6b + R9 + R10 | 4/6 | 86.5 | 27.27 | 6301 | 6.23 | FAIL | 6.08 | 86.0 / 5.80 tok/s / 24.7s | **REJECTED** (`6.11 tok/s`; keeping L0–L3 fixed `math`+`needle_2k`, but dropping L36–L37 broke `code`+`tool`) |
+| **Round 12d (Mix)** | `v3` | Dual-pool mixed `Q3+Q2_G32` (`0-5,34-39`: 12 Q3 + 28 Q2) + R6b + R9 + R10 | **6/6** | **112.2** | 39.30 | **6222** | 6.05 | 6.14 | 5.83 | 80.8 / 5.64 tok/s / 25.7s | **VALIDATED ALT** (`5.57 mean / 5.74 med tok/s`, **6/6 PASS**, extra Q3 margin if needed) |
 
 \* *In Baseline and Opt 1, `determinism` produced two semantically identical correct answers (`red, green, and blue`) differing only in markdown bold formatting.*  
 † *In Round 1b, `determinism` passed bit-identically; `tool` turn 2 emitted a second valid `bash` tool call instead of prose under `reasoning_effort="off"`.*
@@ -102,6 +106,19 @@ Tested all 6 follow-up optimization proposals systematically on top of PR #92 (`
 - **Round 10 — Zero-Dependency Linux `io_uring` (`IORING_OP_READV`) — KEPT (NEW CHAMPION):** Direct `<linux/io_uring.h>` ring submits the entire expert miss batch in 1 `io_uring_enter` syscall, eliminating 16-thread pool wakeups/futex contention. Hit **`4.69 tok/s` mean decode (`4.93` median, `5.33` code, `5.10` math)** — **3.66x vs PR #92 Round 5**, **`126.5 s` total wall (5.47x vs original baseline)**, **`6327 MiB` peak RSS**, **6/6 PASS**.
 - **Round 8 — Prompt-Lookup N-gram Speculative Decoding (`WARPGRID_Q4_PLD_K=4`) — REVERTED:** Exact SSM+PLE rollback passed **6/6**, but regressed decode `4.69 -> 3.83 tok/s` (`126.5 -> 151.6 s`) because 30-layer SSM verify snapshots consumed ~450 MiB (~370 fewer expert slots) and rejected drafts loaded extra experts. (Requires a dedicated lightweight neural draft model such as DFlash2 with >2.5 accepted tokens/step to pay for the snapshot RAM.)
 - **Round 11 — `Q2_G32_SYM_FP8` (2.25 bpw, 4,769 slots = 46.6% resident) — REVERTED:** Reached `6.33 tok/s` (`95.3 s`, `19.55 GiB` NVMe) with skipping and `4.95 tok/s` (`111.8 s`) with full top-8 (`skip_miss_w=0.0`), but failed **3/6 quality gates** in both configs (`code` syntax corruption, `tool` missed call, `math` wrong answer in full top-8). Reverted Q2 kernels; `Q3_G32_SYM_FP8` + R6b + R9 + R10 remains the quality-preserving champion (**6/6 PASS, `4.69 tok/s` mean / `5.33` code, `126.5 s` wall**).
+
+---
+
+## v3 Optimization Campaign (`feat/jetson-qwen4-v3-optimizations`, Round 12+)
+
+- **Round 12 — Dual-Pool Per-Layer Mixed `Q3+Q2_G32` Streaming (`0-3,36-39`: 8 Q3 + 32 Q2) — KEPT (NEW CHAMPION):**
+  - Added per-layer format detection (`NVFP4` / `Q3_G32` / `Q2_G32`) and a dual-pool memory planner (`qwen4_plan_mixed_expert_stream`) that partitions available host-mapped UMA memory into separate Q3 (`1.22 MiB/slot`) and Q2 (`0.84 MiB/slot`) pools with equal slots-per-layer coverage (`~96.2 slots/layer` vs `83.3` pure Q3, `single_dma=yes(10240/10240)`, `io_uring=yes`), eliminating the 30.8% RAM waste a single-stride pool would incur while reusing the pure Q3 and Q2 CUDA/WMMA kernels per layer with zero branching overhead.
+  - Added `scripts/qwen4/make_mixed_q3q2_dir.py` to assemble zero-copy symlinked mixed checkpoints from existing Q3 and Q2 directories in <1 second.
+  - **Empirical sensitivity sweep (Pareto frontier):**
+    - `0-1,38-39` (4 Q3 + 36 Q2): `6.20 tok/s`, **3/6 FAIL** (`math`, `code`, `needle_2k` failed — first full-attention layer L3 needs Q3).
+    - `0-3,38-39` (6 Q3 + 34 Q2): `6.11 tok/s`, **4/6 FAIL** (keeping L0–L3 fixed `math` and `needle_2k`, but dropping L36–L37 broke `code` and `tool`).
+    - **`0-3,36-39` (8 Q3 + 32 Q2 — NEW CHAMPION):** **`6.03 tok/s` mean decode (`6.05` median, `6.24` code, `6.12` math, `6.07` utf8)**, **`87.2 tok/s` `needle_2k` prefill**, **`100.6 s` total 6-gate wall (6.88x vs original baseline, +28.6% decode vs R10)**, **`32.41 GiB` NVMe (-59.6% vs R10)**, `6439 MiB` peak RSS, **6/6 PASS** (9/9 code unit tests, exact bash tool call, 2/2 needles, bit-identical determinism).
+    - `0-5,34-39` (12 Q3 + 28 Q2): `5.57 tok/s` mean (`5.74` median), `112.2 s` wall, `39.30 GiB` NVMe, `6222 MiB` peak RSS, **6/6 PASS** (validated higher-margin fallback).
 
 
 

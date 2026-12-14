@@ -206,22 +206,9 @@ struct Qwen4ContiguousExpert {
     bool valid = false;
 };
 
-struct Qwen4ExpertStream {
+struct Qwen4ExpertPoolBufs {
     std::unique_ptr<Qwen4ExpertSlotPool> pool;
-    std::unique_ptr<Qwen4StreamIoPool> io_pool;
-#ifdef __linux__
-    std::unique_ptr<Qwen4IoUringReader> io_ring;
-#endif
-    std::vector<std::array<SafetensorsFile::ResolvedSlice, 6>> expert_slices;
-    std::vector<Qwen4ContiguousExpert> expert_contig;
-    std::vector<std::array<float, 3>> expert_gs;
-    int num_experts = 0;
     int slots = 0;
-    bool mapped = false;
-    bool prefetch = false;
-    bool single_dma = true;
-    bool use_io_uring = false;
-    int io_threads = 16;
     size_t gate_w_one = 0;
     size_t gate_sc_one = 0;
     size_t down_w_one = 0;
@@ -246,6 +233,24 @@ struct Qwen4ExpertStream {
     float* d_gu = nullptr;
     float* d_gd = nullptr;
     uint8_t* h_stage = nullptr;
+};
+
+struct Qwen4ExpertStream {
+    Qwen4ExpertPoolBufs primary; // Q3_G32 or NVFP4 pool
+    Qwen4ExpertPoolBufs q2;      // Q2_G32 pool (active for pure Q2 or mixed Q3+Q2)
+    std::unique_ptr<Qwen4StreamIoPool> io_pool;
+#ifdef __linux__
+    std::unique_ptr<Qwen4IoUringReader> io_ring;
+#endif
+    std::vector<std::array<SafetensorsFile::ResolvedSlice, 6>> expert_slices;
+    std::vector<Qwen4ContiguousExpert> expert_contig;
+    std::vector<std::array<float, 3>> expert_gs;
+    int num_experts = 0;
+    bool mapped = false;
+    bool prefetch = false;
+    bool single_dma = true;
+    bool use_io_uring = false;
+    int io_threads = 16;
     int stage_experts = 0;
     int32_t* h_ids = nullptr;
     float* h_weights = nullptr;
@@ -466,8 +471,13 @@ public:
     bool stream_direct_io = true;
     Qwen4ExpertStream xstream;
 
-    // Low-mem / 3-Tier Hybrid MoE & Q3_G32 runtime state
+    // Low-mem / 3-Tier Hybrid MoE & Q3_G32 / Q2_G32 runtime state
     bool checkpoint_moe_q3 = false;
+    bool checkpoint_moe_q2 = false;
+    bool checkpoint_moe_mixed_q3_q2 = false;
+    int num_q3_layers = 0;
+    int num_q2_layers = 0;
+    std::vector<uint8_t> layer_moe_fmt; // per-layer format: 0=NVFP4, 1=Q3_G32, 2=Q2_G32
     bool dense_nvfp4_prequant = false;
     bool nvme_embed_active = false;
     bool nvme_ple_active = false;
@@ -821,7 +831,7 @@ private:
     void* pinned_alloc(size_t bytes, bool mapped);
     void release_weight(const void* p);
     void setup_expert_stream();
-    void read_experts(const std::vector<Qwen4ExpertLoad>& loads, bool prefetch);
+    void read_experts(Qwen4ExpertPoolBufs& pb, uint8_t fmt, const std::vector<Qwen4ExpertLoad>& loads, bool prefetch);
     void stream_embed(const int32_t* h_tokens, int T);
     void stream_ple(const Qwen4PLEWeights& ple, int slot_id, const int32_t* h_tokens, int T);
     void stream_moe(int layer, int T);

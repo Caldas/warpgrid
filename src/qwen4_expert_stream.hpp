@@ -301,6 +301,88 @@ inline Qwen4StreamPlan qwen4_plan_expert_stream(uint64_t avail_bytes, uint64_t r
     return plan;
 }
 
+/** Dual-pool expert streaming decision for mixed-precision (e.g. per-layer Q3 + Q2) checkpoints. */
+struct Qwen4MixedStreamPlan {
+    bool stream = false;
+    int primary_slots = 0;   // Q3 (or NVFP4) pool slots
+    int secondary_slots = 0; // Q2 pool slots
+};
+
+/**
+ * Partitions available memory between a primary expert pool (e.g. Q3_G32) and a secondary pool
+ * (e.g. Q2_G32) for mixed per-layer MoE checkpoints. Each active pool is guaranteed at least
+ * `num_experts` slots (one full layer) and at most `layers * num_experts` slots, targeting equal
+ * resident-slot-per-layer coverage across both formats.
+ */
+inline Qwen4MixedStreamPlan qwen4_plan_mixed_expert_stream(
+    uint64_t avail_bytes, uint64_t resident_bytes,
+    uint64_t primary_expert_bytes, int primary_layers,
+    uint64_t secondary_expert_bytes, int secondary_layers,
+    int num_experts, int force, double pool_gb) {
+    Qwen4MixedStreamPlan plan;
+    if (force < 0 || num_experts <= 0) return plan;
+    if (secondary_layers <= 0) {
+        auto p = qwen4_plan_expert_stream(avail_bytes, resident_bytes, primary_expert_bytes,
+                                          primary_layers, num_experts, force, pool_gb);
+        plan.stream = p.stream;
+        plan.primary_slots = p.slots;
+        return plan;
+    }
+    if (primary_layers <= 0) {
+        auto s = qwen4_plan_expert_stream(avail_bytes, resident_bytes, secondary_expert_bytes,
+                                          secondary_layers, num_experts, force, pool_gb);
+        plan.stream = s.stream;
+        plan.secondary_slots = s.slots;
+        return plan;
+    }
+    if (primary_expert_bytes == 0 || secondary_expert_bytes == 0) return plan;
+
+    const uint64_t all_primary = static_cast<uint64_t>(primary_layers) * static_cast<uint64_t>(num_experts);
+    const uint64_t all_secondary = static_cast<uint64_t>(secondary_layers) * static_cast<uint64_t>(num_experts);
+    const uint64_t needed = resident_bytes + all_primary * primary_expert_bytes +
+                            all_secondary * secondary_expert_bytes + kQwen4StreamReserveBytes;
+    if (force == 0 && needed <= avail_bytes) return plan;
+
+    uint64_t pool_bytes = 0;
+    if (avail_bytes > resident_bytes + kQwen4StreamReserveBytes) {
+        pool_bytes = avail_bytes - resident_bytes - kQwen4StreamReserveBytes;
+    }
+    if (pool_gb > 0.0) {
+        pool_bytes = std::min(pool_bytes, static_cast<uint64_t>(pool_gb * static_cast<double>(1ull << 30)));
+    }
+
+    const uint64_t min_p_bytes = static_cast<uint64_t>(num_experts) * primary_expert_bytes;
+    const uint64_t min_s_bytes = static_cast<uint64_t>(num_experts) * secondary_expert_bytes;
+    if (pool_bytes < min_p_bytes + min_s_bytes) {
+        throw std::runtime_error("Qwen4 mixed expert streaming: the pool cannot hold one layer per format");
+    }
+
+    // Target equal slots-per-layer coverage across both pools:
+    //   p_slots / primary_layers ~= s_slots / secondary_layers
+    const double weighted_denom = static_cast<double>(primary_layers) * static_cast<double>(primary_expert_bytes) +
+                                  static_cast<double>(secondary_layers) * static_cast<double>(secondary_expert_bytes);
+    const double target_per_layer = static_cast<double>(pool_bytes) / weighted_denom;
+    uint64_t p_slots = static_cast<uint64_t>(target_per_layer * static_cast<double>(primary_layers));
+    p_slots = std::max<uint64_t>(p_slots, static_cast<uint64_t>(num_experts));
+    p_slots = std::min<uint64_t>(p_slots, all_primary);
+    const uint64_t max_p_for_min_s = (pool_bytes - min_s_bytes) / primary_expert_bytes;
+    p_slots = std::min<uint64_t>(p_slots, max_p_for_min_s);
+
+    uint64_t rem_bytes = pool_bytes - p_slots * primary_expert_bytes;
+    uint64_t s_slots = std::min<uint64_t>(rem_bytes / secondary_expert_bytes, all_secondary);
+
+    // If secondary hit its full-residency cap, give leftover bytes back to primary.
+    if (s_slots == all_secondary && p_slots < all_primary) {
+        const uint64_t leftover = pool_bytes - s_slots * secondary_expert_bytes;
+        p_slots = std::min<uint64_t>(leftover / primary_expert_bytes, all_primary);
+    }
+
+    plan.stream = true;
+    plan.primary_slots = static_cast<int>(p_slots);
+    plan.secondary_slots = static_cast<int>(s_slots);
+    return plan;
+}
+
 /**
  * Whether Qwen4 experts stream from storage at load: never with no_hybrid, always with hybrid, and
  * otherwise only on an integrated GPU with tp_size 1 when the checkpoint plus the reserve exceeds the

@@ -4560,6 +4560,39 @@ static void test_qwen4_expert_stream_plan_and_ple_history() {
     EXPECT_EQ(hist[1], (int64_t)5);
     ink::qwen4_ple_advance_hist(hist, single, 0);
     EXPECT_EQ(hist[1], (int64_t)5);
+
+    // Mixed Q3 + Q2 dual-pool planner
+    const uint64_t q3_one = 1277964ull;
+    const uint64_t q2_one = 884748ull;
+    auto pure_q3 = ink::qwen4_plan_mixed_expert_stream(4500ull << 20, 0, q3_one, 40, q2_one, 0, 256, 1, 0.0);
+    EXPECT_TRUE(pure_q3.stream);
+    EXPECT_EQ(pure_q3.secondary_slots, 0);
+    EXPECT_TRUE(pure_q3.primary_slots > 3000);
+    auto pure_q2 = ink::qwen4_plan_mixed_expert_stream(4500ull << 20, 0, q3_one, 0, q2_one, 40, 256, 1, 0.0);
+    EXPECT_TRUE(pure_q2.stream);
+    EXPECT_EQ(pure_q2.primary_slots, 0);
+    EXPECT_TRUE(pure_q2.secondary_slots > pure_q3.primary_slots);
+    // 12 Q3 layers + 28 Q2 layers in ~4.0 GiB: both pools >= 256, total slots > pure Q3, fits budget
+    const uint64_t avail_45 = 4500ull << 20;
+    const uint64_t pool_budget = avail_45 - ink::kQwen4StreamReserveBytes;
+    auto mix = ink::qwen4_plan_mixed_expert_stream(avail_45, 0, q3_one, 12, q2_one, 28, 256, 1, 0.0);
+    EXPECT_TRUE(mix.stream);
+    EXPECT_TRUE(mix.primary_slots >= 256);
+    EXPECT_TRUE(mix.secondary_slots >= 256);
+    EXPECT_TRUE(mix.primary_slots + mix.secondary_slots > pure_q3.primary_slots);
+    EXPECT_TRUE((uint64_t)mix.primary_slots * q3_one + (uint64_t)mix.secondary_slots * q2_one <= pool_budget);
+    // Edge case: 1 Q3 layer + 39 Q2 layers clamps primary to 256 (full layer)
+    auto mix_1 = ink::qwen4_plan_mixed_expert_stream(avail_45, 0, q3_one, 1, q2_one, 39, 256, 1, 0.0);
+    EXPECT_EQ(mix_1.primary_slots, 256);
+    EXPECT_TRUE(mix_1.secondary_slots >= 256);
+    // Under-budget throws
+    bool mix_threw = false;
+    try {
+        ink::qwen4_plan_mixed_expert_stream(1 * GiB, 0, q3_one, 12, q2_one, 28, 256, 1, 0.4);
+    } catch (const std::runtime_error&) {
+        mix_threw = true;
+    }
+    EXPECT_TRUE(mix_threw);
 }
 
 static void test_schedule_aware_eviction_rereads_less_than_lru_on_inkling_loop() {
