@@ -1,3 +1,4 @@
+#include "telemetry.hpp"
 #include "models/qwen4/cuda/model.hpp"
 #include "runtime_profile.hpp"
 #include "memory_budget.hpp"
@@ -2212,6 +2213,10 @@ void Qwen4Model::stream_moe(int layer, int T) {
         Qwen4ExpertPoolBufs& next_pb = (next_fmt == 2) ? xs.q2 : xs.primary;
         read_experts(next_pb, next_fmt, next_pb.pool->prefetch(layer + 1, xs.h_spec, n, n), true);
     }
+}
+
+void Qwen4Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    if (tier_mgr.active()) cm.set_tier_stats(tier_mgr.stats());
 }
 
 void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {

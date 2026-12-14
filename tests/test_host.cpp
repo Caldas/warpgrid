@@ -108,10 +108,14 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #endif
 #include "../src/auth.hpp"
 #include "../src/bf16x.hpp"
+#include "../src/ds_cold_moe.hpp"
+#include "../src/ds_slot_state_format.hpp"
 #include "models/inkling/config.hpp"
 #include "models/qwen4/config.hpp"
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
+#include "models/ergo/hot_experts.hpp"
+#include "models/ergo/cuda/cpu_expert.hpp"
 #include "../src/dashboard_html.hpp"
 #include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
@@ -123,7 +127,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "../src/rank_cache.hpp"
 #include "../src/ds_tp_comm.hpp"
 #include "../src/storage_preflight.hpp"
+#include "../src/cold_moe_cache.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "../src/tier_policy.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/memory_budget.hpp"
 #include "../src/expert_eviction.hpp"
@@ -3995,6 +4001,514 @@ static void test_metal_smallbox_memory_planner_and_lru() {
     lfu.invalidate_slot_range(0, 2);
     lfu.prepare_batch(5, chk_l5, 2, slots, misses);
     EXPECT_EQ(misses.size(), 2u);
+}
+
+static void test_metal_cold_expert_lru_prefill_does_not_pollute() {
+    ink::MetalColdExpertLru lru;
+    lru.init(8);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+
+    int32_t hot[4] = {1, 2, 3, 4};
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 4u);
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t cold_a[4] = {5, 6, 7, 8};
+    lru.prepare_batch(0, cold_a, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+    lru.prepare_batch(0, cold_a, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t cold_b[4] = {9, 10, 11, 12};
+    lru.prepare_batch(0, cold_b, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+
+    lru.prepare_batch(0, hot, 4, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Alternating disjoint 2-expert prefill batches rotate across all 4 prefill slots instead of thrashing 2 slots.
+    ink::MetalColdExpertLru rot;
+    rot.init(4);
+    int32_t p_init[4] = {10, 11, 12, 13};
+    rot.prepare_batch(0, p_init, 4, slots, misses, false);
+    EXPECT_EQ(misses.size(), 4u);
+    int32_t p_a[2] = {20, 21};
+    rot.prepare_batch(0, p_a, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    int32_t p_b[2] = {22, 23};
+    rot.prepare_batch(0, p_b, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    // Both p_a and p_b now fit in the 4-slot pool without evicting each other.
+    rot.prepare_batch(0, p_a, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+    rot.prepare_batch(0, p_b, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Streamed prefill populate_contiguous(..., false) stays below decode-learned slots.
+    ink::MetalColdExpertLru stream_lru;
+    stream_lru.init(4);
+    stream_lru.populate_contiguous(0, 0, 4, false);
+    int32_t dec_hot[2] = {0, 1};
+    stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+    int32_t pf_new[2] = {8, 9};
+    stream_lru.prepare_batch(0, pf_new, 2, slots, misses, false);
+    EXPECT_EQ(misses.size(), 2u);
+    // Decode-learned experts {0, 1} survive; streamed-only {2, 3} were evicted.
+    stream_lru.prepare_batch(0, dec_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Relocating a hot decode expert via populate_contiguous(..., false) preserves its decode priority.
+    ink::MetalColdExpertLru reloc;
+    reloc.init(6);
+    int32_t seed_other[4] = {10, 11, 12, 13};
+    reloc.prepare_batch(1, seed_other, 4, slots, misses, true); // occupies slots 0..3
+    int32_t hot_l0[1] = {2};
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);     // occupies slot 4 (outside 0..3)
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);     // freq=2
+    reloc.populate_contiguous(0, 0, 4, false);                  // relocates (0,2) into slot 2
+    int32_t pf_fill[3] = {30, 31, 32};
+    reloc.prepare_batch(2, pf_fill, 3, slots, misses, false);   // should evict empty slot 4/5 and prefill-only {0,1,3}, keeping (0,2)
+    reloc.prepare_batch(0, hot_l0, 1, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Exact streaming sequence: invalidate_slot_range -> populate_contiguous(..., false) recovers decode history.
+    ink::MetalColdExpertLru ring;
+    ring.init(4);
+    int32_t ring_hot[2] = {1, 3};
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    ring.invalidate_slot_range(0, 4);
+    ring.populate_contiguous(0, 0, 4, false);
+    int32_t ring_pf[2] = {20, 21};
+    ring.prepare_batch(1, ring_pf, 2, slots, misses, false); // should evict prefill-only {0, 2}, keeping {1, 3}
+    ring.prepare_batch(0, ring_hot, 2, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+
+    // Streamed-out decode expert reloaded later via prepare_batch recovers its saved decode history.
+    ink::MetalColdExpertLru reload_lru;
+    reload_lru.init(4);
+    int32_t l0_hot[1] = {1};
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true); // freq=3
+    reload_lru.invalidate_slot_range(0, 4);
+    reload_lru.populate_contiguous(5, 0, 4, false); // ring ends holding layer 5, not layer 0
+    // Reloading (0, 1) during prefill still recovers its decode priority over prefill-only layer 5 entries.
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, false);
+    EXPECT_EQ(misses.size(), 1u);
+    int32_t l6_pf[3] = {10, 11, 12};
+    reload_lru.prepare_batch(6, l6_pf, 3, slots, misses, false); // evicts remaining 3 prefill-only slots
+    reload_lru.prepare_batch(0, l0_hot, 1, slots, misses, true);
+    EXPECT_EQ(misses.size(), 0u);
+}
+
+static void test_tier_lfu_aged_lru_policy_learned_score() {
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(0), 0u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(3), 3u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(9), 9u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::expert_score(1), 1u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(0), 256u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(64), 256u);
+    EXPECT_EQ(ink::TierLfuAgedLruPolicy::decay_period(1000), 4000u);
+
+    std::vector<uint32_t> counts{1, 2, 3, 255};
+    ink::TierLfuAgedLruPolicy::decay(counts);
+    EXPECT_EQ(counts[0], 0u);
+    EXPECT_EQ(counts[1], 1u);
+    EXPECT_EQ(counts[2], 1u);
+    EXPECT_EQ(counts[3], 127u);
+
+    int victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 10, 101,
+        [](int) { return true; },
+        [](int) { return 10u; },
+        [](int) { return 100u; });
+    EXPECT_EQ(victim, -1);
+    victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 20, 101,
+        [](int) { return true; },
+        [](int) { return 10u; },
+        [](int) { return 100u; });
+    EXPECT_EQ(victim, 0);
+    victim = ink::TierLfuAgedLruPolicy::select_slot(
+        2, 0, 0,
+        [](int s) { return s != 1; },
+        [](int) { return 0u; },
+        [](int) { return 0u; });
+    EXPECT_EQ(victim, 1);
+}
+
+static void test_cold_moe_freq_profile_persistence_and_prewarm() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_cold_moe_prof_" + std::to_string((int)getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    fs::path prof_path = dir / "expert_freq.bin";
+
+    ink::ExpertFreqProfileData out_data;
+    out_data.model_fingerprint = 0x1122334455667788ULL;
+    out_data.num_layers = 8;
+    out_data.num_experts = 64;
+    out_data.entries = {
+        {0u, 5u, 10u},
+        {2u, 12u, 45u},
+        {2u, 3u, 30u},
+        {5u, 1u, 12u},
+        {7u, 9u, 25u},
+    };
+    EXPECT_TRUE(ink::save_expert_freq_profile(prof_path.string(), out_data));
+    EXPECT_TRUE(fs::exists(prof_path));
+    int tmp_files = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().filename().string().find(".tmp.") != std::string::npos) ++tmp_files;
+    }
+    EXPECT_EQ(tmp_files, 0);
+
+    ink::ExpertFreqProfileData loaded;
+    EXPECT_TRUE(ink::load_expert_freq_profile(prof_path.string(), 0x1122334455667788ULL, 8u, 64u, loaded));
+    EXPECT_EQ(loaded.model_fingerprint, 0x1122334455667788ULL);
+    EXPECT_EQ(loaded.num_layers, 8u);
+    EXPECT_EQ(loaded.num_experts, 64u);
+    EXPECT_EQ(loaded.entries.size(), out_data.entries.size());
+    EXPECT_EQ(loaded.entries[1].layer, 2u);
+    EXPECT_EQ(loaded.entries[1].expert, 12u);
+    EXPECT_EQ(loaded.entries[1].count, 45u);
+
+    ink::ExpertFreqProfileData bad_fp;
+    EXPECT_TRUE(!ink::load_expert_freq_profile(prof_path.string(), 0xDEADBEEFCAFEBABEULL, 8u, 64u, bad_fp));
+    EXPECT_TRUE(bad_fp.entries.empty());
+
+    ink::ExpertFreqProfileData bad_dims;
+    EXPECT_TRUE(!ink::load_expert_freq_profile(prof_path.string(), 0x1122334455667788ULL, 16u, 64u, bad_dims));
+
+    std::vector<uint32_t> weights(8, 1u);
+    weights[5] = 4u;
+    auto ranked = ink::select_prewarm_experts(loaded.entries, 3, weights);
+    EXPECT_EQ(ranked.size(), 3u);
+    EXPECT_EQ(ranked[0].layer, 5u);
+    EXPECT_EQ(ranked[0].expert, 1u);
+    EXPECT_EQ(ranked[1].layer, 2u);
+    EXPECT_EQ(ranked[1].expert, 12u);
+    EXPECT_EQ(ranked[2].layer, 2u);
+    EXPECT_EQ(ranked[2].expert, 3u);
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    EXPECT_TRUE(lru.is_cold_start());
+    auto prewarmed = lru.prewarm_from_profile(loaded.entries, 3);
+    EXPECT_EQ(prewarmed.size(), 3u);
+    EXPECT_TRUE(!lru.is_cold_start());
+
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t hot_l2[2] = {12, 3};
+    lru.prepare_batch(2, hot_l2, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+    EXPECT_EQ(lru.hits(), 2u);
+
+    auto exported = lru.export_freq_profile();
+    EXPECT_TRUE(exported.size() >= 3u);
+
+    {
+        std::fstream corrupt(prof_path, std::ios::in | std::ios::out | std::ios::binary);
+        corrupt.seekp(-1, std::ios::end);
+        char byte = 0;
+        corrupt.read(&byte, 1);
+        corrupt.seekp(-1, std::ios::end);
+        byte ^= 0x5A;
+        corrupt.write(&byte, 1);
+    }
+    ink::ExpertFreqProfileData bad_crc;
+    EXPECT_TRUE(!ink::load_expert_freq_profile(prof_path.string(), 0x1122334455667788ULL, 8u, 64u, bad_crc));
+
+    fs::remove_all(dir, ec);
+}
+
+static void test_cold_moe_cold_start_prefill_warmup() {
+    ink::ColdStartPrefillWarmup wu(4);
+    EXPECT_TRUE(wu.is_cold());
+    EXPECT_TRUE(!wu.has_pending());
+
+    wu.record_prefill_hit(0u, 7u, 10u);
+    wu.record_prefill_hit(0u, 2u, 25u);
+    wu.record_prefill_hit(1u, 4u, 18u);
+    wu.record_prefill_hit(0u, 7u, 12u);
+    EXPECT_TRUE(wu.has_pending());
+
+    auto top2 = wu.consume_top_k(2);
+    EXPECT_EQ(top2.size(), 2u);
+    EXPECT_EQ(top2[0].layer, 0u);
+    EXPECT_EQ(top2[0].expert, 2u);
+    EXPECT_EQ(top2[0].count, 25u);
+    EXPECT_EQ(top2[1].layer, 0u);
+    EXPECT_EQ(top2[1].expert, 7u);
+    EXPECT_EQ(top2[1].count, 22u);
+    EXPECT_TRUE(!wu.is_cold());
+    EXPECT_TRUE(!wu.has_pending());
+
+    wu.record_prefill_hit(3u, 99u, 500u);
+    EXPECT_TRUE(!wu.has_pending());
+    EXPECT_TRUE(wu.consume_top_k(4).empty());
+
+    ink::ColdStartPrefillWarmup wu_decode(3);
+    wu_decode.on_decode_step();
+    wu_decode.on_decode_step();
+    EXPECT_TRUE(wu_decode.is_cold());
+    wu_decode.on_decode_step();
+    EXPECT_TRUE(!wu_decode.is_cold());
+    wu_decode.record_prefill_hit(0u, 1u, 100u);
+    EXPECT_TRUE(!wu_decode.has_pending());
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    int32_t pf1[3] = {10, 11, 12};
+    int32_t pf2[2] = {10, 11};
+    int32_t pf3[1] = {10};
+    lru.record_cold_prefill_hits(0, pf1, 3);
+    lru.record_cold_prefill_hits(0, pf2, 2);
+    lru.record_cold_prefill_hits(0, pf3, 1);
+    EXPECT_EQ(lru.hits(), 0u);
+    EXPECT_EQ(lru.misses(), 0u);
+
+    auto seeded = lru.apply_cold_prefill_warmup(2);
+    EXPECT_EQ(seeded.size(), 2u);
+    EXPECT_EQ(seeded[0].first.expert, 10u);
+    EXPECT_EQ(seeded[1].first.expert, 11u);
+    EXPECT_TRUE(!lru.is_cold_start());
+
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t dec_check[2] = {10, 11};
+    lru.prepare_batch(0, dec_check, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+    EXPECT_EQ(lru.hits(), 2u);
+
+    int32_t later_pf[2] = {50, 51};
+    lru.record_cold_prefill_hits(0, later_pf, 2);
+    EXPECT_TRUE(lru.apply_cold_prefill_warmup(2).empty());
+    lru.prepare_batch(0, dec_check, 2, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+}
+
+static void test_cold_moe_fast_victim_selector_and_ghost_admission() {
+    constexpr int kSlots = 64;
+    ink::IndexedMinHeapVictimSelector sel;
+    sel.init(kSlots);
+    EXPECT_EQ(sel.capacity(), kSlots);
+    EXPECT_EQ(sel.free_count(), kSlots);
+    EXPECT_EQ(sel.active_count(), 0);
+
+    std::vector<bool> active(kSlots, false);
+    std::vector<uint64_t> ranks(kSlots, 0);
+    std::vector<uint64_t> steps(kSlots, 0);
+
+    for (int i = 0; i < kSlots; ++i) {
+        int s = sel.acquire_free_slot();
+        EXPECT_TRUE(s >= 0 && s < kSlots);
+        EXPECT_TRUE(!active[s]);
+        active[s] = true;
+        ranks[s] = static_cast<uint64_t>((i * 37 + 13) % 97);
+        steps[s] = static_cast<uint64_t>(i + 1);
+        sel.upsert(s, ranks[s], steps[s]);
+    }
+    EXPECT_EQ(sel.free_count(), 0);
+    EXPECT_EQ(sel.active_count(), kSlots);
+    EXPECT_EQ(sel.acquire_free_slot(), -1);
+
+    auto check_min = [&]() {
+        int expected = -1;
+        for (int i = 0; i < kSlots; ++i) {
+            if (!active[i]) continue;
+            if (expected < 0 || ranks[i] < ranks[expected] ||
+                (ranks[i] == ranks[expected] && steps[i] < steps[expected])) {
+                expected = i;
+            }
+        }
+        uint64_t got_r = 0, got_s = 0;
+        int got = sel.peek_min(&got_r, &got_s);
+        EXPECT_EQ(got, expected);
+        if (expected >= 0) {
+            EXPECT_EQ(got_r, ranks[expected]);
+            EXPECT_EQ(got_s, steps[expected]);
+        }
+    };
+
+    check_min();
+    for (int step = 0; step < 120; ++step) {
+        int s = (step * 19 + 7) % kSlots;
+        if (step % 5 == 0) {
+            sel.remove(s);
+            active[s] = false;
+            check_min();
+            active[s] = true;
+            ranks[s] += 25u;
+            steps[s] += 100u;
+            sel.upsert(s, ranks[s], steps[s]);
+            check_min();
+        } else {
+            ranks[s] = (ranks[s] + static_cast<uint64_t>((step * 11) % 41)) % 150u;
+            steps[s] = static_cast<uint64_t>(1000 + step);
+            sel.upsert(s, ranks[s], steps[s]);
+            check_min();
+        }
+    }
+    sel.rebuild();
+    check_min();
+
+    for (int cyc = 0; cyc < 500; ++cyc) {
+        int s = cyc % kSlots;
+        sel.release_slot(s);
+        EXPECT_EQ(sel.free_count(), 1);
+        EXPECT_EQ(sel.peek_free_slot(), s);
+        sel.upsert(s, ranks[s], steps[s]);
+        EXPECT_EQ(sel.free_count(), 0);
+        EXPECT_EQ(sel.peek_free_slot(), -1);
+    }
+
+    ink::TinyLfuGhostFilter ghost;
+    ghost.init(16);
+    EXPECT_TRUE(!ghost.should_admit(1001u, 1u, 8u));
+    EXPECT_EQ(ghost.scan_rejections(), 1u);
+    EXPECT_TRUE(ghost.contains(1001u));
+    EXPECT_TRUE(ghost.should_admit(1001u, 10u, 8u));
+    EXPECT_EQ(ghost.ghost_hits(), 1u);
+    ghost.reset_counters();
+    EXPECT_EQ(ghost.ghost_hits(), 0u);
+    EXPECT_EQ(ghost.scan_rejections(), 0u);
+    EXPECT_TRUE(ghost.contains(1001u));
+
+    ink::MetalColdExpertLru pw_lru;
+    pw_lru.init(2);
+    std::vector<int> pw_slots;
+    std::vector<std::pair<int, int>> pw_misses;
+    int32_t pw_init[2] = {1, 2};
+    pw_lru.prepare_batch(0, pw_init, 2, pw_slots, pw_misses);
+    for (int r = 0; r < 3; ++r) pw_lru.prepare_batch(0, pw_init, 2, pw_slots, pw_misses);
+    std::vector<ink::ExpertFreqEntry> pw_entries = {{0u, 30u, 1u}, {0u, 31u, 1u}};
+    auto pw_placed = pw_lru.prewarm_from_profile(pw_entries, 2);
+    EXPECT_EQ(pw_placed.size(), 2u);
+    EXPECT_TRUE(pw_placed[0].second != pw_placed[1].second);
+    auto pw_again = pw_lru.prewarm_from_profile(pw_entries, 2);
+    EXPECT_EQ(pw_again.size(), 0u);
+
+    ink::MetalColdExpertLru lru;
+    lru.init(4);
+    std::vector<int> slots;
+    std::vector<std::pair<int, int>> misses;
+    int32_t hot3[3] = {1, 2, 3};
+    lru.prepare_batch(0, hot3, 3, slots, misses);
+    for (int r = 0; r < 6; ++r) {
+        lru.prepare_batch(0, hot3, 3, slots, misses);
+        EXPECT_EQ(misses.size(), 0u);
+    }
+    for (int scan_e = 100; scan_e < 120; ++scan_e) {
+        int32_t one[1] = {scan_e};
+        lru.prepare_batch(0, one, 1, slots, misses);
+    }
+    EXPECT_TRUE(lru.scan_rejections() > 0u);
+    lru.prepare_batch(0, hot3, 3, slots, misses);
+    EXPECT_EQ(misses.size(), 0u);
+
+    int32_t repeat_e[1] = {119};
+    lru.prepare_batch(0, repeat_e, 1, slots, misses);
+    int32_t evict_e[1] = {120};
+    lru.prepare_batch(0, evict_e, 1, slots, misses);
+    lru.prepare_batch(0, repeat_e, 1, slots, misses);
+    EXPECT_TRUE(lru.ghost_hits() > 0u);
+}
+
+static void test_cold_moe_telemetry_counters_export() {
+    ink::ServerMetrics m("Qwen4-35B-A3B", "metal", 2, 8192, false, false);
+    ink::ColdMoeMetrics cm;
+    cm.active = true;
+    cm.total_expert_calls = 1200;
+    cm.vram_hits = 950;
+    cm.cpu_executions = 150;
+    cm.pcie_streams = 100;
+    cm.vram_promotions = 42;
+    cm.ram_lru_misses = 37;
+    cm.lfu_decays = 5;
+    cm.ghost_hits = 19;
+    cm.scan_rejections = 84;
+    cm.metal_hits = 880;
+    cm.metal_misses = 120;
+    cm.metal_evictions = 64;
+    cm.nvme_bytes_read = 52428800ULL;
+    m.update_cold_moe_metrics(cm);
+
+    auto j = json::parse(m.format_status_json());
+    const auto& jc = j["cold_moe"];
+    EXPECT_TRUE(jc.is_object());
+    EXPECT_TRUE(jc["active"].as_bool());
+    EXPECT_EQ(jc["total_expert_calls"].as_int(), 1200);
+    EXPECT_EQ(jc["vram_hits"].as_int(), 950);
+    EXPECT_EQ(jc["vram_promotions"].as_int(), 42);
+    EXPECT_EQ(jc["ram_lru_misses"].as_int(), 37);
+    EXPECT_EQ(jc["lfu_decays"].as_int(), 5);
+    EXPECT_EQ(jc["ghost_hits"].as_int(), 19);
+    EXPECT_EQ(jc["scan_rejections"].as_int(), 84);
+    EXPECT_EQ(jc["metal_hits"].as_int(), 880);
+    EXPECT_EQ(jc["metal_misses"].as_int(), 120);
+    EXPECT_EQ(jc["metal_evictions"].as_int(), 64);
+    EXPECT_EQ(static_cast<uint64_t>(jc["nvme_bytes_read"].as_double()), 52428800ULL);
+
+    std::string prom = m.format_prometheus();
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_vram_hits_total 950\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_ram_lru_misses_total 37\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_vram_promotions_total 42\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_lfu_decays_total 5\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_ghost_hits_total 19\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_scan_rejections_total 84\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_hits_total 880\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_misses_total 120\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_metal_evictions_total 64\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("warpgrid_cold_moe_nvme_bytes_read_total 52428800\n") != std::string::npos);
+
+    struct TierSample {
+        uint64_t total_expert_calls = 42, vram_hits = 23, cpu_executions = 2, pcie_streams = 17;
+        uint64_t vram_promotions = 5, ram_lru_misses = 8, lfu_decays = 1, nvme_bytes_read = 4096;
+    };
+    ink::ColdMoeMetrics tier;
+    tier.set_tier_stats(TierSample{});
+    EXPECT_TRUE(tier.active);
+    EXPECT_EQ(tier.vram_hits, 23u);
+    EXPECT_EQ(tier.nvme_bytes_read, 4096u);
+    EXPECT_EQ(tier.total_expert_calls, tier.vram_hits + tier.cpu_executions + tier.pcie_streams);
+    struct WithColdMoe {
+        void fill_cold_moe_metrics(ink::ColdMoeMetrics& out) const {
+            out.active = true;
+            out.metal_hits = 77;
+        }
+    };
+    struct WithoutColdMoe {};
+    auto c1 = ink::collect_cold_moe_metrics(WithColdMoe{});
+    auto c2 = ink::collect_cold_moe_metrics(WithoutColdMoe{});
+    EXPECT_TRUE(c1.available);
+    EXPECT_TRUE(c1.active);
+    EXPECT_EQ(c1.metal_hits, 77u);
+    EXPECT_TRUE(!c2.available);
+    EXPECT_TRUE(!c2.active);
+    EXPECT_EQ(c2.metal_hits, 0u);
+    EXPECT_TRUE(jc["available"].as_bool() == false);
+    m.update_cold_moe_metrics(c1);
+    auto j2 = json::parse(m.format_status_json());
+    EXPECT_TRUE(j2["cold_moe"]["available"].as_bool());
+    const char* prev_env = std::getenv("WARPGRID_EXPERT_FREQ_PROFILE");
+    std::string saved_env = prev_env ? std::string(prev_env) : std::string();
+#ifndef _WIN32
+    ::unsetenv("WARPGRID_EXPERT_FREQ_PROFILE");
+    std::string p_ssd = ink::default_expert_freq_profile_path("/tmp/wg_ssd_dir,other", 0xABCDEF0123456789ULL);
+    EXPECT_TRUE(p_ssd.find("warpgrid_expert_freq_abcdef0123456789.bin") != std::string::npos);
+    ::setenv("WARPGRID_EXPERT_FREQ_PROFILE", "off", 1);
+    EXPECT_TRUE(ink::expert_freq_profile_disabled());
+    EXPECT_TRUE(ink::default_expert_freq_profile_path("/tmp/wg_ssd_dir", 0xABCDEF0123456789ULL).empty());
+    if (prev_env) ::setenv("WARPGRID_EXPERT_FREQ_PROFILE", saved_env.c_str(), 1);
+    else ::unsetenv("WARPGRID_EXPERT_FREQ_PROFILE");
+#endif
 }
 
 static void test_metal_ssd_prefix_cache_bf16_roundtrip() {
@@ -11216,6 +11730,1516 @@ static void test_ergo_chat_template_rendering() {
     std::string rendered;
     for (const auto& s : segs) rendered += s.text;
     EXPECT_EQ(rendered, std::string("System<ctrl0>Be concise.<ctrl100>\nUser<ctrl0>Hello Ergo<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+
+    auto req_tools = json::parse(R"({
+      "tools": [
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
+      ],
+      "messages": [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Read foo.txt"},
+        {"role": "assistant", "content": "", "tool_calls": [
+          {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"foo.txt\"}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "hello world"}
+      ]
+    })");
+    auto tsegs = tok.render_ergo_chat_segments(req_tools);
+    std::string trend;
+    for (const auto& s : tsegs) trend += s.text;
+    EXPECT_TRUE(trend.find("<tools>") != std::string::npos);
+    EXPECT_TRUE(trend.find("\"name\":\"read\"") != std::string::npos);
+    EXPECT_TRUE(trend.find("<ctrl3>{\"name\": \"read\", \"arguments\": {\"path\":\"foo.txt\"}}<ctrl4>") != std::string::npos);
+    EXPECT_TRUE(trend.find("CodeExecutor<ctrl0>hello world<ctrl100>") != std::string::npos);
+
+    std::string tmp_tok = (std::filesystem::temp_directory_path() / ("test_ergo_non_special_added_tok_" + std::to_string((int)getpid()) + ".json")).string();
+    {
+        std::ofstream tf(tmp_tok);
+        tf << R"({"model":{"vocab":{"a":0,"<ctrl0>":1,"\n":2},"merges":[]},"added_tokens":[{"id":1,"content":"<ctrl0>","special":true},{"id":2,"content":"\n","special":false}]})";
+    }
+    ink::Tokenizer tok2;
+    tok2.load(tmp_tok);
+    tok2.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    EXPECT_EQ(tok2.decode_token(1, true), std::string(""));
+    EXPECT_EQ(tok2.decode_token(2, true), std::string("\n"));
+    std::remove(tmp_tok.c_str());
+}
+
+static void test_ergo_hot_expert_profile_ranking_and_json_roundtrip() {
+    ink::ErgoHotExpertProfile prof(2, 8);
+    int32_t ids_l0_a[3] = {5, 2, 5};
+    int32_t ids_l0_b[2] = {5, 7};
+    prof.record(0, ids_l0_a, 3);
+    prof.record(0, ids_l0_b, 2);
+    prof.record(1, ids_l0_b, 2);
+
+    auto order0 = ink::ErgoHotExpertProfile::select_vram_order(0, 8, &prof, nullptr);
+    EXPECT_EQ((int)order0.size(), 8);
+    EXPECT_EQ(order0[0], 5);
+    EXPECT_EQ(order0[1], 2);
+    EXPECT_EQ(order0[2], 7);
+
+    float rb[8] = {0.1f, 0.9f, -0.5f, 0.4f, 0.0f, -1.0f, 0.8f, 0.2f};
+    auto order_rb = ink::ErgoHotExpertProfile::select_vram_order(0, 8, nullptr, rb);
+    EXPECT_EQ(order_rb[0], 1);
+    EXPECT_EQ(order_rb[1], 6);
+    EXPECT_EQ(order_rb[2], 3);
+
+    const std::string path = (std::filesystem::temp_directory_path() / ("warpgrid_test_ergo_hot_experts_" + std::to_string((int)getpid()) + ".json")).string();
+    EXPECT_TRUE(prof.save_json(path));
+    ink::ErgoHotExpertProfile loaded;
+    EXPECT_TRUE(ink::ErgoHotExpertProfile::load_json(path, loaded));
+    EXPECT_EQ(loaded.num_moe_layers, 2);
+    EXPECT_EQ(loaded.num_experts, 8);
+    EXPECT_EQ(loaded.count(0, 5), (uint64_t)3);
+    EXPECT_EQ(loaded.count(0, 2), (uint64_t)1);
+    EXPECT_EQ(loaded.count(1, 7), (uint64_t)1);
+    std::remove(path.c_str());
+
+    ink::ErgoHotExpertProfile missing;
+    EXPECT_TRUE(!ink::ErgoHotExpertProfile::load_json((std::filesystem::temp_directory_path() / "warpgrid_nonexistent_hot_experts_xyz.json").string(), missing));
+}
+
+static void test_ergo_cpu_q3_vnni_i8_activation_parity() {
+    constexpr int kCols = 128;
+    constexpr int kGroups = kCols / 32;
+    std::vector<float> x(kCols, 0.0f);
+    for (int i = 0; i < kCols; ++i) {
+        if (i >= 32 && i < 64) {
+            x[i] = 0.0f;
+        } else {
+            x[i] = std::sin((float)i * 0.37f) * 1.5f;
+        }
+    }
+
+    uint8_t lo[kCols / 4];
+    uint8_t hi[kCols / 8];
+    uint16_t sc[kGroups];
+    std::memset(lo, 0, sizeof(lo));
+    std::memset(hi, 0, sizeof(hi));
+    for (int g = 0; g < kGroups; ++g) {
+        sc[g] = 0x3C00u;
+    }
+    for (int i = 0; i < kCols; ++i) {
+        int q = (i * 5 + 3) & 7;
+        lo[i >> 2] |= (uint8_t)((q & 3) << ((i & 3) * 2));
+        if (q & 4) hi[i >> 3] |= (uint8_t)(1u << (i & 7));
+    }
+
+    float ref = 0.0f;
+    for (int i = 0; i < kCols; ++i) {
+        int q = ((lo[i >> 2] >> ((i & 3) * 2)) & 3) | (((hi[i >> 3] >> (i & 7)) & 1) << 2);
+        ref += (float)(q - 4) * x[i];
+    }
+
+    ink::ErgoCpuQ8Act act;
+    ink::ErgoCpuExpertPool::quantize_x_i8_g32(x.data(), kCols, act);
+    EXPECT_EQ((int)act.qx.size(), kCols);
+    EXPECT_EQ((int)act.scales.size(), kGroups);
+    EXPECT_TRUE(act.scales[1] == 0.0f);
+    EXPECT_TRUE(act.scales[0] > 0.0f);
+
+    float got = ink::ErgoCpuExpertPool::dot_q3_g32_row_i8(act, lo, hi, sc, nullptr, 0, kCols);
+    EXPECT_TRUE(std::fabs(got - ref) < 0.15f);
+
+    int nz_groups[3] = {0, 2, 3};
+    float got_nz = ink::ErgoCpuExpertPool::dot_q3_g32_row_i8(act, lo, hi, sc, nz_groups, 3, kCols);
+    EXPECT_TRUE(std::fabs(got_nz - got) < 1e-5f);
+}
+
+static void test_ergo_batch_cpu_expert_dedup_and_parity() {
+    EXPECT_EQ(ink::ErgoBatchChunker::next_chunk(12, 8), 8);
+    EXPECT_EQ(ink::ErgoBatchChunker::next_chunk(4, 8), 4);
+    EXPECT_EQ(ink::ErgoBatchChunker::next_chunk(0, 8), 0);
+
+    const int D = 64, I = 32;
+    auto l = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, D, I);
+    std::vector<uint8_t> blob(l.total_bytes, 0u);
+    for (size_t i = 0; i < l.total_bytes; ++i) blob[i] = (uint8_t)((i * 37 + 11) & 0xFFu);
+    uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + l.off_up_sc);
+    uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + l.off_down_sc);
+    for (int i = 0; i < I * (D / 32); ++i) sc_up[i] = 0x3400u;
+    for (int i = 0; i < D * (I / 32); ++i) sc_dn[i] = 0x3400u;
+
+    std::vector<float> xs(4 * D);
+    for (int i = 0; i < 4 * D; ++i) xs[i] = std::sin((float)i * 0.21f);
+    const float* x_ptrs[4] = {xs.data(), xs.data() + D, xs.data() + 2 * D, xs.data() + 3 * D};
+
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    pool.set_use_vnni(false);
+    std::vector<float> inter_b(4 * I), out_b(4 * D), inter_s(I), out_s(D);
+    pool.run_expert_batch(x_ptrs, 4, blob.data(), l, inter_b.data(), out_b.data());
+    for (int m = 0; m < 4; ++m) {
+        pool.run_expert(x_ptrs[m], blob.data(), l, inter_s.data(), out_s.data());
+        for (int d = 0; d < D; ++d) {
+            EXPECT_TRUE(std::fabs(out_b[(size_t)m * D + d] - out_s[d]) < 1e-4f);
+        }
+    }
+    pool.destroy();
+}
+
+static void test_ergo_gpu0_schedule_vram_before_dma_before_nvme() {
+    EXPECT_EQ(ink::ErgoGpu0Schedule::tier_rank(true, false), 0);
+    EXPECT_EQ(ink::ErgoGpu0Schedule::tier_rank(false, false), 1);
+    EXPECT_EQ(ink::ErgoGpu0Schedule::tier_rank(false, true), 2);
+    EXPECT_TRUE(ink::ErgoGpu0Schedule::tier_rank(true, false) < ink::ErgoGpu0Schedule::tier_rank(false, false));
+    EXPECT_TRUE(ink::ErgoGpu0Schedule::tier_rank(false, false) < ink::ErgoGpu0Schedule::tier_rank(false, true));
+}
+
+static void test_ergo_selective_fp8_kv_memory_and_layer_policy() {
+    ink::ErgoConfig cfg;
+    EXPECT_TRUE(!ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 3, false));
+    EXPECT_TRUE(!ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 0, true));
+    EXPECT_TRUE(ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 3, true));
+    EXPECT_TRUE(ink::ErgoKvPolicy::use_fp8_for_layer(cfg, 63, true));
+
+    size_t bf16_bytes = ink::ErgoKvPolicy::total_kv_bytes(cfg, 131072, 1, false);
+    size_t fp8_bytes = ink::ErgoKvPolicy::total_kv_bytes(cfg, 131072, 1, true);
+    EXPECT_TRUE(bf16_bytes > fp8_bytes);
+    EXPECT_TRUE((bf16_bytes - fp8_bytes) >= ((size_t)4u << 30));
+}
+
+static void test_ergo_q2_up_q3_dn_layout_and_cpu_parity() {
+    EXPECT_EQ(ink::parse_ergo_expert_quant("q2_up_q3_dn"), ink::ErgoExpertQuant::Q2_UP_Q3_DN);
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::Q2_UP_Q3_DN)), std::string("q2_up_q3_dn"));
+
+    auto l3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, 8192, 4096);
+    auto lm = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_UP_Q3_DN, 8192, 4096);
+    EXPECT_EQ(lm.len_up_b, (size_t)0);
+    EXPECT_TRUE(lm.len_down_b > 0);
+    EXPECT_TRUE(lm.total_bytes < l3.total_bytes);
+    EXPECT_EQ(lm.total_bytes, (size_t)(25165824u));
+
+    const int D = 64, I = 32;
+    auto ls = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_UP_Q3_DN, D, I);
+    std::vector<uint8_t> blob(ls.total_bytes, 0u);
+    for (size_t i = 0; i < ls.total_bytes; ++i) blob[i] = (uint8_t)((i * 29 + 7) & 0xFFu);
+    uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_sc);
+    uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_sc);
+    for (int i = 0; i < I * (D / 32); ++i) sc_up[i] = 0x3800u;
+    for (int i = 0; i < D * (I / 32); ++i) sc_dn[i] = 0x3800u;
+
+    std::vector<float> x(D), inter(I), out(D);
+    for (int i = 0; i < D; ++i) x[i] = std::sin((float)i * 0.25f);
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    pool.run_expert(x.data(), blob.data(), ls, inter.data(), out.data());
+    double norm = 0.0;
+    for (float v : out) {
+        EXPECT_TRUE(std::isfinite(v));
+        norm += (double)v * v;
+    }
+    EXPECT_TRUE(norm > 0.0);
+    pool.destroy();
+}
+
+static void test_ergo_q2_k_asym_and_q3_g64_layout_and_cpu_parity() {
+    auto l3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G32, 8192, 4096);
+    auto l2k = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_K_ASYM, 8192, 4096);
+    auto l3_64 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G64, 8192, 4096);
+    EXPECT_EQ(l2k.total_bytes, (size_t)20971520u);
+    EXPECT_EQ(l3_64.total_bytes, (size_t)27262976u);
+    EXPECT_TRUE(l2k.total_bytes < l3_64.total_bytes);
+    EXPECT_TRUE(l3_64.total_bytes < l3.total_bytes);
+
+    const int D = 128, I = 64;
+    std::vector<float> x(D), inter_fp32(I), out_fp32(D), inter_i8(I), out_i8(D);
+    for (int i = 0; i < D; ++i) x[i] = std::sin((float)i * 0.19f);
+
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    for (ink::ErgoExpertQuant q : {ink::ErgoExpertQuant::Q2_K_ASYM, ink::ErgoExpertQuant::Q3_G64}) {
+        auto ls = ink::ErgoExpertLayout::make(q, D, I);
+        std::vector<uint8_t> blob(ls.total_bytes, 0u);
+        for (size_t i = 0; i < ls.total_bytes; ++i) blob[i] = (uint8_t)((i * 31 + 5) & 0xFFu);
+        uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_sc);
+        uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_sc);
+        for (int i = 0; i < I * (D / 64); ++i) sc_up[i] = 0x3400u;
+        for (int i = 0; i < D * (I / 64); ++i) sc_dn[i] = 0x3400u;
+        if (q == ink::ErgoExpertQuant::Q2_K_ASYM) {
+            uint16_t* mn_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_b);
+            uint16_t* mn_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_b);
+            for (int i = 0; i < I * (D / 64); ++i) mn_up[i] = 0xB000u;
+            for (int i = 0; i < D * (I / 64); ++i) mn_dn[i] = 0xB000u;
+        }
+        pool.set_use_vnni(false);
+        pool.run_expert(x.data(), blob.data(), ls, inter_fp32.data(), out_fp32.data());
+        double norm = 0.0;
+        for (float v : out_fp32) {
+            EXPECT_TRUE(std::isfinite(v));
+            norm += (double)v * v;
+        }
+        EXPECT_TRUE(norm > 0.0);
+
+        ink::ErgoCpuQ8Act act;
+        ink::ErgoCpuExpertPool::quantize_x_i8_g32(x.data(), D, act);
+        float x_gsum64[2] = {0.0f, 0.0f};
+        for (int g = 0; g < 2; ++g)
+            for (int j = 0; j < 64; ++j) x_gsum64[g] += x[g * 64 + j];
+        double dot_ref = 0.0, n_ref = 0.0, n_i8 = 0.0;
+        for (int r = 0; r < I; ++r) {
+            float v_ref = (q == ink::ErgoExpertQuant::Q2_K_ASYM)
+                ? ink::ErgoCpuExpertPool::dot_q2_k_asym_row(
+                    x.data(), x_gsum64, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    sc_up + (size_t)r * (D >> 6),
+                    reinterpret_cast<const uint16_t*>(blob.data() + ls.off_up_b) + (size_t)r * (D >> 6),
+                    nullptr, 0, D)
+                : ink::ErgoCpuExpertPool::dot_q3_g64_row(
+                    x.data(), x_gsum64, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    blob.data() + ls.off_up_b + (size_t)r * (D >> 3),
+                    sc_up + (size_t)r * (D >> 6), nullptr, 0, D);
+            float v_i8 = (q == ink::ErgoExpertQuant::Q2_K_ASYM)
+                ? ink::ErgoCpuExpertPool::dot_q2_k_asym_row_i8(
+                    act, x_gsum64, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    sc_up + (size_t)r * (D >> 6),
+                    reinterpret_cast<const uint16_t*>(blob.data() + ls.off_up_b) + (size_t)r * (D >> 6),
+                    nullptr, 0, D)
+                : ink::ErgoCpuExpertPool::dot_q3_g64_row_i8(
+                    act, blob.data() + ls.off_up_a + (size_t)r * (D >> 2),
+                    blob.data() + ls.off_up_b + (size_t)r * (D >> 3),
+                    sc_up + (size_t)r * (D >> 6), nullptr, 0, D);
+            dot_ref += (double)v_ref * v_i8;
+            n_ref += (double)v_ref * v_ref;
+            n_i8 += (double)v_i8 * v_i8;
+        }
+        double cos = dot_ref / (std::sqrt(n_ref) * std::sqrt(n_i8) + 1e-12);
+        EXPECT_TRUE(cos > 0.999);
+    }
+    pool.destroy();
+}
+
+static void test_ergo_hadamard_q2_k_and_q1_58_layout_and_cpu_parity() {
+    EXPECT_EQ(ink::parse_ergo_expert_quant("q2_k_h64"), ink::ErgoExpertQuant::Q2_K_H64);
+    EXPECT_EQ(ink::parse_ergo_expert_quant("q1_58_h64"), ink::ErgoExpertQuant::Q1_58_H64);
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::Q2_K_H64)), std::string("q2_k_h64"));
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::Q1_58_H64)), std::string("q1_58_h64"));
+    EXPECT_TRUE(ink::ergo_expert_is_hadamard(ink::ErgoExpertQuant::Q2_K_H64));
+    EXPECT_TRUE(ink::ergo_expert_is_hadamard(ink::ErgoExpertQuant::Q1_58_H64));
+    EXPECT_TRUE(!ink::ergo_expert_is_hadamard(ink::ErgoExpertQuant::Q2_K_ASYM));
+
+    auto l2h = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_K_H64, 8192, 4096);
+    auto l158 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q1_58_H64, 8192, 4096);
+    EXPECT_EQ(l2h.total_bytes, (size_t)20971520u);
+    EXPECT_EQ(l158.total_bytes, (size_t)15728640u);
+
+    std::vector<float> v(128), v_orig(128);
+    for (int i = 0; i < 128; ++i) v[i] = v_orig[i] = std::sin((float)i * 0.37f) + ((i == 7) ? 12.0f : 0.0f);
+    ink::ErgoCpuExpertPool::hadamard64_f32(v.data(), 128);
+    ink::ErgoCpuExpertPool::hadamard64_f32(v.data(), 128);
+    for (int i = 0; i < 128; ++i) {
+        EXPECT_TRUE(std::fabs(v[i] - v_orig[i]) < 1e-4f);
+    }
+
+    const int D = 128, I = 64;
+    std::vector<float> x(D), inter(I), out(D);
+    for (int i = 0; i < D; ++i) x[i] = std::cos((float)i * 0.23f);
+
+    ink::ErgoCpuExpertPool pool;
+    pool.init(2);
+    for (ink::ErgoExpertQuant q : {ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q1_58_H64}) {
+        auto ls = ink::ErgoExpertLayout::make(q, D, I);
+        std::vector<uint8_t> blob(ls.total_bytes, 0u);
+        if (q == ink::ErgoExpertQuant::Q1_58_H64) {
+            for (size_t i = 0; i < ls.len_up_a; ++i) blob[ls.off_up_a + i] = (uint8_t)((i * 37 + 11) % 243);
+            for (size_t i = 0; i < ls.len_down_a; ++i) blob[ls.off_down_a + i] = (uint8_t)((i * 29 + 7) % 243);
+            for (int r = 0; r < I; ++r)
+                for (int g = 0; g < D / 64; ++g)
+                    blob[ls.off_up_a + ((size_t)r * (D / 64) + g) * 13 + 12] %= 81;
+            for (int r = 0; r < D; ++r)
+                for (int g = 0; g < I / 64; ++g)
+                    blob[ls.off_down_a + ((size_t)r * (I / 64) + g) * 13 + 12] %= 81;
+        } else {
+            for (size_t i = 0; i < ls.total_bytes; ++i) blob[i] = (uint8_t)((i * 31 + 5) & 0xFFu);
+            uint16_t* mn_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_b);
+            uint16_t* mn_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_b);
+            for (int i = 0; i < I * (D / 64); ++i) mn_up[i] = 0xB000u;
+            for (int i = 0; i < D * (I / 64); ++i) mn_dn[i] = 0xB000u;
+        }
+        uint16_t* sc_up = reinterpret_cast<uint16_t*>(blob.data() + ls.off_up_sc);
+        uint16_t* sc_dn = reinterpret_cast<uint16_t*>(blob.data() + ls.off_down_sc);
+        for (int i = 0; i < I * (D / 64); ++i) sc_up[i] = 0x3400u;
+        for (int i = 0; i < D * (I / 64); ++i) sc_dn[i] = 0x3400u;
+        pool.set_use_vnni(false);
+        pool.run_expert(x.data(), blob.data(), ls, inter.data(), out.data());
+        double norm = 0.0;
+        for (float val : out) {
+            EXPECT_TRUE(std::isfinite(val));
+            norm += (double)val * val;
+        }
+        EXPECT_TRUE(norm > 0.0);
+    }
+    pool.destroy();
+}
+
+static void test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget() {
+    ink::ErgoConfig cfg;
+    const size_t kSparkMem = (size_t)(121.7 * 1024.0 * 1024.0 * 1024.0);
+    const size_t kGiB = (size_t)1u << 30;
+
+    // TP=4 / EP=4 partition coverage check across all 4 ranks
+    std::vector<int> expert_owner(cfg.num_experts, -1);
+    int total_q = 0, total_kv = 0, total_dense_i = 0, total_shared_i = 0, total_v = 0;
+    for (int r = 0; r < 4; ++r) {
+        auto p = ink::ErgoTpPlan::make(cfg, 4, r);
+        EXPECT_EQ(p.q_heads_local, 16);
+        EXPECT_EQ(p.kv_heads_local, 2);
+        EXPECT_TRUE(p.kv_sharded);
+        EXPECT_EQ(p.dense_inter_local, 8192);
+        EXPECT_EQ(p.shared_inter_local, 2048);
+        EXPECT_EQ(p.experts_local, 64);
+        EXPECT_EQ(p.vocab_local, 65536);
+        total_q += p.q_heads_local;
+        total_kv += p.kv_heads_local;
+        total_dense_i += p.dense_inter_local;
+        total_shared_i += p.shared_inter_local;
+        total_v += p.vocab_local;
+        for (int e = 0; e < cfg.num_experts; ++e) {
+            if (p.owns_expert(e)) {
+                EXPECT_EQ(expert_owner[e], -1);
+                expert_owner[e] = r;
+                EXPECT_TRUE(p.local_expert_index(e) >= 0 && p.local_expert_index(e) < p.experts_local);
+            }
+        }
+    }
+    EXPECT_EQ(total_q, cfg.num_attention_heads);
+    EXPECT_EQ(total_kv, cfg.num_key_value_heads);
+    EXPECT_EQ(total_dense_i, cfg.first_dense_intermediate_size);
+    EXPECT_EQ(total_shared_i, cfg.shared_intermediate_size);
+    EXPECT_EQ(total_v, cfg.vocab_size);
+    for (int e = 0; e < cfg.num_experts; ++e) {
+        EXPECT_TRUE(expert_owner[e] >= 0 && expert_owner[e] < 4);
+    }
+
+    // KV replication fallback when num_kv_heads < tp_size (e.g. 2 KV heads across TP=4)
+    ink::ErgoConfig small_kv = cfg;
+    small_kv.num_key_value_heads = 2;
+    auto p0 = ink::ErgoTpPlan::make(small_kv, 4, 0);
+    auto p1 = ink::ErgoTpPlan::make(small_kv, 4, 1);
+    auto p2 = ink::ErgoTpPlan::make(small_kv, 4, 2);
+    auto p3 = ink::ErgoTpPlan::make(small_kv, 4, 3);
+    EXPECT_EQ(p0.kv_heads_local, 1);
+    EXPECT_EQ(p0.kv_head_start, 0);
+    EXPECT_EQ(p1.kv_head_start, 0);
+    EXPECT_EQ(p2.kv_head_start, 1);
+    EXPECT_EQ(p3.kv_head_start, 1);
+
+    // Invalid TP arguments throw
+    bool threw_bad_rank = false;
+    try { (void)ink::ErgoTpPlan::make(cfg, 4, 4); } catch (const std::exception&) { threw_bad_rank = true; }
+    EXPECT_TRUE(threw_bad_rank);
+    bool threw_bad_size = false;
+    try { (void)ink::ErgoTpPlan::make(cfg, 3, 0); } catch (const std::exception&) { threw_bad_size = true; }
+    EXPECT_TRUE(threw_bad_size);
+
+    // 4x DGX Spark (121.7 GiB each): Quant B (~378 GiB total: Q3_G64 hot 30% + Q2_K_H64 cold 70%)
+    auto mem_qb = ink::ErgoTpMemoryPlan::compute(
+        cfg, 4, kSparkMem, 32768, 1,
+        ink::ErgoExpertQuant::Q3_G64, ink::ErgoExpertQuant::Q2_K_H64, 0.30, true, true);
+    EXPECT_TRUE(mem_qb.fits());
+    EXPECT_EQ(mem_qb.experts_per_rank, 63 * 64);
+    EXPECT_TRUE(mem_qb.free_bytes_per_rank >= 20u * kGiB);
+
+    // 4x DGX Spark (121.7 GiB each): Quant A (~281 GiB total: Q2_K_H64 hot 10% + Q1_58_H64 cold 90%)
+    auto mem_qa = ink::ErgoTpMemoryPlan::compute(
+        cfg, 4, kSparkMem, 32768, 1,
+        ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q1_58_H64, 0.10, true, true);
+    EXPECT_TRUE(mem_qa.fits());
+    EXPECT_EQ(mem_qa.experts_per_rank, 63 * 64);
+    EXPECT_TRUE(mem_qa.free_bytes_per_rank >= 40u * kGiB);
+
+    // 2x DGX Spark (TP=2) Quant A: per-rank experts exceed 121.7 GiB by ~15-25 GiB (handled by NVMe tiering)
+    auto mem_qa_tp2 = ink::ErgoTpMemoryPlan::compute(
+        cfg, 2, kSparkMem, 32768, 1,
+        ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q1_58_H64, 0.10, true, true);
+    EXPECT_EQ(mem_qa_tp2.experts_per_rank, 63 * 128);
+    EXPECT_TRUE(mem_qa_tp2.non_expert_bytes_per_rank < 18u * kGiB);
+}
+
+static void test_ergo_tp4_ep4_simulated_numerical_parity() {
+    // Small Ergo-shaped config: D=32, 8 Q heads, 4 KV heads, head_dim=4, E=16, K=4, V=32, TP=4
+    ink::ErgoConfig cfg;
+    cfg.hidden_size = 32;
+    cfg.num_attention_heads = 8;
+    cfg.num_key_value_heads = 4;
+    cfg.head_dim = 4;
+    cfg.first_dense_intermediate_size = 32;
+    cfg.shared_intermediate_size = 32;
+    cfg.moe_intermediate_size = 16;
+    cfg.num_experts = 16;
+    cfg.num_experts_per_tok = 4;
+    cfg.vocab_size = 32;
+
+    const int D = cfg.hidden_size;
+    const int Q = cfg.num_attention_heads * cfg.head_dim;
+    const int KV = cfg.num_key_value_heads * cfg.head_dim;
+    const int QKV = Q + 2 * KV;
+    const int I_sh = cfg.shared_intermediate_size;
+    const int I_moe = cfg.moe_intermediate_size;
+    const int E = cfg.num_experts;
+    const int K = cfg.num_experts_per_tok;
+    const int V = cfg.vocab_size;
+    const float eps = 1e-6f;
+
+    auto gen = [](size_t n, float scale, uint32_t seed) {
+        std::vector<float> v(n);
+        uint32_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = ((float)((int32_t)(s >> 8) - 8388608) / 8388608.0f) * scale;
+        }
+        return v;
+    };
+
+    auto x = gen(D, 0.5f, 11);
+    auto wqkv = gen((size_t)QKV * D, 0.25f, 22);
+    auto wo = gen((size_t)D * D, 0.25f, 33);
+    auto w_sh_up = gen((size_t)I_sh * D, 0.25f, 44);
+    auto w_sh_dn = gen((size_t)D * I_sh, 0.25f, 55);
+    auto sh_norm = gen(D, 1.0f, 66);
+    auto exp_up = gen((size_t)E * I_moe * D, 0.25f, 77);
+    auto exp_dn = gen((size_t)E * D * I_moe, 0.25f, 88);
+    auto exp_norm = gen((size_t)E * D, 1.0f, 99);
+    auto lm_head = gen((size_t)V * D, 0.25f, 111);
+
+    // Deterministic top-K routing hitting experts across multiple ranks
+    const int topk_ids[4] = {1, 5, 9, 14};
+    const float topk_wts[4] = {0.42f, 0.28f, 0.19f, 0.11f};
+
+    auto rmsnorm = [&](const std::vector<double>& v, const float* w) {
+        double ss = 0.0;
+        for (double a : v) ss += a * a;
+        double inv = 1.0 / std::sqrt(ss / (double)v.size() + (double)eps);
+        std::vector<double> out(v.size());
+        for (size_t i = 0; i < v.size(); ++i) out[i] = v[i] * inv * (double)w[i];
+        return out;
+    };
+
+    // --- Single-rank FP64 reference ---
+    // 1) Attention (T=1 single token self-attention -> attn_out[h] = V[kv_h])
+    std::vector<double> qkv_ref(QKV, 0.0);
+    for (int r = 0; r < QKV; ++r)
+        for (int c = 0; c < D; ++c) qkv_ref[r] += (double)wqkv[(size_t)r * D + c] * (double)x[c];
+    std::vector<double> attn_ref(D, 0.0);
+    const int gqa = cfg.num_attention_heads / cfg.num_key_value_heads;
+    for (int h = 0; h < cfg.num_attention_heads; ++h) {
+        int kh = h / gqa;
+        for (int d = 0; d < cfg.head_dim; ++d) {
+            attn_ref[h * cfg.head_dim + d] = qkv_ref[Q + KV + kh * cfg.head_dim + d];
+        }
+    }
+    std::vector<double> wo_ref(D, 0.0);
+    for (int r = 0; r < D; ++r)
+        for (int c = 0; c < D; ++c) wo_ref[r] += (double)wo[(size_t)r * D + c] * attn_ref[c];
+
+    // 2) MoE: Shared expert + RMSNorm + Routed experts (each with per-expert RMSNorm)
+    std::vector<double> sh_inter_ref(I_sh, 0.0);
+    for (int r = 0; r < I_sh; ++r) {
+        double s = 0.0;
+        for (int c = 0; c < D; ++c) s += (double)w_sh_up[(size_t)r * D + c] * wo_ref[c];
+        double rpos = s > 0.0 ? s : 0.0;
+        sh_inter_ref[r] = rpos * rpos;
+    }
+    std::vector<double> sh_out_ref(D, 0.0);
+    for (int r = 0; r < D; ++r)
+        for (int c = 0; c < I_sh; ++c) sh_out_ref[r] += (double)w_sh_dn[(size_t)r * I_sh + c] * sh_inter_ref[c];
+    auto sh_normed_ref = rmsnorm(sh_out_ref, sh_norm.data());
+
+    std::vector<double> moe_ref(D, 0.0);
+    for (int k = 0; k < K; ++k) {
+        int eid = topk_ids[k];
+        std::vector<double> ei(I_moe, 0.0);
+        for (int r = 0; r < I_moe; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < D; ++c) s += (double)exp_up[((size_t)eid * I_moe + r) * D + c] * wo_ref[c];
+            double rpos = s > 0.0 ? s : 0.0;
+            ei[r] = rpos * rpos;
+        }
+        std::vector<double> eo(D, 0.0);
+        for (int r = 0; r < D; ++r)
+            for (int c = 0; c < I_moe; ++c) eo[r] += (double)exp_dn[((size_t)eid * D + r) * I_moe + c] * ei[c];
+        auto en = rmsnorm(eo, exp_norm.data() + (size_t)eid * D);
+        for (int d = 0; d < D; ++d) moe_ref[d] += (double)topk_wts[k] * en[d];
+    }
+    for (int d = 0; d < D; ++d) moe_ref[d] += sh_normed_ref[d];
+
+    // 3) LM head
+    std::vector<double> logits_ref(V, 0.0);
+    for (int r = 0; r < V; ++r)
+        for (int c = 0; c < D; ++c) logits_ref[r] += (double)lm_head[(size_t)r * D + c] * moe_ref[c];
+
+    // --- Simulated 4-rank TP=4 + EP=4 ---
+    constexpr int TP = 4;
+    std::vector<double> wo_sum(D, 0.0);
+    for (int rank = 0; rank < TP; ++rank) {
+        auto tp = ink::ErgoTpPlan::make(cfg, TP, rank);
+        std::vector<float> v_loc(tp.kv_dim_local, 0.0f);
+        for (int r = 0; r < tp.kv_dim_local; ++r) {
+            int src_row = Q + KV + tp.kv_head_start * cfg.head_dim + r;
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) s += wqkv[(size_t)src_row * D + c] * x[c];
+            v_loc[r] = s;
+        }
+        std::vector<float> attn_loc(tp.q_dim_local, 0.0f);
+        const int gqa_loc = tp.q_heads_local / tp.kv_heads_local;
+        for (int h = 0; h < tp.q_heads_local; ++h) {
+            int kh = h / gqa_loc;
+            for (int d = 0; d < cfg.head_dim; ++d) attn_loc[h * cfg.head_dim + d] = v_loc[kh * cfg.head_dim + d];
+        }
+        for (int r = 0; r < D; ++r) {
+            float partial = 0.0f;
+            for (int c = 0; c < tp.q_dim_local; ++c) {
+                partial += wo[(size_t)r * D + (tp.q_head_start * cfg.head_dim + c)] * attn_loc[c];
+            }
+            wo_sum[r] += (double)partial; // AllReduce sum
+        }
+    }
+    for (int d = 0; d < D; ++d) {
+        EXPECT_TRUE(std::fabs(wo_sum[d] - wo_ref[d]) < 1e-5);
+    }
+
+    // Shared MLP AllReduce + Routed Experts EP=4 AllReduce
+    std::vector<double> sh_out_sum(D, 0.0);
+    std::vector<double> routed_sum(D, 0.0);
+    for (int rank = 0; rank < TP; ++rank) {
+        auto tp = ink::ErgoTpPlan::make(cfg, TP, rank);
+        std::vector<float> sh_i(tp.shared_inter_local, 0.0f);
+        for (int r = 0; r < tp.shared_inter_local; ++r) {
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) s += w_sh_up[(size_t)(tp.shared_inter_start + r) * D + c] * (float)wo_sum[c];
+            float rpos = s > 0.0f ? s : 0.0f;
+            sh_i[r] = rpos * rpos;
+        }
+        for (int r = 0; r < D; ++r) {
+            float partial = 0.0f;
+            for (int c = 0; c < tp.shared_inter_local; ++c) {
+                partial += w_sh_dn[(size_t)r * I_sh + (tp.shared_inter_start + c)] * sh_i[c];
+            }
+            sh_out_sum[r] += (double)partial; // Shared AllReduce
+        }
+        for (int k = 0; k < K; ++k) {
+            int eid = topk_ids[k];
+            if (!tp.owns_expert(eid)) continue;
+            std::vector<double> ei(I_moe, 0.0);
+            for (int r = 0; r < I_moe; ++r) {
+                float s = 0.0f;
+                for (int c = 0; c < D; ++c) s += exp_up[((size_t)eid * I_moe + r) * D + c] * (float)wo_sum[c];
+                float rpos = s > 0.0f ? s : 0.0f;
+                ei[r] = (double)(rpos * rpos);
+            }
+            std::vector<double> eo(D, 0.0);
+            for (int r = 0; r < D; ++r)
+                for (int c = 0; c < I_moe; ++c) eo[r] += (double)exp_dn[((size_t)eid * D + r) * I_moe + c] * ei[c];
+            auto en = rmsnorm(eo, exp_norm.data() + (size_t)eid * D);
+            for (int d = 0; d < D; ++d) routed_sum[d] += (double)topk_wts[k] * en[d]; // Routed EP AllReduce
+        }
+    }
+    auto sh_normed_tp = rmsnorm(sh_out_sum, sh_norm.data());
+    std::vector<double> moe_tp(D, 0.0);
+    for (int d = 0; d < D; ++d) {
+        moe_tp[d] = routed_sum[d] + sh_normed_tp[d];
+        EXPECT_TRUE(std::fabs(moe_tp[d] - moe_ref[d]) < 1e-5);
+    }
+
+    // Vocab-sharded LM head + AllGather
+    std::vector<double> logits_tp(V, 0.0);
+    for (int rank = 0; rank < TP; ++rank) {
+        auto tp = ink::ErgoTpPlan::make(cfg, TP, rank);
+        for (int r = 0; r < tp.vocab_local; ++r) {
+            float s = 0.0f;
+            for (int c = 0; c < D; ++c) s += lm_head[(size_t)(tp.vocab_start + r) * D + c] * (float)moe_tp[c];
+            logits_tp[tp.vocab_start + r] = (double)s; // AllGather placement
+        }
+    }
+    for (int v = 0; v < V; ++v) {
+        EXPECT_TRUE(std::fabs(logits_tp[v] - logits_ref[v]) < 1e-5);
+    }
+}
+
+static void test_ergo_tp4_control_link_handshake_broadcast_and_shutdown() {
+    constexpr int kTpSize = 4;
+    ink::TpControlLink master;
+    int port = master.listen_ephemeral("127.0.0.1");
+    EXPECT_TRUE(port > 0);
+
+    std::array<uint8_t, 128> uid_sent{};
+    for (size_t i = 0; i < uid_sent.size(); ++i) uid_sent[i] = (uint8_t)((i * 7 + 3) & 0xFFu);
+
+    std::atomic<int> workers_ok{0};
+    std::vector<std::thread> workers;
+    for (int r = 1; r < kTpSize; ++r) {
+        workers.emplace_back([&, r]() {
+            ink::TpControlLink w;
+            w.connect_to("127.0.0.1", port, r);
+            std::array<uint8_t, 128> uid_got{};
+            w.recv_bytes(uid_got.data(), uid_got.size());
+            if (uid_got != uid_sent) return;
+
+            ink::TpStepCmd cmd{};
+            std::vector<int32_t> toks, slots, pos;
+
+            // 1. ForwardGreedy
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::ForwardGreedy || cmd.T != 3 || cmd.start_pos != 10 || cmd.slot_id != 0) return;
+            if (toks != std::vector<int32_t>({101, 202, 303})) return;
+
+            // 2. ForwardBatchDecode
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::ForwardBatchDecode || cmd.B != 2) return;
+            if (toks != std::vector<int32_t>({42, 99}) || slots != std::vector<int32_t>({0, 1}) ||
+                pos != std::vector<int32_t>({15, 27})) return;
+
+            // 3. ResetCache
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::ResetCache || cmd.slot_id != 1) return;
+
+            // 4. Shutdown
+            w.recv_cmd(cmd, toks, slots, pos);
+            if (cmd.op != ink::TpOp::Shutdown) return;
+
+            workers_ok.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+
+    master.accept_workers(kTpSize);
+    master.broadcast_bytes(uid_sent.data(), uid_sent.size());
+
+    ink::TpStepCmd c1{};
+    c1.op = ink::TpOp::ForwardGreedy; c1.T = 3; c1.start_pos = 10; c1.slot_id = 0;
+    master.broadcast_cmd(c1, {101, 202, 303}, {}, {});
+
+    ink::TpStepCmd c2{};
+    c2.op = ink::TpOp::ForwardBatchDecode; c2.B = 2;
+    master.broadcast_cmd(c2, {42, 99}, {0, 1}, {15, 27});
+
+    ink::TpStepCmd c3{};
+    c3.op = ink::TpOp::ResetCache; c3.slot_id = 1;
+    master.broadcast_cmd(c3, {}, {}, {});
+
+    ink::TpStepCmd c4{};
+    c4.op = ink::TpOp::Shutdown;
+    master.broadcast_cmd(c4, {}, {}, {});
+
+    for (auto& th : workers) th.join();
+    EXPECT_EQ(workers_ok.load(), kTpSize - 1);
+    master.close_all();
+
+    // Verify clean peer disconnect detection
+    ink::TpControlLink master2;
+    int port2 = master2.listen_ephemeral("127.0.0.1");
+    std::atomic<bool> caught_disconnect{false};
+    std::thread w_disc([&]() {
+        ink::TpControlLink w;
+        w.connect_to("127.0.0.1", port2, 1);
+        ink::TpStepCmd cmd{};
+        std::vector<int32_t> toks, slots, pos;
+        try {
+            w.recv_cmd(cmd, toks, slots, pos);
+        } catch (const std::exception&) {
+            caught_disconnect.store(true);
+        }
+    });
+    master2.accept_workers(2);
+    master2.close_all();
+    w_disc.join();
+    EXPECT_TRUE(caught_disconnect.load());
+}
+
+static void test_ergo_async_read_queue_and_parallel_runner_errors() {
+    // 1. ErgoAsyncSlotQueue catches worker exceptions, clears busy_, notifies CV, and rethrows cleanly.
+    ink::ErgoAsyncSlotQueue<4> q;
+    q.start(2);
+    q.submit(0, []() { throw std::runtime_error("simulated short NVMe read"); });
+    bool caught = false;
+    try {
+        q.wait(0, true);
+    } catch (const std::runtime_error& e) {
+        caught = (std::string(e.what()).find("simulated short NVMe read") != std::string::npos);
+    }
+    EXPECT_TRUE(caught);
+    // Slot must be clean and reusable after an error.
+    std::atomic<int> ok_val{0};
+    q.submit(0, [&]() { ok_val.store(42); });
+    q.wait(0, true);
+    EXPECT_EQ(ok_val.load(), 42);
+    q.shutdown();
+
+    // 2. ErgoParallelTaskRunner joins all workers and rethrows worker exception without std::terminate.
+    bool runner_caught = false;
+    try {
+        ink::ErgoParallelTaskRunner::run(16, 4, [](size_t idx) {
+            if (idx == 5) throw std::runtime_error("simulated parallel RAM load failure");
+        });
+    } catch (const std::runtime_error& e) {
+        runner_caught = (std::string(e.what()).find("simulated parallel RAM load failure") != std::string::npos);
+    }
+    EXPECT_TRUE(runner_caught);
+}
+
+static void test_ergo_tp_config_agreement_handshake() {
+    ink::ErgoConfig cfg;
+    auto base_cfg = ink::ErgoTpLaunchConfig::make(cfg, 2, 32768, 4096, 1);
+
+    // 1. Matching configs succeed on both ranks.
+    {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_ok{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1);
+            ink::ergo_tp_validate_config_agreement(cl, 2, 1, base_cfg);
+            worker_ok.store(true);
+        });
+        master.accept_workers(2);
+        ink::ergo_tp_validate_config_agreement(master, 2, 0, base_cfg);
+        w.join();
+        EXPECT_TRUE(worker_ok.load());
+        master.close_all();
+    }
+
+    // 2. Mismatched max_chunk fails BOTH rank 0 and worker cleanly before serving.
+    {
+        auto bad_cfg = base_cfg;
+        bad_cfg.max_chunk = 512;
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_threw{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1);
+            try {
+                ink::ergo_tp_validate_config_agreement(cl, 2, 1, bad_cfg);
+            } catch (const std::runtime_error&) {
+                worker_threw.store(true);
+            }
+        });
+        master.accept_workers(2);
+        bool master_threw = false;
+        try {
+            ink::ergo_tp_validate_config_agreement(master, 2, 0, base_cfg);
+        } catch (const std::runtime_error&) {
+            master_threw = true;
+        }
+        w.join();
+        EXPECT_TRUE(master_threw);
+        EXPECT_TRUE(worker_threw.load());
+        master.close_all();
+    }
+
+    // 3. Mismatched num_dense_blocks and global_attention_every_n_layers are caught.
+    {
+        auto bad_dense = base_cfg;
+        bad_dense.num_dense_blocks = base_cfg.num_dense_blocks + 1;
+        std::string reason;
+        EXPECT_TRUE(!ink::ErgoTpLaunchConfig::matches(base_cfg, bad_dense, &reason));
+        EXPECT_TRUE(reason.find("num_dense_blocks") != std::string::npos);
+
+        auto bad_global = base_cfg;
+        bad_global.global_attention_every_n_layers = base_cfg.global_attention_every_n_layers + 2;
+        reason.clear();
+        EXPECT_TRUE(!ink::ErgoTpLaunchConfig::matches(base_cfg, bad_global, &reason));
+        EXPECT_TRUE(reason.find("global_attention_every_n_layers") != std::string::npos);
+    }
+
+    // 4. World-size mismatch (TP2 master vs TP4 worker) fails fast before NCCL init.
+    {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_threw{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            try {
+                cl.connect_to("127.0.0.1", port, 1, 20, /*expected_tp_size=*/4, 1000);
+            } catch (const std::runtime_error& e) {
+                worker_threw.store(std::string(e.what()).find("world-size mismatch") != std::string::npos);
+            }
+        });
+        bool master_threw = false;
+        try {
+            master.accept_workers(/*tp_size=*/2, 1000);
+        } catch (const std::runtime_error& e) {
+            master_threw = (std::string(e.what()).find("world-size mismatch") != std::string::npos);
+        }
+        w.join();
+        EXPECT_TRUE(master_threw);
+        EXPECT_TRUE(worker_threw.load());
+        master.close_all();
+    }
+
+    // 5. Missing rank times out boundedly instead of hanging forever.
+    {
+        ink::TpControlLink master;
+        (void)master.listen_ephemeral("127.0.0.1");
+        auto t0 = std::chrono::steady_clock::now();
+        bool timed_out = false;
+        try {
+            master.accept_workers(/*tp_size=*/4, /*accept_timeout_ms=*/120);
+        } catch (const std::runtime_error& e) {
+            timed_out = (std::string(e.what()).find("timed out") != std::string::npos);
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        EXPECT_TRUE(timed_out);
+        EXPECT_TRUE(elapsed_ms < 2000);
+        master.close_all();
+    }
+
+    // 6. Partial TpHello (only 4 bytes sent, socket held open past deadline) times out boundedly.
+    {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> stop_peer{false};
+        std::atomic<bool> sent_half{false};
+        std::thread partial_peer([&]() {
+            ink::socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+                int32_t half_hello = 1;
+                ssize_t n = ::send(fd, reinterpret_cast<const char*>(&half_hello), sizeof(half_hello), 0);
+                if (n == (ssize_t)sizeof(half_hello)) sent_half.store(true, std::memory_order_release);
+                auto peer_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                while (!stop_peer.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < peer_deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
+            ink::win32::close_socket(fd);
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        bool timed_out = false;
+        try {
+            master.accept_workers(/*tp_size=*/2, /*accept_timeout_ms=*/150);
+        } catch (const std::runtime_error& e) {
+            timed_out = (std::string(e.what()).find("timed out") != std::string::npos);
+        }
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        stop_peer.store(true, std::memory_order_release);
+        partial_peer.join();
+        EXPECT_TRUE(sent_half.load());
+        EXPECT_TRUE(timed_out);
+        EXPECT_TRUE(elapsed_ms < 2000);
+        master.close_all();
+    }
+
+    // 7. sync_startup_bool_or: delayed startup on worker/master, first command alignment, and disconnect abort.
+    {
+        auto run_startup_case = [](int delay_r0_ms, int delay_r1_ms, bool r0_val, bool r1_val, bool expect_any) {
+            ink::TpControlLink master;
+            int port = master.listen_ephemeral("127.0.0.1");
+            std::atomic<bool> w_ok{false};
+            std::thread w([&]() {
+                ink::TpControlLink cl;
+                cl.connect_to("127.0.0.1", port, 1, 20, 2, 1000);
+                if (delay_r1_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_r1_ms));
+                bool any = !expect_any;
+                cl.sync_startup_bool_or(2, 1, r1_val, any, 2000);
+                ink::TpStepCmd cmd{};
+                std::vector<int32_t> toks, slots, pos;
+                cl.recv_cmd(cmd, toks, slots, pos);
+                if (any == expect_any && cmd.op == ink::TpOp::ForwardGreedy && cmd.T == 3 && toks.size() == 3 && toks[1] == 42) {
+                    w_ok.store(true);
+                }
+            });
+            master.accept_workers(2, 1000);
+            if (delay_r0_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_r0_ms));
+            bool any0 = !expect_any;
+            master.sync_startup_bool_or(2, 0, r0_val, any0, 2000);
+            EXPECT_EQ(any0, expect_any);
+            ink::TpStepCmd cmd{};
+            cmd.op = ink::TpOp::ForwardGreedy;
+            cmd.T = 3;
+            master.broadcast_cmd(cmd, {11, 42, 99}, {}, {});
+            w.join();
+            EXPECT_TRUE(w_ok.load());
+            master.close_all();
+        };
+        // Delayed worker, OR=true
+        run_startup_case(0, 80, false, true, true);
+        // Delayed master, OR=false
+        run_startup_case(80, 0, false, false, false);
+
+        // Disconnected peer during sync_startup_bool_or throws & aborts (never conflates with out_any=true).
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::thread w_drop([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1, 20, 2, 1000);
+            cl.close_all();
+        });
+        master.accept_workers(2, 1000);
+        w_drop.join();
+        bool any_drop = false;
+        bool threw = false;
+        try {
+            master.sync_startup_bool_or(2, 0, false, any_drop, 1000);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+        EXPECT_TRUE(!any_drop);
+
+        // Worker sends its initial 1-byte value and disconnects before acking verdict -> Rank 0 MUST fail!
+        ink::TpControlLink master2;
+        int port2 = master2.listen_ephemeral("127.0.0.1");
+        std::thread w_drop_after_send([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port2, 1, 20, 2, 1000);
+            uint8_t my_val = 1u;
+            cl.send_to_master(&my_val, 1);
+            cl.close_all();
+        });
+        master2.accept_workers(2, 1000);
+        w_drop_after_send.join();
+        bool any_drop2 = false;
+        bool threw2 = false;
+        try {
+            master2.sync_startup_bool_or(2, 0, false, any_drop2, 1000);
+        } catch (const std::runtime_error&) {
+            threw2 = true;
+        }
+        EXPECT_TRUE(threw2);
+        EXPECT_TRUE(!any_drop2);
+    }
+}
+
+static void test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks() {
+    auto run_case = [](bool fail_rank0, bool fail_rank1) {
+        ink::TpControlLink master;
+        int port = master.listen_ephemeral("127.0.0.1");
+        std::atomic<bool> worker_aborted{false};
+        std::thread w([&]() {
+            ink::TpControlLink cl;
+            cl.connect_to("127.0.0.1", port, 1, 20, 2, 1000);
+            ink::ErgoAsyncSlotQueue<4> nvme;
+            nvme.start(1);
+            bool local_ok = true;
+            nvme.submit(0, [&]() {
+                if (fail_rank1) throw std::runtime_error("rank1 NVMe short read");
+            });
+            try {
+                nvme.wait(0, true);
+            } catch (const std::exception&) {
+                local_ok = false;
+            }
+            bool all_ok = cl.sync_step_status(2, 1, local_ok, 1000);
+            if (!all_ok) {
+                cl.close_all();
+                worker_aborted.store(true);
+            }
+            nvme.shutdown();
+        });
+
+        master.accept_workers(2, 1000);
+        ink::ErgoAsyncSlotQueue<4> nvme0;
+        nvme0.start(1);
+        bool local0_ok = true;
+        nvme0.submit(0, [&]() {
+            if (fail_rank0) throw std::runtime_error("rank0 NVMe short read");
+        });
+        try {
+            nvme0.wait(0, true);
+        } catch (const std::exception&) {
+            local0_ok = false;
+        }
+        bool all_ok = master.sync_step_status(2, 0, local0_ok, 1000);
+        bool master_aborted = false;
+        if (!all_ok) {
+            master.close_all();
+            master_aborted = true;
+        }
+        nvme0.shutdown();
+        w.join();
+        EXPECT_TRUE(master_aborted);
+        EXPECT_TRUE(worker_aborted.load());
+    };
+
+    // Worker short read unblocks master cleanly.
+    run_case(false, true);
+    // Master short read unblocks worker cleanly.
+    run_case(true, false);
+}
+
+static void test_ergo_packed_expert_validation_rejects_malformed() {
+    const int D = 256;
+    const int I = 128;
+    const auto l_q2 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q2_K_H64, D, I);
+    const auto l_q3 = ink::ErgoExpertLayout::make(ink::ErgoExpertQuant::Q3_G64, D, I);
+    const size_t stride = std::max(l_q2.total_bytes, l_q3.total_bytes);
+
+    std::vector<uint8_t> qmap = {
+        static_cast<uint8_t>(ink::ErgoExpertQuant::Q2_K_H64),
+        static_cast<uint8_t>(ink::ErgoExpertQuant::Q3_G64)
+    };
+    std::vector<int64_t> offsets = {0, (int64_t)l_q2.total_bytes, (int64_t)(l_q2.total_bytes + l_q3.total_bytes)};
+    const size_t packed_sz = (size_t)offsets.back();
+
+    // Valid packed experts pass.
+    ink::ergo_validate_packed_experts(2, qmap.data(), qmap.size(), offsets.data(), offsets.size(),
+                                      packed_sz, D, I, stride, "layers.1.feed_forward.");
+
+    auto expect_throws = [&](const std::vector<uint8_t>& qm, const std::vector<int64_t>& off,
+                             size_t psz, size_t st_stride) {
+        bool threw = false;
+        try {
+            ink::ergo_validate_packed_experts(2, qm.data(), qm.size(), off.data(), off.size(),
+                                              psz, D, I, st_stride, "layers.1.feed_forward.");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    };
+
+    // Wrong qmap / offsets length
+    expect_throws({qmap[0]}, offsets, packed_sz, stride);
+    expect_throws(qmap, {0, offsets[1]}, packed_sz, stride);
+    // Invalid quant ID
+    expect_throws({99, qmap[1]}, offsets, packed_sz, stride);
+    // Non-zero start offset
+    expect_throws(qmap, {64, offsets[1], offsets[2]}, packed_sz, stride);
+    // Non-monotonic offsets
+    expect_throws(qmap, {0, offsets[2], offsets[1]}, packed_sz, stride);
+    // Out-of-bounds offset
+    expect_throws(qmap, offsets, packed_sz - 1, stride);
+    // Layout size mismatch
+    expect_throws(qmap, {0, (int64_t)(l_q2.total_bytes - 64), offsets[2]}, packed_sz, stride);
+    // Exceeds staging stride
+    expect_throws(qmap, offsets, packed_sz, l_q2.total_bytes);
+}
+
+static void test_ergo_kv_plan_includes_max_chunk() {
+    ink::ErgoConfig cfg;
+    const size_t kv_chunk0 = ink::ErgoKvPolicy::total_kv_bytes(cfg, 32768, 1, true, 0, 0);
+    const size_t kv_chunk4096 = ink::ErgoKvPolicy::total_kv_bytes(cfg, 32768, 1, true, 0, 4096);
+    EXPECT_TRUE(kv_chunk4096 > kv_chunk0);
+    const auto plan0 = ink::ErgoTpMemoryPlan::compute(cfg, 2, (size_t)121u << 30, 32768, 1,
+                                                      ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q2_K_H64,
+                                                      1.0, true, true, (size_t)2560u << 20, 0);
+    const auto plan4096 = ink::ErgoTpMemoryPlan::compute(cfg, 2, (size_t)121u << 30, 32768, 1,
+                                                         ink::ErgoExpertQuant::Q2_K_H64, ink::ErgoExpertQuant::Q2_K_H64,
+                                                         1.0, true, true, (size_t)2560u << 20, 4096);
+    EXPECT_TRUE(plan4096.kv_cache_bytes_per_rank > plan0.kv_cache_bytes_per_rank);
+    const auto exl3_plan0 = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, (size_t)121u << 30, 32768, 1, {}, true, (size_t)2560u << 20, 0);
+    const auto exl3_plan8192 = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, (size_t)121u << 30, 32768, 1, {}, true, (size_t)2560u << 20, 8192);
+    EXPECT_TRUE(exl3_plan8192.kv_cache_bytes_per_rank > exl3_plan0.kv_cache_bytes_per_rank);
+    const auto exl3_plan32k = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, (size_t)121u << 30, 32768, 1, {}, true, (size_t)2560u << 20, 32768);
+    EXPECT_TRUE(exl3_plan32k.activation_reserve_bytes > ((size_t)2560u << 20));
+}
+
+static void test_ergo_tokenizer_encode_chat_non_special_added_token() {
+    // Newline is ONLY in added_tokens (special=false), absent from base vocab; <ctrl0>/<ctrl1>/<ctrl100> are special=true.
+    std::string tmp_tok = (std::filesystem::temp_directory_path() /
+        ("test_ergo_chat_added_nl_" + std::to_string((int)getpid()) + ".json")).string();
+    {
+        std::ofstream tf(tmp_tok);
+        tf << R"({
+          "model": {
+            "vocab": {
+              "U": 10, "s": 11, "e": 12, "r": 13,
+              "A": 14, "i": 15, "t": 16, "a": 17, "n": 18,
+              "h": 19, "o": 20, "<": 21, "c": 22, "l": 23, "0": 24, ">": 25
+            },
+            "merges": []
+          },
+          "added_tokens": [
+            {"id": 1, "content": "<ctrl0>", "special": true},
+            {"id": 2, "content": "<ctrl1>", "special": true},
+            {"id": 3, "content": "<ctrl100>", "special": true},
+            {"id": 4, "content": "\n", "special": false}
+          ]
+        })";
+    }
+    ink::Tokenizer tok;
+    tok.load(tmp_tok);
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::Ergo);
+    auto req = json::parse(R"({
+      "messages": [
+        {"role": "user", "content": "hi\n<ctrl0>"}
+      ]
+    })");
+    auto ids = tok.encode_chat(req);
+    // Must contain non-special added newline id=4 (both from user text and separator before Assistant).
+    int nl_count = 0;
+    int ctrl0_count = 0;
+    for (int32_t id : ids) {
+        if (id == 4) ++nl_count;
+        if (id == 1) ++ctrl0_count;
+    }
+    EXPECT_EQ(nl_count, 2);
+    // <ctrl0> appears ONLY twice as real chat template delimiters (User<ctrl0>, Assistant<ctrl0>),
+    // NEVER from the literal "<ctrl0>" inside the user message!
+    EXPECT_EQ(ctrl0_count, 2);
+    std::remove(tmp_tok.c_str());
+}
+
+static void write_minimal_safetensors(const std::filesystem::path& path,
+                                      const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, size_t>>& specs) {
+    std::string hdr = "{";
+    size_t off = 0;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (i > 0) hdr += ",";
+        const auto& [name, dtype, shape, nbytes] = specs[i];
+        hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+        for (size_t j = 0; j < shape.size(); ++j) {
+            if (j > 0) hdr += ",";
+            hdr += std::to_string(shape[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nbytes) + "]}";
+        off += nbytes;
+    }
+    hdr += "}";
+    uint64_t hlen = (uint64_t)hdr.size();
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr.data(), (std::streamsize)hdr.size());
+    std::vector<uint8_t> zeros(off, 0u);
+    if (!zeros.empty()) f.write(reinterpret_cast<const char*>(zeros.data()), (std::streamsize)zeros.size());
+}
+
+static void test_ergo_exl3_config_detection_and_index_free_safetensors() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("wg_ergo_exl3_cfg_" + std::to_string((long)getpid()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << R"({
+          "architectures": ["ErgoForCausalLM"],
+          "model_type": "ergo",
+          "vocab_size": 262144,
+          "hidden_size": 8192,
+          "num_hidden_layers": 64,
+          "num_dense_blocks": 1,
+          "first_dense_intermediate_size": 32768,
+          "moe_intermediate_size": 4096,
+          "shared_intermediate_size": 8192,
+          "num_attention_heads": 64,
+          "num_key_value_heads": 8,
+          "head_dim": 128,
+          "num_experts": 256,
+          "num_experts_per_tok": 8,
+          "quantization_config": {
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "out_scales": "always",
+            "dense_bits": 5.0,
+            "head_bits": 6.0,
+            "bits_per_projection": {
+              "up_proj": 2.5,
+              "down_proj": 2.5
+            }
+          }
+        })";
+    }
+
+    EXPECT_TRUE(ink::ErgoConfig::is_ergo_model_dir(dir.string()));
+    auto cfg = ink::ErgoConfig::load((dir / "config.json").string());
+    EXPECT_TRUE(cfg.is_exl3());
+    EXPECT_EQ(cfg.quant_method, std::string("exl3"));
+    EXPECT_EQ(cfg.exl3_codebook, std::string("mul1"));
+    EXPECT_EQ(cfg.exl3_out_scales, std::string("always"));
+    EXPECT_TRUE(std::fabs(cfg.exl3_dense_bits - 5.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(cfg.exl3_head_bits - 6.0) < 1e-6);
+    EXPECT_TRUE(std::fabs(cfg.exl3_up_bits - 2.5) < 1e-6);
+    EXPECT_TRUE(std::fabs(cfg.exl3_down_bits - 2.5) < 1e-6);
+    EXPECT_EQ(ink::parse_ergo_expert_quant("exl3"), ink::ErgoExpertQuant::EXL3);
+    EXPECT_EQ(std::string(ink::ergo_expert_quant_name(ink::ErgoExpertQuant::EXL3)), std::string("exl3"));
+
+    // Index-free multi-shard safetensors directory (model-dense + model-experts without index.json)
+    write_minimal_safetensors(dir / "model-dense-00001.safetensors", {
+        {"layers.0.attention.wqkv.trellis", "I16", {8, 10, 80}, 8u * 10u * 80u * 2u},
+        {"layers.0.attention.wqkv.suh", "F16", {128}, 128u * 2u},
+        {"layers.0.attention.wqkv.svh", "F16", {160}, 160u * 2u},
+        {"layers.0.attention.wqkv.mul1", "I32", {}, 4u},
+        {"output.trellis", "I16", {8, 8, 96}, 8u * 8u * 96u * 2u},
+        {"output.suh", "F16", {128}, 128u * 2u},
+        {"output.svh", "F16", {128}, 128u * 2u},
+    });
+    write_minimal_safetensors(dir / "model-experts-01.safetensors", {
+        {"model.layers.1.mlp.experts.0.up_proj.trellis", "I16", {8, 8, 40}, 8u * 8u * 40u * 2u},
+        {"model.layers.1.mlp.experts.0.up_proj.suh", "F16", {128}, 128u * 2u},
+        {"model.layers.1.mlp.experts.0.up_proj.svh", "F16", {128}, 128u * 2u},
+        {"model.layers.1.mlp.experts.0.down_proj.trellis", "I16", {8, 8, 52}, 8u * 8u * 52u * 2u},
+        {"model.layers.1.mlp.experts.0.down_proj.suh", "F16", {128}, 128u * 2u},
+        {"model.layers.1.mlp.experts.0.down_proj.svh", "F16", {128}, 128u * 2u},
+    });
+
+    SafetensorsFile st;
+    st.open_dir(dir.string());
+    EXPECT_EQ(st.shard_count(), (size_t)2u);
+    EXPECT_TRUE(st.has("layers.0.attention.wqkv.trellis"));
+    EXPECT_TRUE(st.has("output.trellis"));
+    EXPECT_TRUE(st.has("model.layers.1.mlp.experts.0.up_proj.trellis"));
+    EXPECT_TRUE(st.has("model.layers.1.mlp.experts.0.down_proj.trellis"));
+    EXPECT_EQ(st.info("model.layers.1.mlp.experts.0.up_proj.trellis").shape[2], (int64_t)40);
+    EXPECT_EQ(st.info("model.layers.1.mlp.experts.0.down_proj.trellis").shape[2], (int64_t)52);
+    st.close_all();
+
+    // Duplicate tensor name across index-free shards must be rejected
+    write_minimal_safetensors(dir / "model-experts-02.safetensors", {
+        {"output.suh", "F16", {128}, 128u * 2u},
+    });
+    bool threw_dup = false;
+    try {
+        SafetensorsFile st_dup;
+        st_dup.open_dir(dir.string());
+    } catch (const std::runtime_error& e) {
+        threw_dup = (std::string(e.what()).find("Duplicate tensor") != std::string::npos);
+    }
+    EXPECT_TRUE(threw_dup);
+
+    // Unsupported EXL3 codebook (e.g. "mcg") must be rejected at config load
+    {
+        std::ofstream cf(dir / "config_bad_cb.json");
+        cf << R"({"model_type":"ergo","quantization_config":{"quant_method":"exl3","codebook":"mcg"}})";
+    }
+    bool threw_cb = false;
+    try {
+        (void)ink::ErgoConfig::load((dir / "config_bad_cb.json").string());
+    } catch (const std::runtime_error& e) {
+        threw_cb = (std::string(e.what()).find("Unsupported EXL3 codebook") != std::string::npos);
+    }
+    EXPECT_TRUE(threw_cb);
+
+    fs::remove_all(dir);
+}
+
+static void test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan() {
+    // Validate bit-width encoding across integer, half, quarter, and eighth-bit widths
+    const double valid_bpws[] = {1.0, 1.5, 2.0, 2.25, 2.5, 2.625, 2.75, 3.0, 3.25, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0};
+    for (double bpw : valid_bpws) {
+        uint16_t bpb = ink::ErgoExl3Spec::bpb_from_bpw(bpw);
+        EXPECT_TRUE(ink::ErgoExl3Spec::is_valid_bpb(bpb));
+        EXPECT_TRUE(std::fabs(ink::ErgoExl3Spec::bpw_from_bpb(bpb) - bpw) < 1e-9);
+    }
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(0));
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(14));
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(41)); // odd bpb rejected
+    EXPECT_TRUE(!ink::ErgoExl3Spec::is_valid_bpb(130));
+    EXPECT_EQ(ink::ErgoExl3Spec::frac_mask_for_bpb(40), 0xAAAAu); // 2.5 bpw exact exllamav3 mask
+    EXPECT_EQ(ink::ErgoExl3Spec::frac_mask_for_bpb(36), 0x8888u); // 2.25 bpw quarter-bit mask
+
+    // Uniform 2.5 bpw expert blob sizing (D=8192, I=4096)
+    auto l_25 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 40, 40);
+    EXPECT_EQ(l_25.len_up_a, (size_t)10485760u);
+    EXPECT_EQ(l_25.len_down_a, (size_t)10485760u);
+    EXPECT_EQ(l_25.len_up_sc, (size_t)16384u);
+    EXPECT_EQ(l_25.len_up_b, (size_t)8192u);
+    EXPECT_EQ(l_25.total_bytes % 64u, (size_t)0u);
+
+    // Heterogeneous per-expert bit-widths (up_proj != down_proj)
+    auto l_20_25 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 32, 40);
+    auto l_2625_30 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 42, 48);
+    auto l_30_325 = ink::ErgoExpertLayout::make_exl3(8192, 4096, 48, 52);
+    EXPECT_TRUE(l_20_25.total_bytes < l_25.total_bytes);
+    EXPECT_TRUE(l_25.total_bytes < l_2625_30.total_bytes);
+    EXPECT_TRUE(l_2625_30.total_bytes < l_30_325.total_bytes);
+    EXPECT_EQ(l_30_325.up_bpb, (uint16_t)48u);
+    EXPECT_EQ(l_30_325.down_bpb, (uint16_t)52u);
+
+    // TP=4 on 4x DGX Spark (121.7 GiB/rank): uniform 2.5 bpw (~336.8 GiB) fits 100% RAM-resident
+    ink::ErgoConfig cfg;
+    cfg.quant_method = "exl3";
+    cfg.exl3_dense_bits = 5.0;
+    cfg.exl3_head_bits = 6.0;
+    cfg.exl3_up_bits = 2.5;
+    cfg.exl3_down_bits = 2.5;
+    const size_t kSparkMem = (size_t)(121.7 * 1024.0 * 1024.0 * 1024.0);
+    const size_t kGiB = (size_t)1u << 30;
+
+    auto tp4_u = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, kSparkMem, 32768, 1);
+    EXPECT_TRUE(tp4_u.fits());
+    EXPECT_EQ(tp4_u.experts_per_rank, 63 * 64);
+    EXPECT_TRUE(tp4_u.free_bytes_per_rank >= 25u * kGiB);
+
+    // Heterogeneous mixed 2.0-3.25 bpw map on TP=4 (fits) and TP=2 (exceeds 121.7 GiB -> Cold-MoE NVMe)
+    std::vector<std::pair<uint16_t, uint16_t>> mixed = {
+        {32, 36}, // 2.0 / 2.25
+        {36, 40}, // 2.25 / 2.5
+        {40, 42}, // 2.5 / 2.625
+        {44, 48}, // 2.75 / 3.0
+        {48, 52}, // 3.0 / 3.25
+    };
+    auto tp4_m = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, kSparkMem, 32768, 1, mixed);
+    EXPECT_TRUE(tp4_m.fits());
+    auto tp2_m = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 2, kSparkMem, 32768, 1, mixed);
+    EXPECT_TRUE(!tp2_m.fits()); // triggers Cold-MoE NVMe offload on 2x Sparks
+    EXPECT_EQ(tp2_m.experts_per_rank, 63 * 128);
+
+    // Imbalanced per-rank heterogeneous map: rank 0 at 1.0 bpw, ranks 1..3 at 8.0 bpw must report !fits()
+    std::vector<std::pair<uint16_t, uint16_t>> imbalanced(256, {128, 128});
+    for (int e = 0; e < 64; ++e) imbalanced[e] = {16, 16};
+    auto tp4_imb = ink::ErgoTpMemoryPlan::compute_exl3(cfg, 4, kSparkMem, 32768, 1, imbalanced);
+    EXPECT_TRUE(!tp4_imb.fits());
+}
+
+static void test_ergo_exl3_mul1_tile_decode_and_half_bit_parity() {
+    // 0) Independent golden mul1 codebook state -> weight reference values
+    const std::pair<uint16_t, float> golden_mul1[] = {
+        {0x0000u, -3.453125f},
+        {0x0001u, 0.641113281f},
+        {0x1234u, -0.577148438f},
+        {0x7FFFu, 1.94726562f},
+        {0x8000u, -0.868164062f},
+        {0xFFFFu, -0.651367188f},
+    };
+    for (const auto& [st_u16, want_f32] : golden_mul1) {
+        EXPECT_TRUE(std::fabs(ink::ErgoExl3Spec::decode_mul1_host(st_u16) - want_f32) < 1e-6f);
+    }
+
+    // 1) FWHT-128 involution property
+    std::vector<float> hv(256), hv_orig(256);
+    for (size_t i = 0; i < 256; ++i) hv[i] = hv_orig[i] = std::sin((float)i * 0.27f) + ((i == 13) ? 7.5f : 0.0f);
+    ink::ErgoExl3Spec::fwht128_host(hv.data(), hv.size());
+    ink::ErgoExl3Spec::fwht128_host(hv.data(), hv.size());
+    for (size_t i = 0; i < 256; ++i) {
+        EXPECT_TRUE(std::fabs(hv[i] - hv_orig[i]) < 1e-4f);
+    }
+    bool threw_unaligned = false;
+    try {
+        std::vector<float> bad_hv(129, 0.0f);
+        ink::ErgoExl3Spec::fwht128_host(bad_hv.data(), bad_hv.size());
+    } catch (const std::invalid_argument&) {
+        threw_unaligned = true;
+    }
+    EXPECT_TRUE(threw_unaligned);
+
+    // 2) Integer bitrate parity (1..8 bpw) against independent integer ring formula
+    auto make_words = [](size_t nw, uint32_t seed) {
+        std::vector<uint32_t> w(nw);
+        uint32_t s = seed;
+        for (size_t i = 0; i < nw; ++i) {
+            s = s * 1664525u + 1013904223u;
+            w[i] = s;
+        }
+        return w;
+    };
+
+    for (int bits : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        const uint16_t bpb = (uint16_t)(bits * 16);
+        const int nw = bits * 8;
+        auto words = make_words((size_t)nw, 100u + (uint32_t)bits);
+        float got[16][16];
+        ink::ErgoExl3Spec::decode_tile_host(words.data(), bpb, got);
+        for (int lane = 0; lane < 32; ++lane) {
+            int r0 = (lane % 4) * 2;
+            int c0 = lane / 4;
+            int rows[8] = {r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9};
+            int cols[8] = {c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8};
+            for (int j = 0; j < 8; ++j) {
+                int t_off = lane * 8 + j;
+                int b0 = (t_off + 257) * bits - 16;
+                int b1 = b0 + 16;
+                int i0 = b0 / 32;
+                int i1 = (b1 - 1) / 32;
+                int s0 = (i1 + 1) * 32 - b1;
+                uint64_t merged = ((uint64_t)words[i0 % nw] << 32) | (uint64_t)words[i1 % nw];
+                uint16_t state = (uint16_t)((merged >> s0) & 0xFFFFu);
+                float ref = ink::ErgoExl3Spec::decode_mul1_host(state);
+                EXPECT_TRUE(std::fabs(got[rows[j]][cols[j]] - ref) == 0.0f);
+            }
+        }
+    }
+
+    // 3) Half-integer bitrate parity (1.5, 2.5, 3.5 bpw) against exllamav3 dq8_half<KA> formula
+    for (int ka : {1, 2, 3}) {
+        const uint16_t bpb = (uint16_t)(ka * 16 + 8);
+        const int bits2 = 2 * ka + 1;
+        const int nw = 4 * bits2;
+        const int gspan = 18 + 3 * ka;
+        auto words = make_words((size_t)nw, 700u + (uint32_t)ka);
+        float got[16][16];
+        ink::ErgoExl3Spec::decode_tile_host(words.data(), bpb, got);
+
+        auto fshf_r = [](uint32_t lo, uint32_t hi, uint32_t s) -> uint32_t {
+            uint64_t merged = ((uint64_t)hi << 32) | (uint64_t)lo;
+            return (uint32_t)(merged >> (s & 31u));
+        };
+        for (int lane = 0; lane < 32; ++lane) {
+            int t_off = lane * 8;
+            int e7 = ((t_off >> 1) + 4) * bits2 + 128 * bits2;
+            int e3 = e7 - 2 * bits2;
+            uint32_t w[8];
+            {
+                int hi = (e7 - 1) >> 5, lo = (e7 - gspan) >> 5;
+                uint32_t s = (uint32_t)((-e7) & 31);
+                uint32_t t = fshf_r(words[hi % nw], words[lo % nw], s);
+                w[7] = t & 0xFFFFu;
+                w[6] = (t >> (ka + 1)) & 0xFFFFu;
+                w[5] = (t >> (2 * ka + 1)) & 0xFFFFu;
+                w[4] = (t >> (3 * ka + 2)) & 0xFFFFu;
+            }
+            {
+                int hi = (e3 - 1) >> 5, lo = (e3 - gspan) >> 5;
+                uint32_t s = (uint32_t)((-e3) & 31);
+                uint32_t t = fshf_r(words[hi % nw], words[lo % nw], s);
+                w[3] = t & 0xFFFFu;
+                w[2] = (t >> (ka + 1)) & 0xFFFFu;
+                w[1] = (t >> (2 * ka + 1)) & 0xFFFFu;
+                w[0] = (t >> (3 * ka + 2)) & 0xFFFFu;
+            }
+            int r0 = (lane & 3) * 2;
+            int c0 = lane >> 2;
+            int rows[8] = {r0, r0 + 1, r0 + 8, r0 + 9, r0, r0 + 1, r0 + 8, r0 + 9};
+            int cols[8] = {c0, c0, c0, c0, c0 + 8, c0 + 8, c0 + 8, c0 + 8};
+            for (int j = 0; j < 8; ++j) {
+                float ref = ink::ErgoExl3Spec::decode_mul1_host((uint16_t)w[j]);
+                EXPECT_TRUE(std::fabs(got[rows[j]][cols[j]] - ref) == 0.0f);
+            }
+        }
+    }
+
+    // 4) Quarter-bit / eighth-bit (2.25, 2.625, 2.75, 3.25 bpw) exact pack->decode reference parity
+    //    using independently specified period-16 bit schedules (not sourced from frac_mask_for_bpb)
+    const std::pair<uint16_t, uint32_t> frac_cases[] = {
+        {36u, 0x8888u}, // 2.25  bpw: 4 extra bits at positions 3,7,11,15
+        {42u, 0xDADAu}, // 2.625 bpw: 10 extra bits at positions 1,3,4,6,7,9,11,12,14,15
+        {44u, 0xEEEEu}, // 2.75  bpw: 12 extra bits at positions 1,2,3,5,6,7,9,10,11,13,14,15
+        {52u, 0x8888u}, // 3.25  bpw: 4 extra bits at positions 3,7,11,15
+    };
+    for (const auto& [bpb, mask] : frac_cases) {
+        const int nw = (int)(bpb >> 1);
+        const int ka = (int)(bpb >> 4);
+        const int R = nw * 32;
+        std::vector<uint32_t> words((size_t)nw, 0u);
+        std::vector<uint8_t> ring_bits((size_t)R, 0u);
+        uint32_t seed = 900u + bpb;
+        int pos = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int d = ka + (int)((mask >> (i & 15)) & 1u);
+            seed = seed * 1664525u + 1013904223u;
+            const uint32_t v = (seed >> 16) & ((1u << d) - 1u);
+            for (int b = d - 1; b >= 0; --b, ++pos) {
+                uint8_t bit = (uint8_t)((v >> b) & 1u);
+                ring_bits[(size_t)pos] = bit;
+                if (bit) words[(size_t)(pos >> 5)] |= (1u << (31 - (pos & 31)));
+            }
+        }
+        EXPECT_EQ(pos, R);
+
+        float got[16][16];
+        ink::ErgoExl3Spec::decode_tile_host(words.data(), bpb, got);
+        int end_bit = 0;
+        for (int i = 0; i < 256; ++i) {
+            end_bit += ka + (int)((mask >> (i & 15)) & 1u);
+            uint16_t ref_state = 0u;
+            for (int b = 0; b < 16; ++b) {
+                int rp = (end_bit - 16 + b) % R;
+                if (rp < 0) rp += R;
+                ref_state = (uint16_t)((ref_state << 1) | ring_bits[(size_t)rp]);
+            }
+            const int lane = i >> 3;
+            const int j = i & 7;
+            const int r = (lane & 3) * 2 + (j & 1) + ((j & 2) ? 8 : 0);
+            const int c = (lane >> 2) + ((j & 4) ? 8 : 0);
+            const float ref = ink::ErgoExl3Spec::decode_mul1_host(ref_state);
+            EXPECT_TRUE(std::fabs(got[r][c] - ref) == 0.0f);
+        }
+    }
 }
 
 static void test_reserve_answer_tokens_and_truncated_in_reasoning() {
@@ -12295,7 +14319,14 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
     EXPECT_EQ(scaled_gemv_out, 0.01f);
 }
 
+#include "test_expert_offload.inc"
+
 int main() {
+    run_test("test_expert_read_slices_and_packed_records", test_expert_read_slices_and_packed_records);
+    run_test("test_expert_read_bounds_and_failure", test_expert_read_bounds_and_failure);
+    run_test("test_expert_pool_limits_and_protection", test_expert_pool_limits_and_protection);
+    run_test("test_expert_pipeline_completion_and_recovery", test_expert_pipeline_completion_and_recovery);
+    run_test("test_expert_slot_failed_replacement", test_expert_slot_failed_replacement);
 #ifdef _WIN32
     ink::win32::ensure_winsock();
 #endif
@@ -12366,6 +14397,8 @@ int main() {
     run_test("test_ssd_eviction_is_lru_not_fifo", test_ssd_eviction_is_lru_not_fifo);
     run_test("test_ssd_striped_failed_overwrite_leaves_no_stale_stripes", test_ssd_striped_failed_overwrite_leaves_no_stale_stripes);
     run_test("test_metal_smallbox_memory_planner_and_lru", test_metal_smallbox_memory_planner_and_lru);
+    run_test("test_metal_cold_expert_lru_prefill_does_not_pollute", test_metal_cold_expert_lru_prefill_does_not_pollute);
+    run_test("test_tier_lfu_aged_lru_policy_learned_score", test_tier_lfu_aged_lru_policy_learned_score);
     run_test("test_metal_ssd_prefix_cache_bf16_roundtrip", test_metal_ssd_prefix_cache_bf16_roundtrip);
     run_test("test_dashboard_telemetry_kv_history_and_recent_requests", test_dashboard_telemetry_kv_history_and_recent_requests);
     run_test("test_dashboard_html_shell_and_zero_cdn", test_dashboard_html_shell_and_zero_cdn);
@@ -12495,6 +14528,26 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_ergo_hot_expert_profile_ranking_and_json_roundtrip", test_ergo_hot_expert_profile_ranking_and_json_roundtrip);
+    run_test("test_ergo_cpu_q3_vnni_i8_activation_parity", test_ergo_cpu_q3_vnni_i8_activation_parity);
+    run_test("test_ergo_batch_cpu_expert_dedup_and_parity", test_ergo_batch_cpu_expert_dedup_and_parity);
+    run_test("test_ergo_gpu0_schedule_vram_before_dma_before_nvme", test_ergo_gpu0_schedule_vram_before_dma_before_nvme);
+    run_test("test_ergo_selective_fp8_kv_memory_and_layer_policy", test_ergo_selective_fp8_kv_memory_and_layer_policy);
+    run_test("test_ergo_q2_up_q3_dn_layout_and_cpu_parity", test_ergo_q2_up_q3_dn_layout_and_cpu_parity);
+    run_test("test_ergo_q2_k_asym_and_q3_g64_layout_and_cpu_parity", test_ergo_q2_k_asym_and_q3_g64_layout_and_cpu_parity);
+    run_test("test_ergo_hadamard_q2_k_and_q1_58_layout_and_cpu_parity", test_ergo_hadamard_q2_k_and_q1_58_layout_and_cpu_parity);
+    run_test("test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget", test_ergo_tp4_and_tp2_sharding_and_spark_memory_budget);
+    run_test("test_ergo_tp4_ep4_simulated_numerical_parity", test_ergo_tp4_ep4_simulated_numerical_parity);
+    run_test("test_ergo_tp4_control_link_handshake_broadcast_and_shutdown", test_ergo_tp4_control_link_handshake_broadcast_and_shutdown);
+    run_test("test_ergo_async_read_queue_and_parallel_runner_errors", test_ergo_async_read_queue_and_parallel_runner_errors);
+    run_test("test_ergo_tp_config_agreement_handshake", test_ergo_tp_config_agreement_handshake);
+    run_test("test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks", test_ergo_tp_single_rank_nvme_fault_unblocks_all_ranks);
+    run_test("test_ergo_packed_expert_validation_rejects_malformed", test_ergo_packed_expert_validation_rejects_malformed);
+    run_test("test_ergo_kv_plan_includes_max_chunk", test_ergo_kv_plan_includes_max_chunk);
+    run_test("test_ergo_tokenizer_encode_chat_non_special_added_token", test_ergo_tokenizer_encode_chat_non_special_added_token);
+    run_test("test_ergo_exl3_config_detection_and_index_free_safetensors", test_ergo_exl3_config_detection_and_index_free_safetensors);
+    run_test("test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan", test_ergo_exl3_heterogeneous_bitwidth_layout_and_tp_memory_plan);
+    run_test("test_ergo_exl3_mul1_tile_decode_and_half_bit_parity", test_ergo_exl3_mul1_tile_decode_and_half_bit_parity);
     run_test("test_reserve_answer_tokens_and_truncated_in_reasoning", test_reserve_answer_tokens_and_truncated_in_reasoning);
     run_test("test_storage_preflight_nvme_hmb_and_slave_chains", test_storage_preflight_nvme_hmb_and_slave_chains);
     run_test("test_portable_snapdragon_arm_riscv_rvv_and_topology", test_portable_snapdragon_arm_riscv_rvv_and_topology);
@@ -13934,6 +15987,7 @@ int main() {
             int slot_prompt_len[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             std::vector<int> slot_dspark_positions[8];
 
+            std::atomic<int> first_prefill_gate{0};
             MockRaggedChainedBackend(bool chained) : enable_chained(chained) {
                 max_slots = 4;
                 max_seq_len = 2048;
@@ -13983,6 +16037,11 @@ int main() {
                 }
             }
             int32_t forward_and_greedy(const int32_t* toks, int T, int pos, int sid) override {
+                // Give sibling localhost client threads time to enqueue before decode begins
+                // so both unchained and chained runs deterministically coalesce all 4 slots.
+                if (first_prefill_gate.exchange(1, std::memory_order_relaxed) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
                 if (pos == 0 && sid >= 0 && sid < 8) {
                     detect_tag(toks, T, sid);
                     slot_prompt_len[sid] = T;
@@ -13992,6 +16051,9 @@ int main() {
             bool forward_batch_prefill_greedy(
                 const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                 const int32_t* h_lens, int n_reqs, int32_t* h_out_tokens) override {
+                if (n_reqs < 4 && first_prefill_gate.exchange(1, std::memory_order_relaxed) == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
                 int off = 0;
                 for (int r = 0; r < n_reqs; ++r) {
                     int sid = h_slots[r];
@@ -14143,8 +16205,13 @@ int main() {
             const int max_toks[4] = {18, 12, 16, 20};
             cov::HttpResp resps[4];
             std::thread ts[4];
+            std::atomic<int> ready{0};
             for (int i = 0; i < 4; ++i) {
                 ts[i] = std::thread([&, i]() {
+                    ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (ready.load(std::memory_order_acquire) < 4) {
+                        std::this_thread::yield();
+                    }
                     std::string extra = "\"temperature\":0.0,\"max_tokens\":" + std::to_string(max_toks[i]);
                     resps[i] = cov::http_req(port, "POST", "/v1/chat/completions", cov::chat_body(prompts[i], extra));
                 });
@@ -14178,6 +16245,7 @@ int main() {
             EXPECT_TRUE(!ch.content[i].empty());
         }
         // Chained mode must reuse cached next-round batch drafts (strictly fewer unchained draft_batch calls).
+        EXPECT_TRUE(ch.draft_calls < ch.chained_calls);
         EXPECT_TRUE(ch.draft_calls < ref.draft_calls);
     });
 
@@ -15976,6 +18044,755 @@ int main() {
             ink::win32::close_socket(lfd);
         }
     });
+
+    run_test("test_http_malformed_request_line_and_header_name_ows", []() {
+        // Unit tests for RFC 7230 §3.2.4 header-name whitespace helper
+        EXPECT_TRUE(!ink::has_invalid_header_name_ows("GET /health HTTP/1.1"));
+        EXPECT_TRUE(!ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok"));
+        EXPECT_TRUE(!ink::has_invalid_header_name_ows("POST /v1/chat/completions HTTP/1.1\r\nContent-Length:   42"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("POST /v1/chat/completions HTTP/1.1\r\nContent-Length : 42"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("POST /v1/chat/completions HTTP/1.1\r\nContent-Length\t: 42"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\n Host: 127.0.0.1"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\n\tHost: 127.0.0.1"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\nX-Foo Bar: 1"));
+        EXPECT_TRUE(ink::has_invalid_header_name_ows("GET /health HTTP/1.1\r\nHost: a\r\n folded-continuation"));
+
+        // Live server with API key enabled: malformed request line and header-name OWS must return 400 BEFORE auth/framing
+        struct AuthEdgeServer : public ink::HttpServerBase {
+            AuthEdgeServer(int port)
+                : ink::HttpServerBase("edge-auth", port, "", "secret-key", false, "", "mock", 1, 512, false) {}
+            void handle_chat(ink::socket_t fd, const json::Value&) override {
+                send_json(fd, 200, "{\"ok\":true}");
+            }
+            void log_listening() const override {}
+        };
+
+        const int port = e7::free_tcp_port();
+        auto srv = std::make_unique<AuthEdgeServer>(port);
+        std::thread srv_thr([&]() { srv->run(); });
+        struct StopGuard {
+            AuthEdgeServer* s;
+            std::thread* t;
+            ~StopGuard() {
+                if (s) s->request_stop();
+                if (t && t->joinable()) t->join();
+            }
+        } stop_guard{srv.get(), &srv_thr};
+
+        bool ready = false;
+        for (int i = 0; i < 100; ++i) {
+            auto r = cov::http_req(port, "GET", "/health");
+            if (r.status == 200) { ready = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(ready);
+
+        auto send_raw_and_read = [&](const std::string& raw) -> std::string {
+            ink::socket_t cfd = cov::connect_port(port);
+            if (cfd == ink::kInvalidSocket) return "";
+            ink::HttpServerBase::set_socket_timeout_ms(cfd, SO_RCVTIMEO, 1000);
+            (void)ink::HttpServerBase::send_all(cfd, raw);
+            std::string resp;
+            char buf[2048];
+            while (true) {
+                ssize_t n = ::recv(cfd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<size_t>(n));
+            }
+            ink::win32::close_socket(cfd);
+            return resp;
+        };
+
+        // Malformed request line -> 400 (not 401/404)
+        {
+            std::string r1 = send_raw_and_read("MALFORMED\r\nHost: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r1.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r2 = send_raw_and_read("GET\r\n\r\n");
+            EXPECT_TRUE(r2.find("HTTP/1.1 400 ") != std::string::npos);
+        }
+
+        // Header-name whitespace before ':' -> 400
+        {
+            std::string r_sp = send_raw_and_read(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 5\r\n\r\nhello");
+            EXPECT_TRUE(r_sp.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_tab = send_raw_and_read(
+                "GET /health HTTP/1.1\r\nHost\t: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r_tab.find("HTTP/1.1 400 ") != std::string::npos);
+
+            std::string r_lead = send_raw_and_read(
+                "GET /health HTTP/1.1\r\n Host: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r_lead.find("HTTP/1.1 400 ") != std::string::npos);
+        }
+
+        // Valid request with valid headers still works as expected
+        {
+            std::string r_ok = send_raw_and_read("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            EXPECT_TRUE(r_ok.find("HTTP/1.1 200 ") != std::string::npos);
+        }
+    });
+
+    run_test("deepseek_ssd_slot_cache_flush_wakeup_and_duplicate_commit_reconcile", []() {
+        namespace fs = std::filesystem;
+        std::string base = (fs::temp_directory_path() / ("warpgrid_ds_ssd_polish_test_" + std::to_string((int)getpid()))).string();
+        std::error_code ec;
+        fs::remove_all(base, ec);
+
+        const uint64_t fp = 0xCAFEBABE12345678ULL;
+        auto make_toks = [](int base_val, int n) {
+            std::vector<int32_t> t((size_t)n);
+            for (int i = 0; i < n; ++i) t[(size_t)i] = base_val + i;
+            return t;
+        };
+        auto make_payload = [](uint8_t seed, size_t n) {
+            std::vector<uint8_t> p(n);
+            for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)((seed + i * 17u) & 0xFFu);
+            return p;
+        };
+
+        auto t1 = make_toks(1000, 1024);
+        auto p1 = make_payload(0x11, 4096);
+        auto t2 = make_toks(5000, 1024);
+        auto p2 = make_payload(0x22, 4096);
+
+        // 1. flush_cv_ wakeup: sync save(t1) wakes immediately when t1's in_flight_ clears,
+        //    even while t2 remains in pending_ and t1's on_done callback is still running.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base + "/wakeup", fp, 1.0);
+            cache.pause_writer_for_test(true);
+
+            std::mutex sync_mu;
+            std::condition_variable sync_cv;
+            bool sync_done = false;
+            bool sync_ok = false;
+            std::atomic<bool> woke_before_cb_timeout{false};
+
+            EXPECT_TRUE(cache.save_async(t1, p1, [&](bool ok, double) {
+                if (!ok) return;
+                // Wait for the concurrent sync save(t1) to finish while t2 is still in pending_.
+                // Without unconditional flush_cv_.notify_all() on in_flight_.reset(), this deadlocks/times out.
+                std::unique_lock<std::mutex> lk(sync_mu);
+                bool finished = sync_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return sync_done; });
+                woke_before_cb_timeout.store(finished, std::memory_order_release);
+            }));
+            // Second unrelated entry ensures pending_ is non-empty when t1 finishes.
+            EXPECT_TRUE(cache.save_async(t2, p2));
+
+            std::atomic<bool> sync_started{false};
+            std::thread sync_thr([&]() {
+                sync_started.store(true, std::memory_order_release);
+                bool ok = cache.save(t1, p1);
+                {
+                    std::lock_guard<std::mutex> lk(sync_mu);
+                    sync_ok = ok;
+                    sync_done = true;
+                }
+                sync_cv.notify_all();
+            });
+            while (!sync_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            // Give sync_thr a moment to enter flush_cv_.wait() before unpausing writer.
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            cache.pause_writer_for_test(false);
+
+            sync_thr.join();
+            cache.flush();
+            EXPECT_TRUE(sync_ok);
+            EXPECT_TRUE(woke_before_cb_timeout.load(std::memory_order_acquire));
+            EXPECT_EQ(cache.entry_count(), (size_t)2);
+        }
+
+        // 2. commit_entry_locked duplicate reconciliation: total_bytes_ and file_bytes stay exact
+        //    and evict_locked(&dst) enforces max_bytes_ when an existing entry grows.
+        {
+            ink::DeepSeekSsdSlotCache cache;
+            cache.init(base + "/reconcile", fp, 1.0);
+            EXPECT_TRUE(cache.save(t1, p1));
+            const uint64_t bytes_t1 = cache.total_bytes();
+            EXPECT_TRUE(cache.save(t2, p2));
+            const uint64_t bytes_both = cache.total_bytes();
+            const uint64_t bytes_t2 = bytes_both - bytes_t1;
+            EXPECT_EQ(cache.entry_count(), (size_t)2);
+
+            // Cap max_bytes_ to just above bytes_both, then grow t2 by 8192 bytes via duplicate commit.
+            // t1 (older) must be evicted while t2 is kept and total_bytes_ equals the new t2 size.
+            const uint64_t grown_t2 = bytes_t2 + 8192ULL;
+            cache.set_max_bytes(bytes_both + 1024ULL);
+            EXPECT_TRUE(cache.commit_entry_for_test(t2, grown_t2));
+            EXPECT_EQ(cache.entry_count(), (size_t)1);
+            EXPECT_EQ(cache.total_bytes(), grown_t2);
+            EXPECT_TRUE(!cache.has_exact_snapshot(t1));
+            EXPECT_TRUE(cache.has_exact_snapshot(t2));
+
+            // Shrinking t2 via duplicate commit reconciles total_bytes_ downward without drift.
+            const uint64_t shrunk_t2 = bytes_t2 - 512ULL;
+            EXPECT_TRUE(cache.commit_entry_for_test(t2, shrunk_t2));
+            EXPECT_EQ(cache.entry_count(), (size_t)1);
+            EXPECT_EQ(cache.total_bytes(), shrunk_t2);
+        }
+
+        fs::remove_all(base, ec);
+    });
+    run_test("test_inplace_idle_slot_reclamation_and_hwm_lcp_truncation", []() {
+        // 1. Tight KV budget with num_snapshots == 0 and max_slots == 2:
+        //    Request 1 completes and leaves slot 0 idle holding private KV blocks.
+        //    Request 2 (different prompt) must reclaim slot 0's idle blocks instead of returning 503.
+        struct TightInplaceModel : cov::ScriptedModel {
+            int inplace_prefix_max_truncate() const { return 10; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+        };
+        auto& fx = cov::server_fixture();
+        auto* tm = new TightInplaceModel();
+        tm->cfg = fx.model->cfg;
+        tm->max_slots = 2;
+        tm->num_snapshots = 0;
+        tm->num_kv_blocks = 5; // Tight: enough for 1 request (~4 blocks for 219 tok), NOT 2 simultaneously (8 blocks)
+        tm->max_seq_len = 512;
+        tm->max_batch_tokens = 64;
+        tm->set_script({fx.tok->eos_id});
+
+        const int port = cov::start_server<TightInplaceModel>([&](int p) {
+            return new ink::OpenAIServer<TightInplaceModel>(*tm, *fx.tok, "tight-inplace", p);
+        });
+        EXPECT_TRUE(port > 0);
+
+        std::string p1(200, 'a');
+        std::string p2(200, 'b');
+        std::string body1 = R"({"model":"tight-inplace","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":")" + p1 + R"("}]})";
+        std::string body2 = R"({"model":"tight-inplace","max_tokens":2,"temperature":0,"messages":[{"role":"user","content":")" + p2 + R"("}]})";
+        auto r1 = cov::http_req(port, "POST", "/v1/chat/completions", body1);
+        EXPECT_EQ(r1.status, 200);
+        auto r2 = cov::http_req(port, "POST", "/v1/chat/completions", body2);
+        EXPECT_EQ(r2.status, 200);
+
+        // 2. End-to-end production OpenAIServer speculative-tail HWM regression test:
+        //    Request 1 prefills P tokens, then runs forward_verify_greedy with verify_k=4 (writing 5 KV positions
+        //    [P, P+5)) and rejects all 4 drafts (committing only 1 token -> slot_inplace_toks.size() = P+1,
+        //    while slot_inplace_hwm = P+5).
+        //    Request 2 diverges at P-4 (5 tokens behind committed P+1, <= max_trunc=8, BUT 9 tokens behind
+        //    hwm=P+5 -> MUST be rejected with cached_tokens == 0 so overwritten KV ring entries are never reused!).
+        //    Request 3 diverges at P-1 (within hwm-8) -> MUST reuse cached prefix (cached_tokens > 0).
+        struct SpecTailHwmModel : cov::ScriptedModel {
+            std::vector<int> first_prefill_starts;
+            int32_t eos_tok = 0;
+            int max_trunc = 10;
+            bool next_req_new = true;
+
+            int inplace_prefix_max_truncate() const { return max_trunc; }
+            int max_dspark_slots() const { return 1; }
+            int dspark_swa_window() const { return 32; }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void commit_dspark_context(int, int, int = 0, int = 0) {}
+
+            int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
+                (void)h_tokens; (void)T; (void)slot_id;
+                if (next_req_new) {
+                    first_prefill_starts.push_back(start_pos);
+                    next_req_new = false;
+                }
+                return 5; // non-EOS token so server enters speculative decode step
+            }
+
+            void draft_tokens(int32_t, int, int k, int32_t* h_out_drafts, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                for (int i = 0; i < k; ++i) h_out_drafts[i] = 10 + i;
+            }
+
+            void forward_verify_greedy(const int32_t*, int T, int, int32_t* h_out_tokens, int = 0) {
+                // Reject all drafts: emit eos_tok at index 0 (acc = 0, emitted = 1, while T = verify_k + 1 KV writes occurred).
+                for (int i = 0; i < T; ++i) h_out_tokens[i] = eos_tok;
+                next_req_new = true;
+            }
+        };
+
+        std::string base24 = "abcdefghijklmnopqrstuvwx";
+        std::string s_req1 = base24 + "01234567";
+        std::string s_req2 = base24 + "01XXXXXX";
+        std::string s_req3 = base24 + "01XXXXXY";
+        auto mk_spec_body = [](const std::string& msg) {
+            return R"({"model":"spec-hwm","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")" + msg + R"("}]})";
+        };
+        auto ids1 = fx.tok->encode_chat(json::parse(mk_spec_body(s_req1)));
+        auto ids2 = fx.tok->encode_chat(json::parse(mk_spec_body(s_req2)));
+        auto ids3 = fx.tok->encode_chat(json::parse(mk_spec_body(s_req3)));
+        int lcp12 = 0;
+        while (lcp12 < (int)std::min(ids1.size(), ids2.size()) && ids1[lcp12] == ids2[lcp12]) ++lcp12;
+        int lcp23 = 0;
+        while (lcp23 < (int)std::min(ids2.size(), ids3.size()) && ids2[lcp23] == ids3[lcp23]) ++lcp23;
+        EXPECT_TRUE(lcp23 >= lcp12 + 5);
+
+        auto* sm = new SpecTailHwmModel();
+        sm->cfg = fx.model->cfg;
+        sm->eos_tok = fx.tok->eos_id;
+        // Set max_trunc = (P + 1) - lcp12 so:
+        //  - Without speculative HWM tracking (hwm == P + 1), Req 2 would falsely reuse lcp12.
+        //  - With speculative HWM tracking (hwm == P + 5), Req 2 is rejected (lcp12 < P + 5 - max_trunc),
+        //    while Req 3 (lcp23 >= lcp12 + 5) is safely accepted!
+        sm->max_trunc = (int)ids1.size() + 1 - lcp12;
+        sm->max_slots = 1;
+        sm->num_snapshots = 0;
+        sm->num_kv_blocks = 32;
+        sm->max_seq_len = 512;
+        sm->max_batch_tokens = 64;
+        sm->draft_k = 4;
+        sm->dflash2_dir = "mock-dspark";
+
+        const int spec_port = cov::start_server<SpecTailHwmModel>([&](int p) {
+            return new ink::OpenAIServer<SpecTailHwmModel>(*sm, *fx.tok, "spec-hwm", p);
+        });
+        EXPECT_TRUE(spec_port > 0);
+
+        auto sr1 = cov::http_req(spec_port, "POST", "/v1/chat/completions", mk_spec_body(s_req1));
+        EXPECT_EQ(sr1.status, 200);
+        auto sr2 = cov::http_req(spec_port, "POST", "/v1/chat/completions", mk_spec_body(s_req2));
+        EXPECT_EQ(sr2.status, 200);
+        auto sr3 = cov::http_req(spec_port, "POST", "/v1/chat/completions", mk_spec_body(s_req3));
+        EXPECT_EQ(sr3.status, 200);
+
+        EXPECT_EQ(sm->first_prefill_starts.size(), (size_t)3);
+        EXPECT_EQ(sm->first_prefill_starts[0], 0);
+        EXPECT_EQ(sm->first_prefill_starts[1], 0);
+        EXPECT_EQ(sm->first_prefill_starts[2], lcp23);
+    });
+
+    run_test("deepseek_comp_ik_fp16_rn_rounding_and_topk_parity", [] {
+        // 1. IEEE 754 FP32 -> FP16 round-to-nearest-even edge cases
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(0.0f), (uint16_t)0x0000u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-0.0f), (uint16_t)0x8000u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(1.0f), (uint16_t)0x3C00u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-2.0f), (uint16_t)0xC000u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(65504.0f), (uint16_t)0x7BFFu);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(65519.99609375f), (uint16_t)0x7BFFu);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(65520.0f), (uint16_t)0x7C00u); // overflow to +inf
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-65520.0f), (uint16_t)0xFC00u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(std::numeric_limits<float>::infinity()), (uint16_t)0x7C00u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(-std::numeric_limits<float>::infinity()), (uint16_t)0xFC00u);
+        EXPECT_TRUE((ink::ds_fp32_to_fp16_rn(std::numeric_limits<float>::quiet_NaN()) & 0x7C00u) == 0x7C00u);
+        EXPECT_TRUE((ink::ds_fp32_to_fp16_rn(std::numeric_limits<float>::quiet_NaN()) & 0x03FFu) != 0u);
+        // Ties-to-even: 1.0 + 2^-11 (tie between 0x3C00 even and 0x3C01 odd) -> 0x3C00
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(1.0f + std::ldexp(1.0f, -11)), (uint16_t)0x3C00u);
+        // 1.0 + 3*2^-11 (tie between 0x3C01 odd and 0x3C02 even) -> 0x3C02
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(1.0f + std::ldexp(3.0f, -11)), (uint16_t)0x3C02u);
+        // Subnormals: 2^-24 -> 0x0001, 2^-25 (tie to even 0) -> 0x0000
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(std::ldexp(1.0f, -24)), (uint16_t)0x0001u);
+        EXPECT_EQ(ink::ds_fp32_to_fp16_rn(std::ldexp(1.0f, -25)), (uint16_t)0x0000u);
+        EXPECT_EQ(ink::ds_fp16_to_fp32(0x3C00u), 1.0f);
+        EXPECT_EQ(ink::ds_fp16_to_fp32(0x0001u), std::ldexp(1.0f, -24));
+
+        // 2. Bit-identical CSA2 indexer scoring + top-k parity:
+        //    old path (FP32 comp_ik rounded to FP16 RN on MMA read) vs new path (stored FP16 RN comp_ik).
+        constexpr uint32_t n_comp = 96u, n_head = 8u, dim = 128u, top_k = 16u;
+        std::mt19937 rng(20261213);
+        std::normal_distribution<float> nd(0.0f, 1.5f);
+        std::vector<float> q(n_head * dim), w(n_head), ik_f32(n_comp * dim);
+        std::vector<uint16_t> ik_f16(n_comp * dim);
+        for (auto& v : q) v = nd(rng);
+        for (auto& v : w) v = std::fabs(nd(rng)) + 0.1f;
+        for (size_t i = 0; i < ik_f32.size(); ++i) {
+            ik_f32[i] = nd(rng);
+            ik_f16[i] = ink::ds_fp32_to_fp16_rn(ik_f32[i]);
+        }
+        auto score_all = [&](bool from_stored_f16) {
+            std::vector<float> scores(n_comp, 0.0f);
+            for (uint32_t c = 0; c < n_comp; ++c) {
+                float tot = 0.0f;
+                for (uint32_t h = 0; h < n_head; ++h) {
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < dim; ++d) {
+                        float qv = ink::ds_fp16_to_fp32(ink::ds_fp32_to_fp16_rn(q[h * dim + d]));
+                        uint16_t kh = from_stored_f16
+                            ? ik_f16[c * dim + d]
+                            : ink::ds_fp32_to_fp16_rn(ik_f32[c * dim + d]);
+                        dot += qv * ink::ds_fp16_to_fp32(kh);
+                    }
+                    if (dot > 0.0f) tot += w[h] * dot;
+                }
+                scores[c] = tot;
+            }
+            return scores;
+        };
+        auto s_old = score_all(false);
+        auto s_new = score_all(true);
+        for (uint32_t c = 0; c < n_comp; ++c) {
+            EXPECT_TRUE(std::memcmp(&s_old[c], &s_new[c], sizeof(float)) == 0);
+        }
+        std::vector<uint32_t> idx_old(n_comp), idx_new(n_comp);
+        std::iota(idx_old.begin(), idx_old.end(), 0u);
+        std::iota(idx_new.begin(), idx_new.end(), 0u);
+        auto cmp_old = [&](uint32_t a, uint32_t b) { return s_old[a] > s_old[b]; };
+        auto cmp_new = [&](uint32_t a, uint32_t b) { return s_new[a] > s_new[b]; };
+        std::partial_sort(idx_old.begin(), idx_old.begin() + top_k, idx_old.end(), cmp_old);
+        std::partial_sort(idx_new.begin(), idx_new.begin() + top_k, idx_new.end(), cmp_new);
+        for (uint32_t k = 0; k < top_k; ++k) EXPECT_EQ(idx_old[k], idx_new[k]);
+    });
+
+    run_test("deepseek_slot_state_io_v2_roundtrip_and_v1_legacy_compat", [] {
+        ink::DsSlotStateLayout layout{};
+        layout.max_slots = 2;
+        layout.max_seq_len = 128;
+        layout.num_layers = 2;
+        layout.head_dim = 64;
+        layout.index_head_dim = 16;
+        layout.sliding_window = 32;
+        layout.kv_ring_cap = 32;
+        layout.comp_raw_cap = 8;
+
+        const int valid_len = 50; // wraps SWA ring (start=18, rows=32), ratio=4 -> n_comp=12, tail=2
+        const int ratio = 4;
+        const size_t max_comp = (size_t)(layout.max_seq_len / ratio) + 16u;
+
+        struct LayerBufs {
+            std::vector<uint8_t> kv_cache;
+            std::vector<float> kv_scales;
+            std::vector<uint8_t> comp_kv;
+            std::vector<float> comp_kv_scales;
+            std::vector<uint16_t> comp_ik;
+            std::vector<float> comp_raw_kv;
+            std::vector<float> comp_raw_score;
+        };
+        auto alloc_layers = [&](std::vector<LayerBufs>& bufs, std::vector<ink::DsSlotLayerView>& views) {
+            bufs.resize(2);
+            views.resize(2);
+            for (int l = 0; l < 2; ++l) {
+                bufs[l].kv_cache.assign((size_t)layout.max_slots * layout.kv_ring_cap * layout.head_dim, 0u);
+                bufs[l].kv_scales.assign((size_t)layout.max_slots * layout.kv_ring_cap * 8u, 0.0f);
+                views[l].kv_cache = bufs[l].kv_cache.data();
+                views[l].kv_scales = bufs[l].kv_scales.data();
+                if (l == 0) {
+                    views[l].compress_ratio = ratio;
+                    bufs[l].comp_kv.assign((size_t)layout.max_slots * max_comp * layout.head_dim, 0u);
+                    bufs[l].comp_kv_scales.assign((size_t)layout.max_slots * max_comp * 8u, 0.0f);
+                    bufs[l].comp_ik.assign((size_t)layout.max_slots * max_comp * layout.index_head_dim, 0u);
+                    bufs[l].comp_raw_kv.assign((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+                    bufs[l].comp_raw_score.assign((size_t)layout.max_slots * layout.comp_raw_cap * layout.head_dim, 0.0f);
+                    views[l].comp_kv = bufs[l].comp_kv.data();
+                    views[l].comp_kv_scales = bufs[l].comp_kv_scales.data();
+                    views[l].comp_ik = bufs[l].comp_ik.data();
+                    views[l].comp_raw_kv = bufs[l].comp_raw_kv.data();
+                    views[l].comp_raw_score = bufs[l].comp_raw_score.data();
+                }
+            }
+        };
+
+        std::vector<LayerBufs> src_bufs, dst_bufs;
+        std::vector<ink::DsSlotLayerView> src_views, dst_views;
+        alloc_layers(src_bufs, src_views);
+        alloc_layers(dst_bufs, dst_views);
+
+        // Populate slot 0 with deterministic non-trivial values
+        std::vector<float> orig_ik_f32((size_t)(valid_len / ratio) * layout.index_head_dim);
+        for (size_t i = 0; i < src_bufs[0].kv_cache.size(); ++i) src_bufs[0].kv_cache[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+        for (size_t i = 0; i < src_bufs[0].comp_kv.size(); ++i) src_bufs[0].comp_kv[i] = (uint8_t)((i * 17u + 3u) & 0xFFu);
+        for (size_t i = 0; i < orig_ik_f32.size(); ++i) {
+            orig_ik_f32[i] = std::sin((float)i * 0.31f) * 7.5f;
+            src_bufs[0].comp_ik[i] = ink::ds_fp32_to_fp16_rn(orig_ik_f32[i]);
+        }
+        std::vector<int32_t> tok_hist(valid_len);
+        for (int i = 0; i < valid_len; ++i) tok_hist[i] = 1000 + i;
+
+        // 1. Export v2 and verify size savings vs v1
+        std::vector<uint8_t> blob_v2;
+        EXPECT_TRUE(ink::ds_export_slot_state_host(layout, src_views, tok_hist, 0, valid_len, blob_v2));
+        size_t sz_v1 = ink::ds_slot_state_compute_bytes(layout, src_views, valid_len, ink::kDsSlotStateVersionV1);
+        size_t sz_v2 = ink::ds_slot_state_compute_bytes(layout, src_views, valid_len, ink::kDsSlotStateVersionV2);
+        EXPECT_EQ(blob_v2.size(), sz_v2);
+        EXPECT_EQ(sz_v1 - sz_v2, (size_t)(valid_len / ratio) * (size_t)layout.index_head_dim * 2u);
+
+        // 2. Import v2 into slot 1 and verify bit-exact parity
+        std::vector<int32_t> restored_hist;
+        EXPECT_TRUE(ink::ds_import_slot_state_host(layout, dst_views, restored_hist, 1, valid_len, blob_v2));
+        EXPECT_EQ(restored_hist.size(), tok_hist.size());
+        for (size_t i = 0; i < tok_hist.size(); ++i) EXPECT_EQ(restored_hist[i], tok_hist[i]);
+        size_t slot1_ik_off = max_comp * (size_t)layout.index_head_dim;
+        for (size_t i = 0; i < orig_ik_f32.size(); ++i) {
+            EXPECT_EQ(dst_bufs[0].comp_ik[slot1_ik_off + i], src_bufs[0].comp_ik[i]);
+        }
+
+        // 3. Synthesize a legacy v1 blob (FP32 comp_ik) and verify v1->v2 restore converts to bit-identical FP16 RN
+        std::vector<uint8_t> blob_v1;
+        {
+            ink::DsSlotStateHeader hdr{};
+            std::memcpy(&hdr, blob_v2.data(), sizeof(hdr));
+            hdr.version = ink::kDsSlotStateVersionV1;
+            hdr.flags &= ~ink::kDsSlotFlagFp16CompIk;
+
+            // Locate layer 0 comp_ik offset inside blob_v2:
+            size_t l0_ik_off = sizeof(hdr) + (size_t)valid_len * sizeof(int32_t)
+                + (size_t)hdr.swa_rows * layout.head_dim * sizeof(uint8_t)
+                + (size_t)hdr.swa_rows * 8u * sizeof(float)
+                + (size_t)(valid_len / ratio) * layout.head_dim * sizeof(uint8_t)
+                + (size_t)(valid_len / ratio) * 8u * sizeof(float);
+            size_t l0_ik_v2_bytes = orig_ik_f32.size() * sizeof(uint16_t);
+            blob_v1.insert(blob_v1.end(), blob_v2.begin(), blob_v2.begin() + (ptrdiff_t)l0_ik_off);
+            std::memcpy(blob_v1.data(), &hdr, sizeof(hdr));
+            const uint8_t* f32p = reinterpret_cast<const uint8_t*>(orig_ik_f32.data());
+            blob_v1.insert(blob_v1.end(), f32p, f32p + orig_ik_f32.size() * sizeof(float));
+            blob_v1.insert(blob_v1.end(), blob_v2.begin() + (ptrdiff_t)(l0_ik_off + l0_ik_v2_bytes), blob_v2.end());
+        }
+        EXPECT_EQ(blob_v1.size(), sz_v1);
+        EXPECT_TRUE(ink::ds_validate_slot_state(layout, dst_views, valid_len, blob_v1));
+        std::fill(dst_bufs[0].comp_ik.begin(), dst_bufs[0].comp_ik.end(), (uint16_t)0xFFFFu);
+        EXPECT_TRUE(ink::ds_import_slot_state_host(layout, dst_views, restored_hist, 1, valid_len, blob_v1));
+        for (size_t i = 0; i < orig_ik_f32.size(); ++i) {
+            EXPECT_EQ(dst_bufs[0].comp_ik[slot1_ik_off + i], ink::ds_fp32_to_fp16_rn(orig_ik_f32[i]));
+        }
+
+        // 4. Reject invalid version / inconsistent flags / truncated blob
+        {
+            auto bad = blob_v2;
+            ink::DsSlotStateHeader h{};
+            std::memcpy(&h, bad.data(), sizeof(h));
+            h.version = 3u;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT_TRUE(!ink::ds_validate_slot_state(layout, dst_views, valid_len, bad));
+
+            bad = blob_v2;
+            std::memcpy(&h, bad.data(), sizeof(h));
+            h.flags &= ~ink::kDsSlotFlagFp16CompIk;
+            std::memcpy(bad.data(), &h, sizeof(h));
+            EXPECT_TRUE(!ink::ds_validate_slot_state(layout, dst_views, valid_len, bad));
+
+            bad = blob_v2;
+            bad.pop_back();
+            EXPECT_TRUE(!ink::ds_validate_slot_state(layout, dst_views, valid_len, bad));
+        }
+    });
+
+    run_test("deepseek_idx_score_tile_32_bounds", [] {
+        constexpr uint32_t kTile = 32u;
+        for (uint32_t T : {1u, 7u, 31u, 32u, 33u, 64u, 512u, 4096u}) {
+            uint32_t covered = 0u;
+            for (uint32_t tc = 0u; tc < T; tc += kTile) {
+                uint32_t tn = std::min<uint32_t>(kTile, T - tc);
+                EXPECT_TRUE(tn > 0u && tn <= kTile);
+                EXPECT_EQ(tc, covered);
+                covered += tn;
+            }
+            EXPECT_EQ(covered, T);
+        }
+        // Safe idx_score_rows sizing: 32 for max_slots <= 32, expands cleanly for max_slots > 32
+        auto calc_rows = [](size_t Tmax, size_t max_slots) {
+            size_t cap = std::max<size_t>(32u, max_slots);
+            return std::min<size_t>(std::max<size_t>(Tmax, cap), cap);
+        };
+        EXPECT_EQ(calc_rows(512u, 1u), (size_t)32u);
+        EXPECT_EQ(calc_rows(512u, 8u), (size_t)32u);
+        EXPECT_EQ(calc_rows(512u, 24u), (size_t)32u);
+        EXPECT_EQ(calc_rows(512u, 48u), (size_t)48u);
+    });
+
+    run_test("deepseek_cold_moe_partition_nvme_roundtrip_and_parity", [] {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string base = (fs::temp_directory_path() / ("wg_ds_cold_moe_test_" + std::to_string((long)::getpid()))).string();
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
+
+        constexpr int L = 3;
+        constexpr uint32_t E = 64u;
+        constexpr int pct = 15; // 15% of 64 = 9 (non-parity) or 2 * (32*15/100) = 8 (parity)
+
+        // 1. Default deterministic partition (non-parity & parity)
+        auto p_nopar = ink::DsColdMoePlan::build(L, E, pct, false, nullptr);
+        EXPECT_TRUE(p_nopar.active());
+        EXPECT_EQ(p_nopar.layers[0].n_cold, 9u);
+        EXPECT_EQ(p_nopar.layers[0].n_hot, 55u);
+        for (uint32_t e = 0; e < 55u; ++e) EXPECT_EQ(p_nopar.layers[0].expert_to_hot[e], (int32_t)e);
+        for (uint32_t e = 55u; e < E; ++e) EXPECT_EQ(p_nopar.layers[0].expert_to_hot[e], -1);
+
+        auto p_par = ink::DsColdMoePlan::build(L, E, pct, true, nullptr);
+        EXPECT_TRUE(p_par.active());
+        EXPECT_EQ(p_par.layers[0].n_cold, 8u);
+        EXPECT_EQ(p_par.layers[0].n_hot, 56u);
+        EXPECT_EQ(p_par.layers[0].hot_even_orig.size(), (size_t)28u);
+        EXPECT_EQ(p_par.layers[0].hot_odd_orig.size(), (size_t)28u);
+        for (uint32_t e = 0; e < E; ++e) {
+            int32_t h = p_par.layers[0].expert_to_hot[e];
+            int32_t c = p_par.layers[0].expert_to_cold[e];
+            EXPECT_TRUE((h >= 0) != (c >= 0));
+            if (h >= 0) EXPECT_EQ((uint32_t)h & 1u, e & 1u); // parity preserved!
+        }
+
+        // 2. Profile-guided partition: give high hit counts to highest expert IDs -> they MUST stay hot!
+        std::vector<uint64_t> counts((size_t)L * E, 1ull);
+        for (int l = 0; l < L; ++l) {
+            counts[(size_t)l * E + 60u] = 100000ull;
+            counts[(size_t)l * E + 61u] = 90000ull;
+            counts[(size_t)l * E + 0u] = 0ull;
+            counts[(size_t)l * E + 1u] = 0ull;
+        }
+        std::string prof_path = base + "/expert_hits.txt";
+        std::string err;
+        EXPECT_TRUE(ink::save_ds_expert_profile(prof_path, L, (int)E, counts, err));
+        std::vector<uint64_t> loaded_counts;
+        EXPECT_TRUE(ink::load_ds_expert_profile(prof_path, L, (int)E, loaded_counts, err));
+        EXPECT_EQ(loaded_counts, counts);
+
+        auto p_prof = ink::DsColdMoePlan::build(L, E, pct, true, &loaded_counts);
+        EXPECT_TRUE(p_prof.fingerprint != p_par.fingerprint);
+        EXPECT_TRUE(p_prof.layers[0].expert_to_hot[60] >= 0);
+        EXPECT_TRUE(p_prof.layers[0].expert_to_hot[61] >= 0);
+        EXPECT_EQ(p_prof.layers[0].expert_to_hot[0], -1); // 0 hits -> evicted to NVMe
+        EXPECT_EQ(p_prof.layers[0].expert_to_hot[1], -1);
+
+        // 3. NVMe backing store write + validate + bit-exact pread roundtrip
+        const uint64_t model_fp = 0x123456789ABCDEF0ull;
+        std::string wgcm_path = ink::ds_cold_moe_file_path(base, 0u, p_prof.fingerprint);
+        uint64_t max_recs = 0;
+        for (const auto& lp : p_prof.layers) max_recs += lp.n_cold;
+
+        std::vector<std::vector<uint8_t>> expected_payloads((size_t)L * E);
+        {
+            ink::DsColdMoeStoreWriter w;
+            EXPECT_TRUE(w.begin(wgcm_path, 2u, 0u, p_prof, model_fp, max_recs, err));
+            for (int l = 0; l < L; ++l) {
+                for (uint32_t oe : p_prof.layers[(size_t)l].cold_orig) {
+                    ink::DsColdMoeRecord rec{};
+                    rec.layer = (uint32_t)l;
+                    rec.orig_expert_id = oe;
+                    rec.is_odd = oe & 1u;
+                    rec.gate_bits = 3u; rec.up_bits = 3u; rec.down_bits = 3u;
+                    rec.gate_rows = (oe & 1u) ? 512u : 640u;
+                    rec.gate_cols = 256u;
+                    rec.down_rows = 256u;
+                    rec.down_cols = rec.gate_rows;
+                    rec.gate_t_bytes = 1024u + (oe & 1u) * 128u;
+                    rec.up_t_bytes = rec.gate_t_bytes;
+                    rec.down_t_bytes = rec.gate_t_bytes;
+                    rec.suh_gate_bytes = rec.gate_cols * 2u;
+                    rec.svh_gate_bytes = rec.gate_rows * 2u;
+                    rec.suh_up_bytes = rec.gate_cols * 2u;
+                    rec.svh_up_bytes = rec.gate_rows * 2u;
+                    rec.suh_down_bytes = rec.down_cols * 2u;
+                    rec.svh_down_bytes = rec.down_rows * 2u;
+                    auto& buf = expected_payloads[(size_t)l * E + oe];
+                    buf.resize((size_t)rec.expected_total_bytes());
+                    for (size_t i = 0; i < buf.size(); ++i) {
+                        buf[i] = (uint8_t)((l * 131u + oe * 17u + i * 7u) & 0xFFu);
+                    }
+                    EXPECT_TRUE(w.append_expert(rec, buf.data(), err));
+                }
+            }
+            uint64_t written_bytes = 0;
+            EXPECT_TRUE(w.finalize(err, &written_bytes));
+            EXPECT_TRUE(written_bytes > 0u);
+        }
+
+        {
+            ink::DsColdMoeStoreReader r;
+            EXPECT_TRUE(r.open_and_validate(wgcm_path, 2u, 0u, p_prof, model_fp, err));
+            EXPECT_EQ(r.num_records(), (size_t)max_recs);
+            std::vector<uint8_t> stage(65536u);
+            for (int l = 0; l < L; ++l) {
+                for (uint32_t oe : p_prof.layers[(size_t)l].cold_orig) {
+                    ink::DsColdMoeRecord rec{};
+                    EXPECT_TRUE(r.read_expert((uint32_t)l, oe, stage.data(), stage.size(), rec, err, true));
+                    const auto& exp = expected_payloads[(size_t)l * E + oe];
+                    EXPECT_EQ(rec.total_bytes, (uint64_t)exp.size());
+                    EXPECT_TRUE(std::memcmp(stage.data(), exp.data(), exp.size()) == 0);
+                }
+                // Hot expert must NOT be in cold store
+                EXPECT_TRUE(r.find_record((uint32_t)l, 60u) == nullptr);
+            }
+            const auto& cold = p_prof.layers.front().cold_orig;
+            size_t seen = 0;
+            r.stage_experts(0, nullptr, 0, stage,
+                [&](size_t, const ink::DsColdMoeRecord&, const uint8_t*) { ++seen; });
+            EXPECT_EQ(seen, 0u);
+            r.stage_experts(0, cold.data(), cold.size(), stage,
+                [&](size_t i, const ink::DsColdMoeRecord& rec, const uint8_t* bytes) {
+                    EXPECT_EQ(i, seen);
+                    EXPECT_EQ(rec.orig_expert_id, cold[i]);
+                    const auto& payload = expected_payloads[cold[i]];
+                    EXPECT_TRUE(std::equal(payload.begin(), payload.end(), bytes));
+                    ++seen;
+                });
+            EXPECT_TRUE(seen > 1);
+            EXPECT_EQ(seen, cold.size());
+            EXPECT_TRUE(offload_throws([&] {
+                r.stage_experts(0, nullptr, 1, stage,
+                    [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+            }));
+            EXPECT_TRUE(offload_throws([&] {
+                uint32_t missing = 60;
+                r.stage_experts(0, &missing, 1, stage,
+                    [](size_t, const ink::DsColdMoeRecord&, const uint8_t*) {});
+            }));
+            // Reject wrong rank / wrong model_fp / wrong plan
+            ink::DsColdMoeStoreReader bad_r;
+            EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 1u, p_prof, model_fp, err));
+            EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 0u, p_prof, model_fp ^ 1ull, err));
+            EXPECT_TRUE(!bad_r.open_and_validate(wgcm_path, 2u, 0u, p_par, model_fp, err));
+        }
+
+#ifndef _WIN32
+        // 4. Symlink safety: predictable .tmp.<pid> symlink must never be followed or truncated
+        {
+            std::string victim = base + "/victim.txt";
+            {
+                std::ofstream vf(victim, std::ios::binary);
+                vf << "DO_NOT_TRUNCATE";
+            }
+            std::string trap_wgcm = wgcm_path + ".tmp." + std::to_string((long)::getpid());
+            fs::create_symlink(victim, trap_wgcm, ec);
+            ink::DsColdMoeStoreWriter w;
+            EXPECT_TRUE(w.begin(wgcm_path, 2u, 0u, p_prof, model_fp, max_recs, err));
+            w.abort();
+            std::ifstream vf(victim, std::ios::binary);
+            std::string contents((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+            EXPECT_EQ(contents, std::string("DO_NOT_TRUNCATE"));
+        }
+#endif
+
+        fs::remove_all(base, ec);
+    });
+
+    run_test("deepseek_cold_moe_cli_flag_parsing", [] {
+        ink::DsColdMoeConfig cfg;
+        std::string err;
+        const char* argv_ok[] = {
+            "warpgrid", "--cold-moe-pct", "15",
+            "--moe-nvme-dir", "/mnt/nvme/cold",
+            "--hot-experts", "/tmp/hot.txt",
+            "--export-expert-profile", "/tmp/out.txt"
+        };
+        int argc_ok = (int)(sizeof(argv_ok) / sizeof(argv_ok[0]));
+        for (int i = 1; i < argc_ok; ++i) {
+            int rc = ink::parse_ds_cold_moe_cli_flag(argc_ok, argv_ok, i, cfg, err);
+            EXPECT_EQ(rc, 1);
+        }
+        EXPECT_EQ(cfg.cold_pct, 15);
+        EXPECT_EQ(cfg.nvme_dir, std::string("/mnt/nvme/cold"));
+        EXPECT_EQ(cfg.hot_experts_path, std::string("/tmp/hot.txt"));
+        EXPECT_EQ(cfg.export_profile_path, std::string("/tmp/out.txt"));
+        EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg, "/mnt/rc"), std::string("/mnt/nvme/cold"));
+
+        ink::DsColdMoeConfig cfg_def;
+        EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, "/mnt/rc"), std::string("/mnt/rc"));
+        EXPECT_EQ(ink::ds_cold_moe_resolve_dir(cfg_def, ""), std::string("/tmp/wg-ds-moe-nvme"));
+
+        // Reject out-of-range and malformed values
+        const char* bad1[] = {"warpgrid", "--cold-moe-pct", "51"};
+        int idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad1, idx, cfg_def, err), -1);
+        const char* bad2[] = {"warpgrid", "--cold-moe-pct", "-5"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad2, idx, cfg_def, err), -1);
+        const char* bad3[] = {"warpgrid", "--cold-moe-pct", "abc"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(3, bad3, idx, cfg_def, err), -1);
+        const char* bad4[] = {"warpgrid", "--cold-moe-pct"};
+        idx = 1;
+        EXPECT_EQ(ink::parse_ds_cold_moe_cli_flag(2, bad4, idx, cfg_def, err), -1);
+    });
+    run_test("test_cold_moe_freq_profile_persistence_and_prewarm", test_cold_moe_freq_profile_persistence_and_prewarm);
+    run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);
+    run_test("test_cold_moe_fast_victim_selector_and_ghost_admission", test_cold_moe_fast_victim_selector_and_ghost_admission);
+    run_test("test_cold_moe_telemetry_counters_export", test_cold_moe_telemetry_counters_export);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
