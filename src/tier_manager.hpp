@@ -1,10 +1,13 @@
 #pragma once
+#include "cold_moe_cache.hpp"
+#include "expert_offload.hpp"
 #include "cpu_moe.hpp"
 #include "expert_eviction.hpp"
 #include "memory_budget.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "models/inkling/cuda/quant_q3_q2.cuh"
 #include "safetensors.hpp"
+#include "tier_policy.hpp"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -127,56 +130,9 @@ struct TierManagerStats {
     uint64_t ram_uva_zerocopy = 0;
     uint64_t prefetch_issued = 0;
     uint64_t prefetch_hits = 0;
-};
-
-// Shared, allocation-free LFU-aged LRU policy. The frequency term protects hot
-// experts while the recency term lets a new prompt domain displace stale ones.
-struct TierLfuAgedLruPolicy {
-    static uint64_t decay_period(int num_slots) {
-        return std::max<uint64_t>(256u, static_cast<uint64_t>(std::max(0, num_slots)) * 4u);
-    }
-
-    static void decay(std::vector<uint32_t>& hit_counts) {
-        for (auto& count : hit_counts) count >>= 1;
-    }
-
-    static uint64_t rank(uint64_t frequency_score, uint64_t last_step, int num_slots) {
-        const uint64_t weight = static_cast<uint64_t>(std::max(1, num_slots));
-        const uint64_t limit = std::numeric_limits<uint64_t>::max();
-        if (frequency_score > (limit - last_step) / weight) return limit;
-        return frequency_score * weight + last_step;
-    }
-
-    template <typename IsOccupied, typename ScoreAt, typename LastStepAt>
-    static int select_slot(int num_slots, uint64_t candidate_score, uint64_t now,
-                           IsOccupied is_occupied, ScoreAt score_at, LastStepAt last_step_at) {
-        if (num_slots <= 0) return -1;
-        int victim = -1;
-        uint64_t best_rank = std::numeric_limits<uint64_t>::max();
-        uint64_t best_step = std::numeric_limits<uint64_t>::max();
-        for (int s = 0; s < num_slots; ++s) {
-            if (!is_occupied(s)) return s;
-            const uint64_t last = last_step_at(s);
-            const uint64_t candidate_rank = rank(score_at(s), last, num_slots);
-            if (candidate_rank < best_rank ||
-                (candidate_rank == best_rank && last < best_step)) {
-                best_rank = candidate_rank;
-                best_step = last;
-                victim = s;
-            }
-        }
-
-        if (victim < 0) return -1;
-        const uint64_t victim_score = score_at(victim);
-        if (best_step == 0) return candidate_score >= victim_score ? victim : -1;
-
-        const uint64_t admission_rank = rank(candidate_score, now, num_slots);
-        const uint64_t hysteresis = 3u * static_cast<uint64_t>(std::max(1, num_slots));
-        const uint64_t threshold = (best_rank > std::numeric_limits<uint64_t>::max() - hysteresis)
-                                     ? std::numeric_limits<uint64_t>::max()
-                                     : best_rank + hysteresis;
-        return admission_rank > threshold ? victim : -1;
-    }
+    uint64_t ghost_hits = 0;
+    uint64_t scan_rejections = 0;
+    uint64_t nvme_bytes_read = 0;
 };
 
 // 3-Tier Hybrid MoE Expert Manager (Tier 1: VRAM Fixed-Slot Pool, Tier 2: RAM/mmap + CPU AVX2, Tier 3: NVMe SSD).
@@ -212,7 +168,15 @@ class MoeTierManager {
     std::vector<VramSlot> slots_;
     std::vector<int32_t> slot_of_;         // [num_layers * E] -> slot index or -1
     std::vector<uint32_t> hit_counts_;     // [num_layers * E]
+    std::vector<uint32_t> decode_profile_counts_;
     uint64_t decode_step_clock_ = 0;
+    IndexedMinHeapVictimSelector vram_victim_sel_;
+    IndexedMinHeapVictimSelector ram_victim_sel_;
+    TinyLfuGhostFilter vram_ghost_;
+    ColdStartPrefillWarmup prefill_warmup_;
+    std::string freq_profile_path_;
+    uint64_t freq_profile_fingerprint_ = 0;
+    std::chrono::steady_clock::time_point last_profile_save_ = std::chrono::steady_clock::now();
 
     // 2-slot double-buffered pinned host + VRAM staging ring for async PCIe streaming
     static constexpr int kStageBufs = 2;
@@ -341,15 +305,28 @@ class MoeTierManager {
         ram_slot_busy_[slot] = 1;
     }
 
-    void copy_expert_subtensor(const std::string& tname, const uint8_t* mapped,
-                               int expert, size_t len, uint8_t* dst) const {
-        if (len == 0) return;
-        size_t off = (size_t)expert * len;
-        if (mapped != nullptr && !bounded_ram_mode_) {
-            std::memcpy(dst, mapped + off, len);
-        } else {
-            st_->read_slice(tname, off, dst, len);
-        }
+    void read_expert_blob(const TieredLayerBacking& lb, int expert, uint8_t* dst) {
+        const auto& lo = lb.layout;
+        ExpertReadBatch<8> batch(dst, lo.total_bytes);
+        auto add = [&](const std::string& name, const uint8_t* ptr, size_t len, size_t offset) {
+            if (!len) return;
+            const size_t available = st_->info(name).nbytes;
+            if (expert < 0 || static_cast<size_t>(expert) >= available / len)
+                throw std::out_of_range("Inkling expert slice out of bounds");
+            const size_t start = static_cast<size_t>(expert) * len;
+            if (ptr) batch.mapped(ptr, available, start, offset, len);
+            else batch.tensor(*st_, name, start, offset, len);
+        };
+        add(lb.t_w13_a, lb.p_w13_a, lo.len_w13_a, lo.off_w13_a);
+        add(lb.t_w13_b, lb.p_w13_b, lo.len_w13_b, lo.off_w13_b);
+        add(lb.t_w13_sc, lb.p_w13_sc, lo.len_w13_sc, lo.off_w13_sc);
+        add(lb.t_w13_mn, lb.p_w13_mn, lo.len_w13_mn, lo.off_w13_mn);
+        add(lb.t_w2_a, lb.p_w2_a, lo.len_w2_a, lo.off_w2_a);
+        add(lb.t_w2_b, lb.p_w2_b, lo.len_w2_b, lo.off_w2_b);
+        add(lb.t_w2_sc, lb.p_w2_sc, lo.len_w2_sc, lo.off_w2_sc);
+        add(lb.t_w2_mn, lb.p_w2_mn, lo.len_w2_mn, lo.off_w2_mn);
+        const auto traffic = batch.execute();
+        stats_.nvme_bytes_read += traffic.file_bytes + (bounded_ram_mode_ ? traffic.mapped_bytes : 0);
     }
 
     int ensure_ram_expert(int layer, int expert) {
@@ -550,12 +527,23 @@ class MoeTierManager {
         const uint64_t period = TierLfuAgedLruPolicy::decay_period(num_vram_slots_);
         if ((decode_step_clock_ % period) != 0u) return;
         TierLfuAgedLruPolicy::decay(hit_counts_);
-        for (auto& slot : slots_) {
+        for (int s = 0; s < num_vram_slots_; ++s) {
+            auto& slot = slots_[s];
             if (slot.layer < 0) continue;
             const uint64_t count = std::max<uint64_t>(1u, hit_counts_[key_idx(slot.layer, slot.expert)]);
-            slot.score = count * static_cast<uint64_t>(layers_[slot.layer].visit_weight);
+            slot.score = TierLfuAgedLruPolicy::expert_score(static_cast<uint32_t>(count));
+            const uint64_t r = TierLfuAgedLruPolicy::rank(slot.score, slot.last_step, num_vram_slots_);
+            vram_victim_sel_.set_entry_unchecked(s, r, slot.last_step);
         }
+        vram_victim_sel_.rebuild();
         ++stats_.lfu_decays;
+        if (!freq_profile_path_.empty()) {
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_profile_save_).count() >= 30) {
+                last_profile_save_ = now;
+                try { save_freq_profile(); } catch (...) {}
+            }
+        }
     }
 
     // Pack one expert into contiguous ExpertBlobLayout at `dst` (for H2D DMA or RAM LRU).
@@ -568,14 +556,7 @@ class MoeTierManager {
             std::memcpy(dst, ram_pool_data() + static_cast<size_t>(rs) * slot_stride_, lo.total_bytes);
             return;
         }
-        copy_expert_subtensor(lb.t_w13_a,  lb.p_w13_a,  expert, lo.len_w13_a,  dst + lo.off_w13_a);
-        copy_expert_subtensor(lb.t_w13_b,  lb.p_w13_b,  expert, lo.len_w13_b,  dst + lo.off_w13_b);
-        copy_expert_subtensor(lb.t_w13_sc, lb.p_w13_sc, expert, lo.len_w13_sc, dst + lo.off_w13_sc);
-        copy_expert_subtensor(lb.t_w13_mn, lb.p_w13_mn, expert, lo.len_w13_mn, dst + lo.off_w13_mn);
-        copy_expert_subtensor(lb.t_w2_a,   lb.p_w2_a,   expert, lo.len_w2_a,   dst + lo.off_w2_a);
-        copy_expert_subtensor(lb.t_w2_b,   lb.p_w2_b,   expert, lo.len_w2_b,   dst + lo.off_w2_b);
-        copy_expert_subtensor(lb.t_w2_sc,  lb.p_w2_sc,  expert, lo.len_w2_sc,  dst + lo.off_w2_sc);
-        copy_expert_subtensor(lb.t_w2_mn,  lb.p_w2_mn,  expert, lo.len_w2_mn,  dst + lo.off_w2_mn);
+        read_expert_blob(lb, expert, dst);
     }
 
     // Build zero-copy ExpertWeightView for CpuMoeExecutor (either direct mmap or bounded RAM LRU slot).
@@ -747,13 +728,36 @@ class MoeTierManager {
         }
     }
 
-    // LFU-aged LRU eviction: frequency protects hot experts, recency releases stale domains.
-    int select_eviction_slot(uint64_t candidate_score) const {
-        return TierLfuAgedLruPolicy::select_slot(
-            num_vram_slots_, candidate_score, decode_step_clock_,
-            [&](int s) { return slots_[s].layer >= 0; },
-            [&](int s) { return slots_[s].score; },
-            [&](int s) { return slots_[s].last_step; });
+    int select_eviction_slot(uint64_t candidate_key, uint64_t candidate_score) {
+        if (num_vram_slots_ <= 0) return -1;
+        int free_slot = vram_victim_sel_.peek_free_slot();
+        if (free_slot >= 0) return free_slot;
+        uint64_t best_rank = 0;
+        uint64_t best_step = 0;
+        int victim = vram_victim_sel_.peek_min(&best_rank, &best_step);
+        if (victim < 0) return -1;
+        const uint64_t victim_score = slots_[victim].score;
+        if (best_step == 0) {
+            return candidate_score >= victim_score ? victim : -1;
+        }
+        const uint64_t admission_rank = TierLfuAgedLruPolicy::rank(candidate_score, decode_step_clock_, num_vram_slots_);
+        const uint64_t hysteresis = 3u * static_cast<uint64_t>(std::max(1, num_vram_slots_));
+        const uint64_t threshold = (best_rank > std::numeric_limits<uint64_t>::max() - hysteresis)
+                                     ? std::numeric_limits<uint64_t>::max()
+                                     : best_rank + hysteresis;
+        if (admission_rank <= threshold) return -1;
+        bool admitted = vram_ghost_.should_admit(candidate_key, candidate_score, victim_score);
+        stats_.ghost_hits = vram_ghost_.ghost_hits();
+        stats_.scan_rejections = vram_ghost_.scan_rejections();
+        return admitted ? victim : -1;
+    }
+
+    void update_vram_slot_heap(int slot) {
+        if (slot < 0 || slot >= num_vram_slots_) return;
+        const auto& sl = slots_[slot];
+        if (sl.layer < 0) return;
+        const uint64_t r = TierLfuAgedLruPolicy::rank(sl.score, sl.last_step, num_vram_slots_);
+        vram_victim_sel_.upsert(slot, r, sl.last_step);
     }
 
 public:
@@ -763,9 +767,38 @@ public:
     MoeTierManager(const MoeTierManager&) = delete;
     MoeTierManager& operator=(const MoeTierManager&) = delete;
 
+    void set_freq_profile(const std::string& path, uint64_t model_fingerprint) {
+        freq_profile_path_ = path;
+        freq_profile_fingerprint_ = model_fingerprint;
+    }
+
+    bool save_freq_profile() const {
+        if (freq_profile_path_.empty() || decode_profile_counts_.empty() || num_layers_ <= 0 || E_ <= 0) return false;
+        ExpertFreqProfileData data;
+        data.model_fingerprint = freq_profile_fingerprint_;
+        data.num_layers = static_cast<uint32_t>(num_layers_);
+        data.num_experts = static_cast<uint32_t>(E_);
+        for (int l = 0; l < num_layers_; ++l) {
+            for (int e = 0; e < E_; ++e) {
+                uint32_t c = decode_profile_counts_[key_idx(l, e)];
+                if (c > 0u) {
+                    data.entries.push_back(ExpertFreqEntry{
+                        static_cast<uint32_t>(l),
+                        static_cast<uint32_t>(e),
+                        c
+                    });
+                }
+            }
+        }
+        return save_expert_freq_profile(freq_profile_path_, data);
+    }
+
     void release() noexcept {
         stop_prefetch_thread();
         ram_slot_state_.reset();
+        if (initialized_ && !freq_profile_path_.empty() && decode_step_clock_ > 0) {
+            try { save_freq_profile(); } catch (...) {}
+        }
         for (size_t i = 0; i < ram_slot_done_ev_.size(); ++i) {
             if (ram_slot_done_ev_[i]) {
                 if (i < ram_slot_busy_.size() && ram_slot_busy_[i]) {
@@ -824,7 +857,10 @@ public:
     }
     int cpu_pcie_threshold() const { return cpu_pcie_threshold_; }
     const TierManagerStats& stats() const { return stats_; }
-    void reset_stats() { stats_ = TierManagerStats{}; }
+    void reset_stats() {
+        stats_ = TierManagerStats{};
+        vram_ghost_.reset_counters();
+    }
     bool bounded_ram_mode() const { return bounded_ram_mode_; }
     bool ram_pool_is_pinned() const { return ram_pool_pinned_ != nullptr; }
     bool uva_zerocopy_available() const { return ram_pool_dev_ != nullptr; }
@@ -1059,7 +1095,7 @@ public:
         const size_t avail_for_pool = integrated_memory_ ? 0 : plan_expert_pool_bytes(pool_in);
 
         const int total_experts = num_layers_ * E_;
-        num_vram_slots_ = std::min(total_experts, static_cast<int>(avail_for_pool / slot_stride_));
+        num_vram_slots_ = expert_slot_count(avail_for_pool, slot_stride_, total_experts);
         if (max_vram_slots_cap_ >= 0) {
             num_vram_slots_ = std::min(num_vram_slots_, max_vram_slots_cap_);
         }
@@ -1073,6 +1109,10 @@ public:
 
         slot_of_.assign((size_t)total_experts, -1);
         hit_counts_.assign((size_t)total_experts, 0);
+        decode_profile_counts_.assign((size_t)total_experts, 0);
+        vram_victim_sel_.init(num_vram_slots_);
+        vram_ghost_.init(static_cast<size_t>(std::max(16, num_vram_slots_ * 2)));
+        prefill_warmup_.reset(16u);
 
         if (integrated_memory_) {
             pool_in.requested_gb = (ram_budget_gb > 0.0) ? ram_budget_gb : vram_budget_gb;
@@ -1092,25 +1132,55 @@ public:
 
         cpu_exec_ = std::make_unique<CpuMoeExecutor>(cpu_threads);
 
-        // Pre-warm VRAM pool round-robin across 3x loop-core layers (L6..L17) first so EVERY loop layer has coverage!
         int filled = 0;
+        auto load_prewarm_slot = [&](int l, int e, uint32_t seeded_hits) {
+            int s = filled++;
+            pack_expert_blob(l, e, h_stage_[0]);
+            check_cuda(cudaMemcpyAsync(d_vram_pool_ + (size_t)s * slot_stride_,
+                                       h_stage_[0], layers_[l].layout.total_bytes,
+                                       cudaMemcpyHostToDevice, compute_stream), "prewarm_h2d");
+            check_cuda(cudaStreamSynchronize(compute_stream), "prewarm_sync");
+            slots_[s].layer = l;
+            slots_[s].expert = e;
+            slots_[s].score = (seeded_hits > 0u)
+                ? TierLfuAgedLruPolicy::expert_score(seeded_hits)
+                : 1ULL;
+            slots_[s].last_step = seeded_hits > 0u ? 1u : 0u;
+            slot_of_[key_idx(l, e)] = s;
+            update_vram_slot_heap(s);
+        };
+
+        if (!freq_profile_path_.empty() && num_vram_slots_ > 0) {
+            ExpertFreqProfileData loaded;
+            if (load_expert_freq_profile(freq_profile_path_, freq_profile_fingerprint_,
+                                         static_cast<uint32_t>(num_layers_),
+                                         static_cast<uint32_t>(E_), loaded) &&
+                !loaded.entries.empty()) {
+                for (const auto& entry : loaded.entries) {
+                    const int k = key_idx(static_cast<int>(entry.layer), static_cast<int>(entry.expert));
+                    hit_counts_[k] = entry.count;
+                    decode_profile_counts_[k] = entry.count;
+                }
+                auto top_experts = select_prewarm_experts(loaded.entries, num_vram_slots_);
+                for (const auto& entry : top_experts) {
+                    if (filled >= num_vram_slots_) break;
+                    int l = static_cast<int>(entry.layer);
+                    int e = static_cast<int>(entry.expert);
+                    if (slot_of_[key_idx(l, e)] >= 0) continue;
+                    load_prewarm_slot(l, e, entry.count);
+                }
+                if (filled > 0) prefill_warmup_.mark_warm();
+            }
+        }
+
         for (int pass = 0; pass < 2 && filled < num_vram_slots_; ++pass) {
             bool want_loop = (pass == 0);
             for (int e = 0; e < E_ && filled < num_vram_slots_; ++e) {
                 for (int l = 0; l < num_layers_ && filled < num_vram_slots_; ++l) {
                     bool is_loop = (layers_[l].visit_weight > 1);
                     if (is_loop != want_loop) continue;
-                    int s = filled++;
-                    pack_expert_blob(l, e, h_stage_[0]);
-                    check_cuda(cudaMemcpyAsync(d_vram_pool_ + (size_t)s * slot_stride_,
-                                               h_stage_[0], layers_[l].layout.total_bytes,
-                                               cudaMemcpyHostToDevice, compute_stream), "prewarm_h2d");
-                    check_cuda(cudaStreamSynchronize(compute_stream), "prewarm_sync");
-                    slots_[s].layer = l;
-                    slots_[s].expert = e;
-                    slots_[s].score = (uint64_t)layers_[l].visit_weight;
-                    slots_[s].last_step = 0;
-                    slot_of_[key_idx(l, e)] = s;
+                    if (slot_of_[key_idx(l, e)] >= 0) continue;
+                    load_prewarm_slot(l, e, 0u);
                 }
             }
         }
@@ -1288,9 +1358,27 @@ public:
         check_cuda(cudaMemcpyAsync(d_exp_tok_idx, h_ptok_ptr, tk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ptok_h2d");
         check_cuda(cudaMemcpyAsync(d_exp_gammas, h_pwt_ptr, tk * sizeof(float), cudaMemcpyHostToDevice, stream), "pwt_h2d");
 
-        const uint64_t vw_mult = (uint64_t)layers_[layer].visit_weight;
         const bool is_decode_like = (T <= 8);
-        if (is_decode_like) maybe_decay_hit_counts();
+        if (is_decode_like) {
+            maybe_decay_hit_counts();
+            if (prefill_warmup_.has_pending() && num_vram_slots_ > 0) {
+                auto seeded = prefill_warmup_.consume_top_k(std::min(num_vram_slots_, 32));
+                for (const auto& entry : seeded) {
+                    const int el = static_cast<int>(entry.layer);
+                    const int ee = static_cast<int>(entry.expert);
+                    const int k = key_idx(el, ee);
+                    const uint32_t boost = std::max<uint32_t>(1u, std::min<uint32_t>(entry.count, 8u));
+                    if (hit_counts_[k] < boost) hit_counts_[k] = boost;
+                    const int rs = slot_of_[k];
+                    if (rs >= 0) {
+                        slots_[rs].score = TierLfuAgedLruPolicy::expert_score(hit_counts_[k]);
+                        slots_[rs].last_step = decode_step_clock_;
+                        update_vram_slot_heap(rs);
+                    }
+                }
+            }
+            prefill_warmup_.on_decode_step();
+        }
 
         struct ActiveExp { int e; int M; int off; int slot; };
         std::vector<ActiveExp> vram_hits;
@@ -1308,13 +1396,17 @@ public:
             // Keep prefill (T > 8) from uniformly polluting decode hit counts & evicting hot loop experts!
             if (is_decode_like) {
                 if (hit_counts_[k] != std::numeric_limits<uint32_t>::max()) ++hit_counts_[k];
+                if (decode_profile_counts_[k] != std::numeric_limits<uint32_t>::max()) ++decode_profile_counts_[k];
+            } else if (prefill_warmup_.is_cold()) {
+                prefill_warmup_.record_prefill_hit(static_cast<uint32_t>(layer), static_cast<uint32_t>(e), static_cast<uint32_t>(M));
             }
             int s = slot_of_[k];
             if (s >= 0) {
                 ++stats_.vram_hits;
                 if (is_decode_like) {
-                    slots_[s].score = (uint64_t)hit_counts_[k] * vw_mult;
+                    slots_[s].score = TierLfuAgedLruPolicy::expert_score(hit_counts_[k]);
                     slots_[s].last_step = decode_step_clock_;
+                    update_vram_slot_heap(s);
                 }
                 vram_hits.push_back({e, M, offsets[e], s});
             } else if (M < cpu_pcie_threshold_) {
@@ -1332,15 +1424,16 @@ public:
         int promo_victim = -1;
         if (is_decode_like && dynamic_promote_ && num_vram_slots_ > 0 && (!cpu_misses.empty() || !stream_misses.empty())) {
             for (const auto& a : cpu_misses) {
-                uint64_t sc = (uint64_t)hit_counts_[key_idx(layer, a.e)] * vw_mult;
+                uint64_t sc = TierLfuAgedLruPolicy::expert_score(hit_counts_[key_idx(layer, a.e)]);
                 if (sc > promo_score) { promo_score = sc; promo_expert = a.e; }
             }
             for (const auto& a : stream_misses) {
-                uint64_t sc = (uint64_t)hit_counts_[key_idx(layer, a.e)] * vw_mult;
+                uint64_t sc = TierLfuAgedLruPolicy::expert_score(hit_counts_[key_idx(layer, a.e)]);
                 if (sc > promo_score) { promo_score = sc; promo_expert = a.e; }
             }
             if (promo_expert >= 0) {
-                promo_victim = select_eviction_slot(promo_score);
+                const uint64_t promo_key = cold_moe_make_key(static_cast<uint32_t>(layer), static_cast<uint32_t>(promo_expert));
+                promo_victim = select_eviction_slot(promo_key, promo_score);
                 if (promo_victim < 0) promo_expert = -1;
             }
         }
@@ -1473,6 +1566,10 @@ public:
                 // Inline promotion copies directly from the Tier-2 pinned slot into VRAM.
                 check_cuda(cudaStreamWaitEvent(copy_stream_, slots_[promo_victim].done_ev, 0), "wait_victim");
                 if (slots_[promo_victim].layer >= 0) {
+                    const uint64_t ev_key = cold_moe_make_key(
+                        static_cast<uint32_t>(slots_[promo_victim].layer),
+                        static_cast<uint32_t>(slots_[promo_victim].expert));
+                    vram_ghost_.record_eviction(ev_key);
                     slot_of_[key_idx(slots_[promo_victim].layer, slots_[promo_victim].expert)] = -1;
                 }
                 uint8_t* d_dst = d_vram_pool_ + (size_t)promo_victim * slot_stride_;
@@ -1501,6 +1598,7 @@ public:
                 slots_[promo_victim].last_step = decode_step_clock_;
                 slots_[promo_victim].promo_inflight = false;
                 slot_of_[key_idx(layer, a.e)] = promo_victim;
+                update_vram_slot_heap(promo_victim);
                 ++stats_.vram_promotions;
                 promoted_inline = true;
             } else {
@@ -1553,6 +1651,7 @@ public:
                 views.push_back(get_cpu_expert_view(layer, a.e, dummy_fb, &rs));
                 if (rs >= 0) {
                     ram_slot_cpu_pin_[rs] = 1;
+                    ram_victim_sel_.remove(rs);
                     cpu_pinned_slots.push_back(rs);
                 }
                 tptrs.push_back(h_ptok_ptr + a.off);
@@ -1574,7 +1673,10 @@ public:
         if (!cpu_misses.empty()) {
             if (cpu_async_launched) {
                 cpu_exec_->wait_batch_async();
-                for (int rs : cpu_pinned_slots) ram_slot_cpu_pin_[rs] = 0;
+                for (int rs : cpu_pinned_slots) {
+                    ram_slot_cpu_pin_[rs] = 0;
+                    ram_victim_sel_.upsert(rs, ram_slot_touch_[rs], ram_slot_touch_[rs]);
+                }
             } else {
                 std::memset(cpu_out_ptr, 0, (size_t)T * D_ * sizeof(float));
                 std::vector<uint8_t> fb;
@@ -1605,6 +1707,10 @@ public:
         if (promo_victim >= 0 && promo_expert >= 0 && !promoted_inline) {
             check_cuda(cudaStreamWaitEvent(copy_stream_, slots_[promo_victim].done_ev, 0), "wait_victim_cpu");
             if (slots_[promo_victim].layer >= 0) {
+                const uint64_t ev_key = cold_moe_make_key(
+                    static_cast<uint32_t>(slots_[promo_victim].layer),
+                    static_cast<uint32_t>(slots_[promo_victim].expert));
+                vram_ghost_.record_eviction(ev_key);
                 slot_of_[key_idx(slots_[promo_victim].layer, slots_[promo_victim].expert)] = -1;
             }
             int ram_slot = -1;
@@ -1639,6 +1745,7 @@ public:
             slots_[promo_victim].score = promo_score;
             slots_[promo_victim].last_step = decode_step_clock_;
             slot_of_[key_idx(layer, promo_expert)] = promo_victim;
+            update_vram_slot_heap(promo_victim);
             ++stats_.vram_promotions;
         }
 

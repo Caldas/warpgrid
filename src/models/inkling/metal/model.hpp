@@ -12,6 +12,8 @@
 
 namespace ink {
 
+struct ColdMoeMetrics;
+
 class Inkling2Model {
 public:
     struct Impl;
@@ -58,6 +60,8 @@ public:
     int prefill_tail_remaining = 0;
 
     void set_prefill_tail_remaining(int rem) { prefill_tail_remaining = rem > 0 ? rem : 0; }
+    bool next_forward_is_prefill = false;
+    void set_next_forward_is_prefill(bool pf) { next_forward_is_prefill = pf; }
 
     Inkling2Model();
     ~Inkling2Model();
@@ -85,6 +89,7 @@ public:
     bool supports_ragged_prefill() const { return false; }
     void set_common_prefix_pages(int) {}
     bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    void fill_cold_moe_metrics(ColdMoeMetrics& cm) const;
     uint64_t compute_model_fingerprint(const std::string& model_dir) const;
     bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
                               int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);

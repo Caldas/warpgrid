@@ -2,6 +2,7 @@
 #include "models/inkling/cuda/model.hpp"
 #include "runtime_profile.hpp"
 #include "memory_budget.hpp"
+#include "telemetry.hpp"
 #include "models/inkling/cuda/kernels.cuh"
 #include "models/inkling/cuda/quant_q3_q2.cuh"
 #include <cmath>
@@ -1322,6 +1323,16 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         }
     }
 
+    uint64_t cached_model_fp = 0;
+    bool have_model_fp = false;
+    auto get_model_fp = [&]() -> uint64_t {
+        if (!have_model_fp) {
+            cached_model_fp = compute_model_fingerprint(model_dir);
+            have_model_fp = true;
+        }
+        return cached_model_fp;
+    };
+
     if (hybrid_moe) {
         tier_mgr.register_layers(
             &st, cfg.num_hidden_layers, cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size,
@@ -1332,6 +1343,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             tier_mgr.set_integrated_memory(true);
             tier_mgr.set_host_mem_available_bytes(ink::read_mem_available_bytes());
         }
+        if (!expert_freq_profile_disabled()) {
+            const uint64_t tier_fp = get_model_fp();
+            tier_mgr.set_freq_profile(default_expert_freq_profile_path(ssd_cache_dir, tier_fp), tier_fp);
+        }
         tier_mgr.finalize_allocations(vram_budget_gb, ram_budget_gb, cpu_threads, cpu_moe_max_m, stream);
     }
 
@@ -1339,7 +1354,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (tp_size > 1) {
             throw std::runtime_error("--ssd-cache is currently only supported with --tp-size 1");
         }
-        ssd_cache.init(ssd_cache_dir, compute_model_fingerprint(model_dir), ssd_cache_gb);
+        ssd_cache.init(ssd_cache_dir, get_model_fp(), ssd_cache_gb);
         if (ssd_cache.enabled()) {
             fprintf(stderr, "[warpgrid-ssd] Persistent RadixPrefixCache enabled at %s (cap=%.1f GiB, fp=%016llx)\n",
                     ssd_cache_dir.c_str(), ssd_cache_gb,
@@ -1395,6 +1410,15 @@ void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
     p.prefix_snapshots = num_snapshots;
     p.ssd_cache_enabled = ssd_cache.enabled();
     p.ssd_cache_dirs = ssd_cache.enabled() ? 1 : 0;
+}
+
+void Inkling2Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
+    cm.active = tier_mgr.active();
+    if (!cm.active) return;
+    const auto& s = tier_mgr.stats();
+    cm.set_tier_stats(s);
+    cm.ghost_hits = s.ghost_hits;
+    cm.scan_rejections = s.scan_rejections;
 }
 
 uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) const {
